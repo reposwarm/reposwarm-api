@@ -396,13 +396,16 @@ describe('R3-1: one batch loop on /investigate/daily', () => {
     expect(openRuns('InvestigateReposWorkflow')).toHaveLength(1)
   })
 
-  it('two batch starts that miss each other in the first look: the newer ends itself', async () => {
-    temporal.blindLists = 2
-    let second = 0
-    temporal.onStart = () => at(`2026-12-15T10:00:0${++second}Z`)
-    const answers = await Promise.all([daily(), daily()])
-    expect(answers.map(a => a.status).sort()).toEqual([202, 409])
-    expect(openRuns('InvestigateReposWorkflow')).toHaveLength(1)
+  it('a batch start whose first look missed an open loop ends itself on the second look', async () => {
+    temporal.blindLists = 2 // the first loop's own two looks see nothing
+    const first = await daily()
+    expect(first.status).toBe(202)
+    at('2026-12-15T10:00:01Z')
+    temporal.blindLists = 1 // the second start's first look misses the first loop (visibility lag)
+    const second = await daily()
+    expect(second.status).toBe(409)
+    expect(second.body).toMatchObject({ workflowId: first.body.data.workflowId, runId: first.body.data.runId })
+    expect(temporal.runs.filter(r => r.type === 'InvestigateReposWorkflow').map(r => r.status)).toEqual(['RUNNING', 'TERMINATED'])
   })
 
   it('after the batch loop was terminated a new one starts', async () => {
