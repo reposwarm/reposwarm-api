@@ -71,7 +71,40 @@ function modelOverride(asked: unknown, warnings: string[]): string | undefined {
   return choice.model
 }
 
-interface RunOptions { model?: string; maxTokens?: number; force: boolean }
+interface RunOptions { model?: string; maxTokens?: number; force: boolean; registered: () => Promise<Map<string, string>> }
+
+/**
+ * One key per repository, whatever it was called: host and path, lower case,
+ * NFC, no scheme, user, port, query, trailing '/' or '.git'. Lower-casing the
+ * path can join two repos that differ only by case on a case-sensitive host;
+ * that costs a wrong 409, never a second run.
+ */
+export function repoKey(url: string): string {
+  let host = '', path = url
+  try {
+    const u = new URL(url)
+    host = u.hostname
+    path = u.pathname
+  } catch { /* keep the raw text */ }
+  path = decodeURIComponentSafe(path).replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '')
+  return `${host}${path}`.normalize('NFC').toLowerCase()
+}
+
+function decodeURIComponentSafe(s: string): string {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+/** Registered repos by repoKey(url) -> name (the first name in sort order when two share a URL). Loaded once per request. */
+function registeredRepos(): () => Promise<Map<string, string>> {
+  let loaded: Promise<Map<string, string>> | undefined
+  return () => (loaded ??= dynamodb.listRepos().then(repos => {
+    const byKey = new Map<string, string>()
+    for (const r of [...repos].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      if (r.url && !byKey.has(repoKey(r.url))) byKey.set(repoKey(r.url), r.name)
+    }
+    return byKey
+  }))
+}
 interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; runId?: string; error?: string }
 
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
@@ -107,13 +140,18 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // Temporal never runs two workflows with one id (conflict policy FAIL). Once
   // that run has closed (completed, failed, terminated, timed out) the id may
   // be used again (reuse policy ALLOW_DUPLICATE), so the next start works.
-  const workflowId = singleRunId(repo)
+  // The id is keyed on the repository, not on how it was named: the
+  // registered name for its URL, else the URL key. So "foo", its URL, the URL
+  // with '/' or '.git', or another name with the same repo_url all get one id.
+  const key = repoKey(url)
+  const registeredName = (await opts.registered()).get(key)
+  const workflowId = singleRunId(registeredName ?? key)
   // The daily batch starts its child runs under another id
   // (investigate-single-repo-<repo>, reposwarm src/workflows/investigate_repos_workflow.py).
   // shortcut: this check and the start below are two calls, so a child the
   // batch starts between them still runs alongside; upgrade when the worker
   // starts its children under singleRunId(repo).
-  const childId = `investigate-single-repo-${repo}`
+  const childId = `investigate-single-repo-${registeredName ?? repo}`
   if (await temporal.isWorkflowRunning(childId)) {
     return { repo, status: 'already_running', workflowId: childId, error: `an investigation of '${repo}' is already running (${childId})` }
   }
@@ -167,6 +205,7 @@ router.post('/investigate/single', async (req, res) => {
 
   const warnings: string[] = []
   const result = await startSingleRun(name, repo_url || repoUrl, {
+    registered: registeredRepos(),
     model: modelOverride(checks.model.value, warnings),
     maxTokens: checks.max_tokens.value as number | undefined,
     force: checks.force.value as boolean,
@@ -226,9 +265,11 @@ router.post('/investigate/daily', async (req, res) => {
       res.status(400).json({ error: `repos may list at most ${MAX_REPOS} repos; got ${names.length}` }); return
     }
     const runs: RunResult[] = []
+    const registered = registeredRepos()
     for (const name of names) {
       try {
         runs.push(await startSingleRun(name, undefined, {
+          registered,
           model: chosenModel,
           maxTokens: checks.max_tokens.value as number | undefined,
           force: checks.force.value as boolean,

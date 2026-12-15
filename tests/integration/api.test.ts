@@ -372,6 +372,7 @@ describe('POST /workflows/:id/terminate', () => {
 describe('POST /investigate/single', () => {
   it('starts a single investigation', async () => {
     mockSend.mockResolvedValueOnce({ Item: { repository_name: 'test', url: 'https://example.com' } })
+    mockSend.mockResolvedValueOnce({ Items: [{ repository_name: 'test', analysis_timestamp: 0, url: 'https://example.com' }] })
     const res = await request.post('/investigate/single').set(AUTH).send({ repo_name: 'test' })
     expect(res.status).toBe(202)
     expect(res.body.data.workflowId).toContain('investigate-single-test')

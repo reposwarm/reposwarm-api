@@ -96,14 +96,20 @@ function expectNoInternals(res: supertest.Response) {
   expect(res.text).not.toMatch(/\bat \S+ \(|\.js:\d+|\/app\/|node_modules|Workflow execution already started|WorkflowExecution/)
 }
 
+const REGISTERED = ['is-odd', 'is-even', 'a', 'b', 'c', 'a/b c', 'dots.and_underscores', 'ünï-cødé', 'repo-is-odd', 'x-1772959352']
 let logged: string[] = []
 beforeEach(() => {
   temporal.runs.length = 0
   temporal.starts.length = 0
   logged = []
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-15T10:00:00Z') })
-  // every repo is registered with a URL
-  mockSend.mockImplementation(async (cmd: any) => ({ Item: { name: cmd.Key?.name, url: `https://github.com/o/${cmd.Key?.name}` } }))
+  // The repo table: each name in REGISTERED, with URL https://github.com/o/<name>.
+  const item = (name: string) => ({ repository_name: name, analysis_timestamp: 0, url: `https://github.com/o/${name}` })
+  mockSend.mockImplementation(async (cmd: any) => {
+    if (cmd._type === 'Get') return REGISTERED.includes(cmd.Key.repository_name) ? { Item: item(cmd.Key.repository_name) } : {}
+    if (cmd._type === 'Scan') return { Items: REGISTERED.map(item) }
+    return {}
+  })
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
     vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => { logged.push(JSON.stringify(args)) }) as any)
@@ -187,11 +193,12 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect(openRuns()).toHaveLength(2)
   })
 
-  it('names that differ only by case are different repos (the repo table key is case-sensitive)', async () => {
-    expect((await single({ repo_name: 'Is-Odd' })).status).toBe(202)
+  it('names that differ only by case: one repo on a case-insensitive host, one run', async () => {
     expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
-    expect((await single({ repo_name: 'Is-Odd' })).status).toBe(409)
-    expect(openRuns()).toHaveLength(2)
+    const res = await single({ repo_name: 'Is-Odd', repo_url: 'https://GitHub.com/O/Is-Odd' })
+    expect(res.status).toBe(409)
+    expect(res.body.workflowId).toBe('investigate-single-is-odd-0000000000')
+    expect(openRuns()).toHaveLength(1)
   })
 
   it('surrounding spaces are trimmed: " is-odd " is is-odd', async () => {
@@ -207,10 +214,33 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect(openRuns()).toHaveLength(1)
   })
 
-  it('a repo given as a URL: one run per URL', async () => {
-    const url = 'https://github.com/o/is-odd'
-    expect((await single({ repo_name: url })).status).toBe(202)
-    expect((await single({ repo_name: url })).status).toBe(409)
+  // Found by a blind adversarial pass: other spellings of one repo.
+  it.each([
+    ['its URL', { repo_name: 'https://github.com/o/is-odd' }],
+    ['its URL with a trailing /', { repo_name: 'https://github.com/o/is-odd/' }],
+    ['its URL with .git', { repo_name: 'https://github.com/o/is-odd.git' }],
+    ['its URL over http, upper case host', { repo_name: 'http://GITHUB.COM/o/is-odd' }],
+    ['another name with its repo_url', { repo_name: 'is-odd\u200b', repo_url: 'https://github.com/o/is-odd' }],
+    ['another name with its repoUrl', { repoName: 'my-copy', repoUrl: 'https://github.com/o/is-odd.git/' }],
+  ])('is-odd running, then %s: 409, one run', async (_label, body) => {
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    const res = await single(body)
+    expect(res.status).toBe(409)
+    expect(res.body.workflowId).toBe('investigate-single-is-odd-0000000000')
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('an unregistered repo by two Unicode spellings of one name and one URL: one run', async () => {
+    const url = 'https://github.com/x/café'
+    expect((await single({ repo_name: 'cafe\u0301', repo_url: url })).status).toBe(202)
+    expect((await single({ repo_name: 'caf\u00e9', repoUrl: url + '.git' })).status).toBe(409)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('an unregistered repo by URL: the id is keyed on the URL', async () => {
+    const res = await single({ repo_name: 'https://github.com/x/new-repo.git' })
+    expect(res.body.data.workflowId).toBe('investigate-single-github.com/x/new-repo-0000000000')
+    expect((await single({ repo_name: 'https://github.com/x/new-repo' })).status).toBe(409)
   })
 
   it('a daily batch child of the repo is running: 409 naming the child, nothing started', async () => {
@@ -276,6 +306,13 @@ describe('R3-1: /investigate/daily with a repos list', () => {
     expect(res.status).toBe(409)
     expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['already_running', 'already_running'])
     expect(openRuns()).toHaveLength(2)
+  })
+
+  it('a repo listed by name and by URL starts once', async () => {
+    const res = await daily({ repos: ['a', 'https://github.com/o/a', 'https://github.com/o/a.git'] })
+    expect(res.status).toBe(202)
+    expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['started', 'already_running', 'already_running'])
+    expect(openRuns()).toHaveLength(1)
   })
 
   it('a repo listed twice starts once', async () => {

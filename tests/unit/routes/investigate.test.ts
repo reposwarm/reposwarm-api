@@ -21,9 +21,10 @@ process.env.LOG_LEVEL = 'silent'
 process.env.API_BEARER_TOKEN = 'test-token'
 
 // ── hoist mock references ────────────────────────────────────────────────────
-const { mockStartWorkflow, mockGetRepo } = vi.hoisted(() => ({
+const { mockStartWorkflow, mockGetRepo, mockListRepos } = vi.hoisted(() => ({
   mockStartWorkflow: vi.fn(),
   mockGetRepo: vi.fn(),
+  mockListRepos: vi.fn(async () => [] as { name: string; url: string }[]),
 }))
 
 // ── mock temporal (no real Temporal server) ──────────────────────────────────
@@ -39,7 +40,7 @@ vi.mock('../../../src/utils/inference.js', () => ({ readWorkerEnv: mockWorkerEnv
 
 vi.mock('../../../src/services/dynamodb.js', () => ({
   getRepo: mockGetRepo,
-  listRepos: vi.fn().mockResolvedValue([]),
+  listRepos: mockListRepos,
   putRepo: vi.fn(),
   updateRepo: vi.fn(),
   deleteRepo: vi.fn(),
@@ -518,6 +519,7 @@ describe('POST /investigate/daily with repos', () => {
     mockStartWorkflow.mockResolvedValue('wf')
     mockGetRepo.mockImplementation(async (name: string) =>
       name === 'missing' ? null : { name, url: `https://github.com/org/${name}` })
+    mockListRepos.mockResolvedValue(['a', 'b', 'c', 'busy', 'my-repo'].map(name => ({ name, url: `https://github.com/org/${name}` })))
   })
 
   it('the UI custom trigger: one run per repo, with the model, chunk size not forwarded', async () => {

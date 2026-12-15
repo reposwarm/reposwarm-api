@@ -17,6 +17,7 @@ vi.mock('../../src/utils/inference.js', () => ({ readWorkerEnv: vi.fn(() => ({})
 vi.mock('../../src/services/temporal.js', () => ({ startWorkflow: mockStartWorkflow, isWorkflowRunning: vi.fn().mockResolvedValue(false) }))
 vi.mock('../../src/services/dynamodb.js', () => ({
   getRepo: vi.fn().mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' }),
+  listRepos: vi.fn().mockResolvedValue([{ name: 'my-repo', url: 'https://github.com/org/my-repo' }]),
 }))
 
 import investigateRouter from '../../src/routes/investigate.js'

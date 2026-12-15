@@ -66,7 +66,9 @@ beforeEach(() => {
   vi.clearAllMocks()
   logged = []
   // every repo is registered with a URL
-  mockSend.mockImplementation(async (cmd: any) => ({ Item: { name: cmd.Key?.name, url: `https://github.com/o/${cmd.Key?.name}` } }))
+  mockSend.mockImplementation(async (cmd: any) => cmd._type === 'Get'
+    ? { Item: { repository_name: cmd.Key.repository_name, url: `https://github.com/o/${cmd.Key.repository_name}` } }
+    : { Items: ['is-obj', 'a', 'b'].map(n => ({ repository_name: n, analysis_timestamp: 0, url: `https://github.com/o/${n}` })) })
   mockWorkflowStart.mockResolvedValue({ workflowId: 'wf' })
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
