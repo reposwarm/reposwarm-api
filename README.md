@@ -87,7 +87,7 @@ The scrubber has fixed limits, so a caller cannot make it slow: it looks at the 
 
 - The logger scrubs every `err`, `error` and `detail` field of every log line: URL userinfo, `Bearer`/`Basic` values, `key`/`token`/`secret`/`password`-style `name: value` or `name=value` pairs (also as `\"name\":\"value\"` inside an escaped JSON string), `sk-…`, `ghp_…`, `glpat-…`, `AKIA…`/`ASIA…` shapes, and the exact values of env vars whose names contain `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `ACCESS_KEY` or end in `_PAT` (values of 8+ chars).
 - Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
-- The request log has the method, the path without query string, and only the `host`, `user-agent`, `content-type`, `content-length`, `accept`, `origin` and `referer` (no query) headers.
+- The request log holds a fixed set of fields per request: `req.id` (the requestId), `req.method`, `req.url` (path only, no query string), `res.statusCode` and `responseTime` (ms), plus pino's level, time, pid, hostname and message. No request or response headers are logged at all, so `Authorization`, `Cookie`, `Set-Cookie`, `x-api-key` and the like never reach it, and neither does a token in a query string. (`GET /health` at the root is not logged.)
 
 Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
 

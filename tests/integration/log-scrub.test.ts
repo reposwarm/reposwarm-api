@@ -125,3 +125,40 @@ describe('scrubber cost stays bounded', () => {
     }
   })
 })
+
+describe('request log holds a fixed set of fields, never credentials', () => {
+  const FAKE = 'zzFakeCredValue0123456789'
+  const places: Array<[string, Record<string, string>, string]> = [
+    ['Authorization (valid bearer)', { Authorization: `Bearer ${AUTH_TOKEN}` }, ''],
+    ['Authorization (unknown bearer)', { Authorization: `Bearer ${FAKE}` }, ''],
+    ['Cookie', { Cookie: `reposwarm-ui-auth=${FAKE}; other=${FAKE}` }, ''],
+    ['x-api-key', { 'x-api-key': FAKE }, ''],
+    ['api-key', { 'api-key': FAKE }, ''],
+    ['x-auth-token', { 'x-auth-token': FAKE }, ''],
+    ['proxy-authorization', { 'Proxy-Authorization': `Basic ${FAKE}` }, ''],
+    ['query string', {}, `?access_token=${FAKE}&token=${FAKE}&api_key=${FAKE}`],
+  ]
+  // success (200), refused (401) and server error (500) paths, request log and error log
+  const paths = ['/v1/health', '/repos', '/v1/nosuch']
+
+  it.each(places)('a token in %s appears nowhere in the log', async (_where, headers, query) => {
+    for (const path of paths) {
+      lines.length = 0
+      const res = await request.get(`${path}${query}`).set(headers)
+      expect([200, 401, 404, 500]).toContain(res.status)
+      const out = log()
+      expect(out).toContain(`"url":"${path}"`)
+      expect(out).not.toContain(FAKE)
+      expect(out).not.toContain(AUTH_TOKEN)
+    }
+  })
+
+  it('a request line has method, path, status, duration and requestId only', async () => {
+    lines.length = 0
+    const res = await request.get('/v1/health?x=1').set('Authorization', `Bearer ${AUTH_TOKEN}`)
+    const entry = lines.map(l => JSON.parse(l)).find(l => l.req?.url === '/v1/health')
+    expect(entry.req).toEqual({ id: res.headers['x-request-id'], method: 'GET', url: '/v1/health' })
+    expect(entry.res).toEqual({ statusCode: 200 })
+    expect(typeof entry.responseTime).toBe('number')
+  })
+})
