@@ -1,10 +1,11 @@
 import { Router, Request, Response } from 'express'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
+import { sendError } from '../middleware/error-handler.js'
 import { WorkerInfo, EnvEntry } from '../types/index.js'
 import { execSync, spawn } from 'child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
-import { join, dirname } from 'path'
+import { join, dirname, basename } from 'path'
 import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
@@ -418,7 +419,7 @@ router.get('/workers/:id/env', async (req: Request, res: Response) => {
   for (const k of getKnownEnvVars()) addEntry(k)
   for (const k of Object.keys(fileVars)) addEntry(k)
 
-  res.json({ data: { envFile: envPath, entries } })
+  res.json({ data: { envFile: basename(envPath), entries } })
 })
 
 // PUT /workers/:id/env/:key
@@ -434,7 +435,7 @@ router.put('/workers/:id/env/:key', async (req: Request, res: Response) => {
 
   const masked = value.length > 8 ? value.slice(0, 4) + '...' + value.slice(-4) : '***'
   logger.info({ key, envPath }, 'Worker env var set')
-  res.json({ data: { key, value: masked, envFile: envPath } })
+  res.json({ data: { key, value: masked, envFile: basename(envPath) } })
 })
 
 // DELETE /workers/:id/env/:key
@@ -446,7 +447,7 @@ router.delete('/workers/:id/env/:key', async (req: Request, res: Response) => {
   writeEnvFile(envPath, vars)
 
   logger.info({ key, envPath }, 'Worker env var removed')
-  res.json({ data: { key, removed: true, envFile: envPath } })
+  res.json({ data: { key, removed: true, envFile: basename(envPath) } })
 })
 
 // POST /workers/:id/restart
@@ -479,7 +480,7 @@ router.post('/workers/:id/restart', async (req: Request, res: Response) => {
     logger.info({ pid: newPid }, 'Worker restarted')
     res.json({ data: { service: 'worker', status: 'restarted', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to start worker: ${err.message}` })
+    sendError(req, res, 500, 'Failed to start worker', err)
   }
 })
 

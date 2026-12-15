@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express'
 import { logger } from '../middleware/logger.js'
+import { logError } from '../middleware/error-handler.js'
 import { infer } from '../utils/inference.js'
 import { readFileSync, existsSync } from 'fs'
 import { join, dirname } from 'path'
@@ -177,16 +178,17 @@ router.post('/ask/arch', async (req: Request, res: Response) => {
     })
 
     if (!response.ok) {
-      const err = await response.json().catch(() => ({ detail: `HTTP ${response.status}` })) as any
-      return res.json({ data: { success: false, error: err.detail || `askbox returned ${response.status}` } })
+      const detail = await response.text().catch(() => '')
+      const requestId = logError(req, new Error(`askbox returned ${response.status}`, { cause: detail }), 'Arch ask rejected')
+      return res.json({ data: { success: false, error: `askbox returned ${response.status}`, requestId } })
     }
 
     const data = await response.json() as any
     logger.info({ askId: data.id, question: question.substring(0, 100) }, 'Arch ask submitted')
     return res.json({ data: { success: true, askId: data.id, status: data.status } })
   } catch (error: any) {
-    logger.error({ error: error.message }, 'Arch ask proxy failed')
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(req, error, 'Arch ask proxy failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 
@@ -195,7 +197,7 @@ router.get('/ask/arch/:id', async (req: Request, res: Response) => {
   const { id } = req.params
 
   try {
-    const response = await fetch(`${ASKBOX_URL}/ask/${id}`)
+    const response = await fetch(`${ASKBOX_URL}/ask/${encodeURIComponent(id as string)}`)
     if (!response.ok) {
       if (response.status === 404) {
         return res.status(404).json({ data: { success: false, error: `Job ${id} not found` } })
@@ -204,6 +206,8 @@ router.get('/ask/arch/:id', async (req: Request, res: Response) => {
     }
 
     const job = await response.json() as any
+    // A failed job's own error text can hold a traceback, paths or secrets: log it, answer generically.
+    const jobRequestId = job.error ? logError(req, new Error('askbox job failed', { cause: job.error }), 'Arch ask job failed') : undefined
     return res.json({
       data: {
         success: true,
@@ -211,13 +215,14 @@ router.get('/ask/arch/:id', async (req: Request, res: Response) => {
         status: job.status,
         detail: job.status === 'running' ? `Tool calls: ${job.tool_calls}` : undefined,
         answer: job.answer || undefined,
-        error: job.error || undefined,
+        error: job.error ? 'Ask failed' : undefined,
+        requestId: jobRequestId,
         chars: job.answer ? job.answer.length : 0,
       }
     })
   } catch (error: any) {
-    logger.error({ error: error.message, askId: id }, 'Arch ask poll failed')
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(req, error, 'Arch ask poll failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 
@@ -228,10 +233,17 @@ router.get('/ask/arch', async (_req: Request, res: Response) => {
     if (!response.ok) {
       return res.json({ data: { success: false, error: `askbox returned ${response.status}` } })
     }
-    const jobs = await response.json()
+    const raw = await response.json() as any[]
+    // Known fields only; a failed job's error text stays out (see GET /ask/arch/:id).
+    const jobs = (Array.isArray(raw) ? raw : []).map(j => ({
+      id: j.id, question: j.question, status: j.status, adapter: j.adapter, answer: j.answer ?? null,
+      error: j.error ? 'Ask failed' : null, created_at: j.created_at, started_at: j.started_at ?? null,
+      completed_at: j.completed_at ?? null, tool_calls: j.tool_calls ?? 0,
+    }))
     return res.json({ data: { success: true, jobs } })
   } catch (error: any) {
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(_req, error, 'Arch ask list failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 

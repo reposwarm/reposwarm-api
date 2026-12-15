@@ -1,11 +1,94 @@
+import { randomUUID } from 'node:crypto'
+import { STATUS_CODES } from 'node:http'
 import { Request, Response, NextFunction } from 'express'
 import { logger } from './logger.js'
+import { scrub, scrubError } from './scrub.js'
 
-export function errorHandler(err: any, _req: Request, res: Response, _next: NextFunction) {
-  logger.error({ err }, 'Unhandled error')
-  const status = err.status || err.statusCode || 500
-  res.status(status).json({
-    error: err.message || 'Internal server error',
-    ...(process.env.NODE_ENV !== 'production' && { details: err.stack })
-  })
+export { scrub }
+
+/**
+ * An error whose message was written for callers: no upstream body, path,
+ * stack or request value in it. Put anything else in `cause`; it goes to
+ * the server log only.
+ */
+export class PublicError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = 'PublicError'
+  }
+}
+
+// body-parser sets err.type. Its own messages can quote the body or a
+// header (e.g. the charset), so callers get fixed text instead.
+const BODY_ERRORS: Record<string, string> = {
+  'entity.parse.failed': 'Request body is not valid JSON',
+  'entity.too.large': 'Request body is too large',
+  'entity.verify.failed': 'Request body could not be verified',
+  'encoding.unsupported': 'Unsupported content encoding',
+  'charset.unsupported': 'Unsupported charset',
+  'request.aborted': 'Request aborted',
+  'request.size.invalid': 'Request size did not match Content-Length',
+  'stream.encoding.set': 'Request stream encoding should not be set',
+  'stream.not.readable': 'Request stream is not readable',
+  'parameters.too.many': 'Too many parameters',
+}
+
+
+export function requestIdOf(req: Request): string {
+  const id = (req as any).id
+  return id === undefined || id === null ? randomUUID() : String(id)
+}
+
+/** Log `err` (scrubbed) with the request id and return it, so routes can reply in their own shape. */
+export function logError(req: Request, err: unknown, msg = 'Request failed'): string {
+  const requestId = requestIdOf(req)
+  logger.error({ err: scrubError(err, req), requestId }, msg)
+  return requestId
+}
+
+/** Reply `{ error, requestId }` with a message chosen by the caller; detail goes to the log only. */
+export function sendError(req: Request, res: Response, status: number, message: string, err?: unknown) {
+  const requestId = err === undefined ? requestIdOf(req) : logError(req, err)
+  res.status(status).json({ error: message, requestId })
+}
+
+/** The message a caller may see for `err` at `status`. */
+export function publicMessage(err: any, status: number): string {
+  if (err instanceof PublicError) return err.message
+  if (typeof err?.type === 'string' && BODY_ERRORS[err.type]) return BODY_ERRORS[err.type]
+  if (status >= 500 || status < 400) return 'Internal server error'
+  return STATUS_CODES[status] || 'Request failed'
+}
+
+export function errorHandler(err: any, req: Request, res: Response, _next: NextFunction) {
+  // Same fallback as before (status || statusCode || 500); only an invalid code becomes 500.
+  const raw = Number(err?.status || err?.statusCode || 500)
+  const status = Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : 500
+  if (res.headersSent) {
+    logError(req, err, 'Error after response started')
+    // Not next(err): Express's default handler prints the raw stack to stderr.
+    return res.end()
+  }
+  sendError(req, res, status, publicMessage(err, status), err)
+}
+
+/**
+ * Every JSON error answer (4xx/5xx with a string `error`) also carries `requestId`,
+ * the same id as the X-Request-Id header. Status and message are left alone.
+ */
+export function requestIdInErrors(req: Request, res: Response, next: NextFunction) {
+  const json = res.json.bind(res)
+  res.json = (body?: any) => {
+    if (res.statusCode >= 400 && body && typeof body === 'object' && !Array.isArray(body) &&
+        typeof body.error === 'string' && body.requestId === undefined) {
+      body = { ...body, requestId: requestIdOf(req) }
+    }
+    return json(body)
+  }
+  next()
+}
+
+/** Unknown route: JSON 404 instead of Express's HTML page. */
+export function notFound(req: Request, res: Response) {
+  res.status(404).json({ error: 'Not found', requestId: requestIdOf(req) })
 }

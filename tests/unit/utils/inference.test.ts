@@ -265,7 +265,7 @@ describe('Inference Module', () => {
 
       expect(result.success).toBe(false)
       expect(result.authMethod).toBe('api-keys')
-      expect(result.error).toBe('Forbidden')
+      expect(result.error).toBe('Bedrock returned HTTP 403')
       expect(result.hint).toContain('invalid or expired')
     })
 
@@ -352,12 +352,14 @@ describe('Inference Module', () => {
         'CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1\nANTHROPIC_MODEL=model'
       )
 
-      const mockSend = vi.fn().mockRejectedValue(new Error('AccessDeniedException'))
+      const sdkError = Object.assign(new Error('User arn:aws:iam::123456789012:user/x is not authorized'), { name: 'AccessDeniedException' })
+      const mockSend = vi.fn().mockRejectedValue(sdkError)
       vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return { send: mockSend } as any })
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.success).toBe(false)
-      expect(result.error).toContain('AccessDenied')
+      expect(result.error).toBe('Inference failed: AccessDeniedException')
+      expect(result.error).not.toContain('arn:aws')
     })
   })
 
@@ -416,7 +418,7 @@ describe('Inference Module', () => {
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.success).toBe(false)
-      expect(result.error).toContain('Invalid API key')
+      expect(result.error).toBe('Anthropic API returned HTTP 401')
     })
   })
 
@@ -479,7 +481,7 @@ describe('Inference Module', () => {
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.success).toBe(false)
-      expect(result.error).toContain('Bad Gateway')
+      expect(result.error).toBe('LiteLLM proxy returned HTTP 502')
     })
   })
 
@@ -541,11 +543,13 @@ describe('Inference Module', () => {
         'ANTHROPIC_API_KEY=sk-test\nANTHROPIC_MODEL=claude-3'
       )
 
-      vi.mocked(global.fetch).mockRejectedValueOnce(new Error('ECONNREFUSED'))
+      vi.mocked(global.fetch).mockRejectedValueOnce(
+        new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED 10.0.0.5:4000'), { code: 'ECONNREFUSED' }) })
+      )
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.success).toBe(false)
-      expect(result.error).toContain('ECONNREFUSED')
+      expect(result.error).toBe('Inference failed: ECONNREFUSED')
     })
 
     it('should handle empty response content', async () => {

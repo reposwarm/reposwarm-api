@@ -9,6 +9,8 @@ import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-r
 import { readFileSync, existsSync } from 'fs'
 import { join } from 'path'
 import os from 'os'
+import { logger } from '../middleware/logger.js'
+import { PublicError, scrub } from '../middleware/error-handler.js'
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -148,15 +150,29 @@ export async function infer(config: InferenceConfig): Promise<InferenceResult> {
     }
   } catch (error: any) {
     const authMethod = provider === 'bedrock' ? detectAuthMethod(envOverrides) : 'unknown'
+    logger.warn({ provider, err: scrub(String(error?.stack || error), undefined, envOverrides), detail: scrub(typeof error?.cause === 'string' ? error.cause : JSON.stringify(error?.cause ?? ''), undefined, envOverrides) }, 'Inference failed')
     return {
       success: false, provider, model, authMethod,
       latencyMs: Date.now() - startTime,
-      error: error.message || 'Inference failed',
+      error: inferenceErrorMessage(error),
       hint: provider === 'bedrock'
         ? `Check provider config (auth: ${authMethod})`
         : 'Check provider config: reposwarm config provider show',
     }
   }
+}
+
+/**
+ * What a caller may see for a failed inference: our own message, or only the
+ * error's class name / network code (e.g. AccessDeniedException, ECONNREFUSED).
+ * The provider's own text can quote the request or a key, so it goes to the log.
+ */
+function inferenceErrorMessage(error: any): string {
+  if (error instanceof PublicError) return error.message
+  const name = [error?.cause?.code, error?.code, error?.name].find(
+    (v): v is string => typeof v === 'string' && /^[A-Za-z][A-Za-z0-9_]{1,63}$/.test(v) && v !== 'Error' && v !== 'TypeError'
+  )
+  return name ? `Inference failed: ${name}` : 'Inference failed'
 }
 
 // ─── Provider Implementations ───────────────────────────────────
@@ -197,11 +213,11 @@ async function inferBedrock(
     })
 
     if (!response.ok) {
-      const errorData = await response.json().catch(() => ({} as any))
-      const errorMsg = (errorData as any).message || `HTTP ${response.status}`
+      const detail = await response.json().catch(() => ({}))
+      logger.warn({ status: response.status, detail: scrub(JSON.stringify(detail), undefined, envOverrides) }, 'Bedrock inference failed')
       return {
         success: false, text: '', authMethod,
-        error: errorMsg,
+        error: `Bedrock returned HTTP ${response.status}`,
         hint: response.status === 403
           ? 'Bearer token may be invalid or expired'
           : 'Check AWS_BEARER_TOKEN_BEDROCK and region settings',
@@ -250,8 +266,8 @@ async function inferLiteLLM(
   })
 
   if (!response.ok) {
-    const err = await response.json().catch(() => ({} as any))
-    throw new Error((err as any).error?.message || `HTTP ${response.status}`)
+    const detail = await response.json().catch(() => ({}))
+    throw new PublicError(`LiteLLM proxy returned HTTP ${response.status}`, { cause: detail })
   }
 
   const data = await response.json() as any
@@ -264,7 +280,7 @@ async function inferAnthropic(
 ): Promise<string> {
   const apiKey = env('ANTHROPIC_API_KEY', envOverrides)
   if (!apiKey) {
-    throw new Error('No Anthropic API key — set ANTHROPIC_API_KEY')
+    throw new PublicError('No Anthropic API key — set ANTHROPIC_API_KEY')
   }
 
   const response = await fetch('https://api.anthropic.com/v1/messages', {
@@ -283,8 +299,8 @@ async function inferAnthropic(
   })
 
   if (!response.ok) {
-    const err = await response.json().catch(() => ({} as any))
-    throw new Error((err as any).error?.message || `HTTP ${response.status}`)
+    const detail = await response.json().catch(() => ({}))
+    throw new PublicError(`Anthropic API returned HTTP ${response.status}`, { cause: detail })
   }
 
   const data = await response.json() as any

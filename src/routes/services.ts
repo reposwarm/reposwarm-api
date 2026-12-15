@@ -1,9 +1,10 @@
 import { Router, Request, Response } from 'express'
 import { ServiceInfo } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
+import { sendError, scrub } from '../middleware/error-handler.js'
 import { execSync, spawn } from 'child_process'
 import { readFileSync, existsSync } from 'fs'
-import { join } from 'path'
+import { join, basename } from 'path'
 import os from 'os'
 
 const router = Router()
@@ -99,7 +100,8 @@ router.get('/services/:name/logs', async (req: Request, res: Response) => {
     const content = readFileSync(logFile, 'utf-8')
     const allLines = content.split('\n').filter(l => l.trim())
     const tail = allLines.slice(-lines)
-    return res.json({ data: { service: name, logFile, lines: tail, total: allLines.length } })
+    // File name only, no server path; lines scrubbed of tokens like any log output.
+    return res.json({ data: { service: name, logFile: basename(logFile), lines: tail.map(l => scrub(l, req)), total: allLines.length } })
   }
 
   res.json({ data: { service: name, logFile: null, lines: [], total: 0 } })
@@ -174,7 +176,7 @@ router.post('/services/:name/restart', async (req: Request, res: Response) => {
     logger.info({ service: name, pid: newPid }, 'Service restarted')
     res.json({ data: { service: name, status: 'restarted', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to restart ${name}: ${err.message}` })
+    sendError(req, res, 500, `Failed to restart ${name}`, err)
   }
 })
 
@@ -187,7 +189,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
 
   const svcDir = join(INSTALL_DIR, name)
   if (!existsSync(svcDir)) {
-    return res.status(404).json({ error: `Service directory not found: ${svcDir}` })
+    return sendError(req, res, 404, `Service directory not found for ${name}`)
   }
 
   try {
@@ -301,8 +303,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
       }
     })
   } catch (err: any) {
-    logger.error({ service: name, error: err.message }, 'Upgrade failed')
-    res.status(500).json({ error: `Upgrade failed: ${err.message}` })
+    sendError(req, res, 500, `Upgrade failed for ${name}`, err)
   }
 })
 
@@ -362,7 +363,7 @@ router.post('/services/:name/start', async (req: Request, res: Response) => {
     }
     res.json({ data: { service: name, status: 'started', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to start ${name}: ${err.message}` })
+    sendError(req, res, 500, `Failed to start ${name}`, err)
   }
 })
 

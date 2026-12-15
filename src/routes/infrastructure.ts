@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { logError } from '../middleware/error-handler.js'
 import { ECSClient, ListServicesCommand, DescribeServicesCommand, DescribeTaskDefinitionCommand } from '@aws-sdk/client-ecs'
 import { config } from '../config.js'
 
@@ -40,7 +41,7 @@ function sortKey(serviceName: string): number {
  * Returns ECS service status for the RepoSwarm cluster.
  * Requires ECS_CLUSTER_NAME env var on the API task.
  */
-router.get('/infrastructure', async (_req, res) => {
+router.get('/infrastructure', async (req, res) => {
   const cluster = config.ecsClusterName
 
   if (!cluster) {
@@ -114,8 +115,9 @@ router.get('/infrastructure', async (_req, res) => {
 
     return res.json({ data: { services, source: 'ecs' } })
   } catch (error) {
+    const requestId = logError(req, error, 'ECS service list failed')
     return res.status(500).json({
-      data: { services: [], source: 'error', error: String(error) },
+      data: { services: [], source: 'error', error: 'Could not read ECS services', requestId },
     })
   }
 })

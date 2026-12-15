@@ -1,3 +1,4 @@
+import { PublicError } from '../middleware/error-handler.js'
 import { logger } from '../middleware/logger.js'
 
 export interface DiscoveredRepo {
@@ -9,7 +10,7 @@ export interface DiscoveredRepo {
 export async function discoverRepos(group?: string): Promise<DiscoveredRepo[]> {
   const token = process.env.GITLAB_TOKEN
   if (!token) {
-    throw new Error('GITLAB_TOKEN not set. Run: reposwarm config git setup')
+    throw new PublicError('GITLAB_TOKEN not set. Run: reposwarm config git setup')
   }
 
   const baseUrl = (process.env.GITLAB_URL || 'https://gitlab.com').replace(/\/$/, '')
@@ -29,7 +30,7 @@ export async function discoverRepos(group?: string): Promise<DiscoveredRepo[]> {
     const res = await fetch(url, { headers })
     if (!res.ok) {
       const body = await res.text()
-      throw new Error(`GitLab API error ${res.status}: ${body}`)
+      throw new PublicError(`GitLab API error ${res.status}`, { cause: body })
     }
     const data = await res.json() as Array<{ name: string; http_url_to_repo: string }>
     if (!Array.isArray(data) || data.length === 0) break

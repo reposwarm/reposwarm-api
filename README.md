@@ -65,7 +65,37 @@ Send `Authorization: Bearer <token>` with either:
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 # Auto-trigger test 19:30
 
+## Errors
+
+A JSON error answer (any 4xx or 5xx) looks like this, whatever `NODE_ENV` is:
+
+```json
+{ "error": "Internal server error", "requestId": "6382dfd2-2b91-45bc-8eeb-d011182f7aff" }
+```
+
+- `requestId` is the same id as the `X-Request-Id` header, which every answer has. The server makes it; a caller-sent `X-Request-Id` is ignored. Quote it when you report a problem.
+- Messages written by the routes (400, 401, 404, 409) are unchanged, e.g. `"name and url are required"`. Only `requestId` is added.
+- A 5xx says `"Internal server error"`, unless the route names the failure itself, e.g. `"GitHub API error 401"` or `"Failed to restart ui"`. No answer carries a stack trace, a server file path, an upstream service's reply or a request header value.
+- Request body errors get fixed text: `"Request body is not valid JSON"` (400), `"Request body is too large"` (413), `"Unsupported charset"` (415).
+- An unknown route answers `404 { "error": "Not found", "requestId": … }`.
+- Two answers keep their own shape: `/ask` and `/ask/arch` answer `{ "data": { "success": false, "error": … } }` (on askbox failures `data` also has `requestId`), and `GET /wiki/:repo/raw` answers a plain-text 404.
+- The full detail is in the server log under the same `requestId`. There is no switch to put it in the answer; for local debugging read the log (`LOG_LEVEL=debug` for more).
+
+Tokens are kept out of the log, best-effort: the scrubber catches only the shapes listed here, and a secret in any other shape can still reach the log.
+
+The scrubber has fixed limits, so a caller cannot make it slow: it looks at the first 8192 characters of each string (the rest is cut, marked `…[truncated N chars]`), keeps at most 4 levels and 50 keys or items per level of a logged error, and each pattern runs in time linear in the text it looks at. A secret past those limits is cut off, not scrubbed; a token-like run cut in half at the limit is dropped whole (up to 256 chars). Per logged error, at most 500 strings and 64 KB of text are scrubbed (the rest is `[truncated]`), and at most 64 exact secret values are matched, longest first. The raw request body of a bad-JSON error is never logged.
+
+- The logger scrubs every `err`, `error` and `detail` field of every log line: URL userinfo (`//user:pw@` and `//token@`), `Bearer`/`Basic` values, `key`/`token`/`secret`/`password`-style `name: value` or `name=value` pairs (also as `\"name\":\"value\"` inside an escaped JSON string, and also when the pair sits inside another value, e.g. `"message":"token=…"` or `url=…?api_key=…`; a secret value is hidden to the end of its run; values may be in double or single quotes), `sk-…`, `ghp_…`, `glpat-…`, `AKIA…`/`ASIA…` shapes, and the exact values of env vars whose names contain `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `ACCESS_KEY` or end in `_PAT` (values of 8+ chars).
+- Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
+- The request log holds a fixed set of fields per request: `req.id` (the requestId), `req.method`, `req.url` (path only, no query string), `res.statusCode` and `responseTime` (ms), plus pino's level, time, pid, hostname and message. No request or response headers are logged at all, so `Authorization`, `Cookie`, `Set-Cookie`, `x-api-key` and the like never reach it, and neither does a token in a query string. (`GET /health` at the root is not logged.)
+
+Known gaps of the `name: value` scan (not claimed): a value is hidden only up to the first space, quote, backslash, comma, `;`, `&` or `}`; a value needs at least 4 characters before the first of those (`password=;x`, `"password":"my x"`, `"\\u0053…"` are missed); the separator allows at most 8 spaces and 8 backslashes on each side and no newline; a name is read as its last 64 `[A-Za-z0-9_-]` characters, so `db.password.value=x` is read as `value`; `pwd` and other names without `key`, `token`, `secret`, `password`, `passwd`, `pat` or `credential` are not secret names.
+
+Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
+
 ## Docker
+
+The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev --ignore-scripts`) plus the built `dist/`.
 
 Pre-built images are published on every push to `main`:
 

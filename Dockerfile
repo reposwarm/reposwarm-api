@@ -6,11 +6,13 @@ COPY . .
 RUN npm run build
 
 FROM public.ecr.aws/docker/library/node:24-alpine
+ENV NODE_ENV=production
 RUN addgroup -g 1001 -S app && adduser -S app -u 1001
 WORKDIR /app
+COPY package*.json ./
+# Runtime dependencies only: no test, lint or build tools in the image.
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/package.json ./
 RUN mkdir -p /data && chown app:app /data
 USER app
 EXPOSE 3000
