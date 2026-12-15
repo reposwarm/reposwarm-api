@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
+import { sendError } from '../middleware/error-handler.js'
 import { WorkerInfo, EnvEntry } from '../types/index.js'
 import { execSync, spawn } from 'child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
@@ -479,7 +480,7 @@ router.post('/workers/:id/restart', async (req: Request, res: Response) => {
     logger.info({ pid: newPid }, 'Worker restarted')
     res.json({ data: { service: 'worker', status: 'restarted', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to start worker: ${err.message}` })
+    sendError(req, res, 500, 'Failed to start worker', err)
   }
 })
 

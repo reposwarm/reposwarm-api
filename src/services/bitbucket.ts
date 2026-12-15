@@ -1,3 +1,4 @@
+import { PublicError } from '../middleware/error-handler.js'
 import { logger } from '../middleware/logger.js'
 
 export interface DiscoveredRepo {
@@ -10,10 +11,10 @@ export async function discoverRepos(workspace?: string): Promise<DiscoveredRepo[
   const username = process.env.BITBUCKET_USERNAME
   const appPassword = process.env.BITBUCKET_APP_PASSWORD
   if (!username) {
-    throw new Error('BITBUCKET_USERNAME not set. Run: reposwarm config git setup')
+    throw new PublicError('BITBUCKET_USERNAME not set. Run: reposwarm config git setup')
   }
   if (!appPassword) {
-    throw new Error('BITBUCKET_APP_PASSWORD not set. Run: reposwarm config git setup')
+    throw new PublicError('BITBUCKET_APP_PASSWORD not set. Run: reposwarm config git setup')
   }
 
   const credentials = Buffer.from(`${username}:${appPassword}`).toString('base64')
@@ -32,7 +33,7 @@ export async function discoverRepos(workspace?: string): Promise<DiscoveredRepo[
     const res = await fetch(nextUrl, { headers })
     if (!res.ok) {
       const body = await res.text()
-      throw new Error(`Bitbucket API error ${res.status}: ${body}`)
+      throw new PublicError(`Bitbucket API error ${res.status}`, { cause: body })
     }
     const data = await res.json() as {
       values: Array<{ slug: string; links: { clone: Array<{ href: string; name: string }> } }>

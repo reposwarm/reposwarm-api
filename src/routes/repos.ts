@@ -1,4 +1,5 @@
 import { Router } from 'express'
+import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
@@ -100,8 +101,7 @@ router.post('/repos/discover', async (req, res) => {
         break
     }
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : String(err)
-    res.status(500).json({ error: message })
+    sendError(req, res, 500, err instanceof PublicError ? err.message : 'Repository discovery failed', err)
     return
   }
 

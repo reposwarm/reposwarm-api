@@ -20,10 +20,11 @@ import infrastructureRouter from './routes/infrastructure.js'
 export function createApp() {
   const app = express()
 
+  // First, so every answer (including a bad-JSON 400) has a request id.
+  app.use(httpLogger)
   app.use(helmet())
   app.use(cors())
   app.use(express.json())
-  app.use(httpLogger)
 
   // Health at root (no auth, no prefix) — for ALB health checks
   app.use(healthRouter)

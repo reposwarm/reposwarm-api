@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express'
 import { logger } from '../middleware/logger.js'
+import { logError } from '../middleware/error-handler.js'
 import { infer } from '../utils/inference.js'
 import { readFileSync, existsSync } from 'fs'
 import { join, dirname } from 'path'
@@ -177,16 +178,17 @@ router.post('/ask/arch', async (req: Request, res: Response) => {
     })
 
     if (!response.ok) {
-      const err = await response.json().catch(() => ({ detail: `HTTP ${response.status}` })) as any
-      return res.json({ data: { success: false, error: err.detail || `askbox returned ${response.status}` } })
+      const detail = await response.text().catch(() => '')
+      const requestId = logError(req, new Error(`askbox returned ${response.status}`, { cause: detail }), 'Arch ask rejected')
+      return res.json({ data: { success: false, error: `askbox returned ${response.status}`, requestId } })
     }
 
     const data = await response.json() as any
     logger.info({ askId: data.id, question: question.substring(0, 100) }, 'Arch ask submitted')
     return res.json({ data: { success: true, askId: data.id, status: data.status } })
   } catch (error: any) {
-    logger.error({ error: error.message }, 'Arch ask proxy failed')
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(req, error, 'Arch ask proxy failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 
@@ -216,8 +218,8 @@ router.get('/ask/arch/:id', async (req: Request, res: Response) => {
       }
     })
   } catch (error: any) {
-    logger.error({ error: error.message, askId: id }, 'Arch ask poll failed')
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(req, error, 'Arch ask poll failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 
@@ -231,7 +233,8 @@ router.get('/ask/arch', async (_req: Request, res: Response) => {
     const jobs = await response.json()
     return res.json({ data: { success: true, jobs } })
   } catch (error: any) {
-    return res.json({ data: { success: false, error: `Cannot reach askbox: ${error.message}` } })
+    const requestId = logError(_req, error, 'Arch ask list failed')
+    return res.json({ data: { success: false, error: 'Cannot reach askbox', requestId } })
   }
 })
 

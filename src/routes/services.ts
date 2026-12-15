@@ -1,6 +1,7 @@
 import { Router, Request, Response } from 'express'
 import { ServiceInfo } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
+import { sendError } from '../middleware/error-handler.js'
 import { execSync, spawn } from 'child_process'
 import { readFileSync, existsSync } from 'fs'
 import { join } from 'path'
@@ -174,7 +175,7 @@ router.post('/services/:name/restart', async (req: Request, res: Response) => {
     logger.info({ service: name, pid: newPid }, 'Service restarted')
     res.json({ data: { service: name, status: 'restarted', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to restart ${name}: ${err.message}` })
+    sendError(req, res, 500, `Failed to restart ${name}`, err)
   }
 })
 
@@ -187,7 +188,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
 
   const svcDir = join(INSTALL_DIR, name)
   if (!existsSync(svcDir)) {
-    return res.status(404).json({ error: `Service directory not found: ${svcDir}` })
+    return sendError(req, res, 404, `Service directory not found for ${name}`)
   }
 
   try {
@@ -301,8 +302,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
       }
     })
   } catch (err: any) {
-    logger.error({ service: name, error: err.message }, 'Upgrade failed')
-    res.status(500).json({ error: `Upgrade failed: ${err.message}` })
+    sendError(req, res, 500, `Upgrade failed for ${name}`, err)
   }
 })
 
@@ -362,7 +362,7 @@ router.post('/services/:name/start', async (req: Request, res: Response) => {
     }
     res.json({ data: { service: name, status: 'started', pid: newPid } })
   } catch (err: any) {
-    res.status(500).json({ error: `Failed to start ${name}: ${err.message}` })
+    sendError(req, res, 500, `Failed to start ${name}`, err)
   }
 })
 

@@ -1,3 +1,4 @@
+import { PublicError } from '../middleware/error-handler.js'
 import { logger } from '../middleware/logger.js'
 
 export interface DiscoveredRepo {
@@ -9,7 +10,7 @@ export interface DiscoveredRepo {
 export async function discoverRepos(org?: string): Promise<DiscoveredRepo[]> {
   const token = process.env.GITHUB_TOKEN
   if (!token) {
-    throw new Error('GITHUB_TOKEN not set. Run: reposwarm config git setup')
+    throw new PublicError('GITHUB_TOKEN not set. Run: reposwarm config git setup')
   }
 
   const headers: Record<string, string> = {
@@ -28,7 +29,7 @@ export async function discoverRepos(org?: string): Promise<DiscoveredRepo[]> {
       const res = await fetch(url, { headers })
       if (!res.ok) {
         const body = await res.text()
-        throw new Error(`GitHub API error ${res.status}: ${body}`)
+        throw new PublicError(`GitHub API error ${res.status}`, { cause: body })
       }
       const data = await res.json() as Array<{ name: string; clone_url: string }>
       if (!Array.isArray(data) || data.length === 0) break
@@ -46,7 +47,7 @@ export async function discoverRepos(org?: string): Promise<DiscoveredRepo[]> {
       const res = await fetch(url, { headers })
       if (!res.ok) {
         const body = await res.text()
-        throw new Error(`GitHub API error ${res.status}: ${body}`)
+        throw new PublicError(`GitHub API error ${res.status}`, { cause: body })
       }
       const data = await res.json() as Array<{ name: string; clone_url: string }>
       if (!Array.isArray(data) || data.length === 0) break

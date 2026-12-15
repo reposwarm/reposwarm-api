@@ -65,7 +65,25 @@ Send `Authorization: Bearer <token>` with either:
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 # Auto-trigger test 19:30
 
+## Errors
+
+An error answer looks like this, whatever `NODE_ENV` is:
+
+```json
+{ "error": "Internal server error", "requestId": "6382dfd2-2b91-45bc-8eeb-d011182f7aff" }
+```
+
+- Validation errors (400, 404, 409) keep their own message, e.g. `"name and url are required"`.
+- A server error (5xx) never carries a stack trace, a file path, an upstream service's reply or a request header. A failing provider is named with its HTTP status only (e.g. `"GitHub API error 401"`).
+- Every answer has an `X-Request-Id` header, and error answers also have `requestId`. Quote it when you report a problem.
+- The full detail is in the server log under the same `requestId`. Tokens are scrubbed from the log: the `Authorization` and `Cookie` headers, and secret-looking env values (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*_PAT`).
+- There is no switch to put the detail in the answer; for local debugging, read the log (`LOG_LEVEL=debug` for more).
+
+Workflow data is not an error answer: `GET /workflows/:id` still returns a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
+
 ## Docker
+
+The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev`) plus the built `dist/`.
 
 Pre-built images are published on every push to `main`:
 
