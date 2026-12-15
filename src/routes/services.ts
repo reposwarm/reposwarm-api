@@ -2,15 +2,16 @@ import { Router, Request, Response } from 'express'
 import { ServiceInfo } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
 import { sendError, scrub } from '../middleware/error-handler.js'
-import { execSync, spawn } from 'child_process'
+import { execFileSync } from 'child_process'
 import { readFileSync, existsSync } from 'fs'
 import { join, basename } from 'path'
-import os from 'os'
+import {
+  INSTALL_DIR, KNOWN_SERVICES, COMPOSE_FILE, hostControlEnabled, requireHostControl, isKnownService,
+  ownedPid, isRunning, stopOwned, startDetached, compose, hostProc, dropExecKeys,
+} from '../utils/host-control.js'
+import { workerEnv } from './workers.js'
 
 const router = Router()
-const INSTALL_DIR = process.env.REPOSWARM_INSTALL_DIR || join(os.homedir(), 'reposwarm')
-
-const KNOWN_SERVICES = ['api', 'worker', 'temporal', 'ui']
 const DEFAULT_PORTS: Record<string, number> = {
   api: parseInt(process.env.PORT || '3000'),
   worker: 0,
@@ -18,43 +19,32 @@ const DEFAULT_PORTS: Record<string, number> = {
   ui: parseInt(process.env.UI_PORT || '3001'),
 }
 
-function findPID(service: string): number {
-  const patterns: Record<string, string[]> = {
-    api: ['node.*reposwarm-api', 'node.*dist/index'],
-    worker: ['python.*src.worker', 'python.*worker'],
-    temporal: ['temporal-server'],
-    ui: ['next-server', 'node.*reposwarm-ui'],
-  }
-  for (const pattern of (patterns[service] || [])) {
-    try {
-      const out = execSync(`pgrep -f '${pattern}'`, { encoding: 'utf-8', timeout: 3000 }).trim()
-      const pid = parseInt(out.split('\n')[0])
-      if (pid > 0) return pid
-    } catch { /* not found */ }
-  }
-  return 0
-}
-
-function isRunning(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch { return false }
-}
-
+// systemd / docker probes run commands, so only when host control is on.
 function detectManager(service: string): string {
-  try {
-    const out = execSync(`systemctl is-active reposwarm-${service} 2>/dev/null`, { encoding: 'utf-8', timeout: 3000 }).trim()
-    if (out === 'active') return 'systemd'
-  } catch { /* */ }
-  try {
-    const out = execSync(`docker ps --filter name=${service} --format '{{.Names}}' 2>/dev/null`, { encoding: 'utf-8', timeout: 3000 }).trim()
-    if (out) return 'docker'
-  } catch { /* */ }
-  if (findPID(service) > 0) return 'process'
+  if (hostControlEnabled()) {
+    try {
+      const out = execFileSync('systemctl', ['is-active', `reposwarm-${service}`], { encoding: 'utf-8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      if (out === 'active') return 'systemd'
+    } catch { /* */ }
+    try {
+      const out = execFileSync('docker', ['ps', '--filter', `name=${service}`, '--format', '{{.Names}}'], { encoding: 'utf-8', timeout: 3000, stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+      if (out) return 'docker'
+    } catch { /* */ }
+  }
+  if (ownedPid(service) > 0) return 'process'
   return ''
+}
+
+// Answer for an unknown service name, and for the API acting on itself.
+function rejectName(name: string, res: Response): boolean {
+  if (!isKnownService(name)) { res.status(404).json({ error: `Unknown service: ${name}` }); return true }
+  if (name === 'api') { res.status(409).json({ error: 'The API cannot stop or start itself. Use: reposwarm restart api' }); return true }
+  return false
 }
 
 function gatherServices(): ServiceInfo[] {
   return KNOWN_SERVICES.map(name => {
-    const pid = findPID(name)
+    const pid = ownedPid(name)
     return {
       name,
       pid,
@@ -108,71 +98,45 @@ router.get('/services/:name/logs', async (req: Request, res: Response) => {
 })
 
 // POST /services/:name/restart
-router.post('/services/:name/restart', async (req: Request, res: Response) => {
+router.post('/services/:name/restart', requireHostControl, async (req: Request, res: Response) => {
   const name = req.params.name as string
-  if (!KNOWN_SERVICES.includes(name)) {
-    return res.status(400).json({ error: `Unknown service: ${name}` })
-  }
+  if (rejectName(name, res)) return
 
   // Stop
-  const pid = findPID(name)
-  if (pid > 0) {
-    try { process.kill(pid, 'SIGTERM') } catch { /* */ }
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    if (isRunning(pid)) try { process.kill(pid, 'SIGKILL') } catch { /* */ }
-  }
-
-  await new Promise(resolve => setTimeout(resolve, 500))
+  await stopOwned(name)
+  await hostProc.sleep(500)
 
   // Start
   let newPid = 0
   const svcDir = join(INSTALL_DIR, name)
   const envVars = readEnvFile(join(svcDir, '.env'))
-  const env = { ...process.env, ...envVars }
 
   try {
     switch (name) {
-      case 'api': {
-        const child = spawn('node', ['dist/index.js'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-        child.unref()
-        newPid = child.pid || 0
-        break
-      }
       case 'worker': {
         // In Docker mode, use docker compose to restart the worker container
-        const composeFile = join(INSTALL_DIR, 'temporal', 'docker-compose.yml')
-        if (existsSync(composeFile)) {
+        if (existsSync(COMPOSE_FILE)) {
           try {
-            execSync(`docker compose -f ${composeFile} up -d --force-recreate worker`, { timeout: 30000 })
+            compose(['up', '-d', '--force-recreate', 'worker'])
             logger.info({ service: name }, 'Worker restarted via docker compose')
           } catch (e: any) {
             logger.error({ service: name, error: e.message }, 'Docker compose restart failed')
           }
         } else {
-          const child = spawn('python3', ['-m', 'src.worker'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-          child.on('error', (err) => { logger.error({ error: err.message }, 'spawn python3 failed') })
-          child.on('error', (err) => {
-            logger.error({ service: name, error: err.message }, 'Failed to spawn worker (python3 not found?)')
-          })
-          child.unref()
-          newPid = child.pid || 0
+          newPid = startDetached(name, 'python3', ['-m', 'src.worker'], workerEnv(envVars))
         }
         break
       }
       case 'temporal': {
-        const composeFile = join(INSTALL_DIR, 'temporal', 'docker-compose.yml')
-        if (existsSync(composeFile)) {
-          execSync(`docker compose -f ${composeFile} up -d`, { timeout: 30000 })
-        }
+        if (existsSync(COMPOSE_FILE)) compose(['up', '-d', '--force-recreate', 'temporal'])
         break
       }
       case 'ui': {
-        const child = spawn('npm', ['start'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-        child.unref()
-        newPid = child.pid || 0
+        newPid = startDetached(name, 'npm', ['start'], dropExecKeys(envVars))
         break
       }
     }
+    if (newPid < 0) return res.status(409).json({ error: `${name} is still running` })
     logger.info({ service: name, pid: newPid }, 'Service restarted')
     res.json({ data: { service: name, status: 'restarted', pid: newPid } })
   } catch (err: any) {
@@ -181,8 +145,11 @@ router.post('/services/:name/restart', async (req: Request, res: Response) => {
 })
 
 // POST /services/:name/upgrade — git pull + npm install + npm build + restart
-router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
+router.post('/services/:name/upgrade', requireHostControl, async (req: Request, res: Response) => {
   const name = req.params.name as string
+  if (!isKnownService(name)) {
+    return res.status(404).json({ error: `Unknown service: ${name}` })
+  }
   if (!['api', 'ui', 'worker'].includes(name)) {
     return res.status(400).json({ error: `Cannot upgrade service: ${name}` })
   }
@@ -205,7 +172,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
 
     // Git pull
     logger.info({ service: name }, 'Upgrading: git pull')
-    const pullOutput = execSync('git pull', { cwd: svcDir, encoding: 'utf-8', timeout: 30000 }).trim()
+    const pullOutput = execFileSync('git', ['pull'], { cwd: svcDir, encoding: 'utf-8', timeout: 30000 }).trim()
     const alreadyUpToDate = pullOutput.includes('Already up to date') || pullOutput.includes('Already up-to-date')
 
     if (alreadyUpToDate && !req.body?.force) {
@@ -223,7 +190,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
     // npm install (if package.json exists)
     if (existsSync(pkgPath)) {
       logger.info({ service: name }, 'Upgrading: npm install')
-      execSync('npm install --production', { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
+      execFileSync('npm', ['install', '--production'], { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
     }
 
     // Build (if build script exists)
@@ -232,7 +199,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
         const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8'))
         if (pkg.scripts?.build) {
           logger.info({ service: name }, 'Upgrading: npm run build')
-          execSync('npm run build', { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
+          execFileSync('npm', ['run', 'build'], { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
         }
       } catch { /* */ }
     }
@@ -241,7 +208,7 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
     const reqFile = join(svcDir, 'requirements.txt')
     if (existsSync(reqFile)) {
       logger.info({ service: name }, 'Upgrading: pip install')
-      execSync('pip3 install -r requirements.txt', { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
+      execFileSync('pip3', ['install', '-r', 'requirements.txt'], { cwd: svcDir, timeout: 120000, stdio: 'pipe' })
     }
 
     // Get new version
@@ -257,29 +224,18 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
     // Restart the service (skip for self if name is api — we'll handle that separately)
     let restarted = false
     if (name !== 'api') {
-      const pid = findPID(name)
-      if (pid > 0) {
-        try { process.kill(pid, 'SIGTERM') } catch { /* */ }
-        await new Promise(resolve => setTimeout(resolve, 2000))
-        if (isRunning(pid)) try { process.kill(pid, 'SIGKILL') } catch { /* */ }
-      }
-      await new Promise(resolve => setTimeout(resolve, 500))
+      await stopOwned(name)
+      await hostProc.sleep(500)
 
       const envVars = readEnvFile(join(svcDir, '.env'))
-      const env = { ...process.env, ...envVars }
 
       switch (name) {
         case 'worker': {
-          const child = spawn('python3', ['-m', 'src.worker'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-          child.on('error', (err) => { logger.error({ error: err.message }, 'spawn python3 failed') })
-          child.unref()
-          restarted = true
+          restarted = startDetached(name, 'python3', ['-m', 'src.worker'], workerEnv(envVars)) > 0
           break
         }
         case 'ui': {
-          const child = spawn('npm', ['start'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-          child.unref()
-          restarted = true
+          restarted = startDetached(name, 'npm', ['start'], dropExecKeys(envVars)) > 0
           break
         }
       }
@@ -308,21 +264,19 @@ router.post('/services/:name/upgrade', async (req: Request, res: Response) => {
 })
 
 // POST /services/:name/stop
-router.post('/services/:name/stop', async (req: Request, res: Response) => {
+router.post('/services/:name/stop', requireHostControl, async (req: Request, res: Response) => {
   const name = req.params.name as string
-  const pid = findPID(name)
+  if (rejectName(name, res)) return
+  const { pid, stopped } = await stopOwned(name)
+  if (pid > 0 && !stopped) return res.status(409).json({ error: `${name} did not stop (pid ${pid})` })
   if (pid > 0) {
-    try { process.kill(pid, 'SIGTERM') } catch { /* */ }
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    if (isRunning(pid)) try { process.kill(pid, 'SIGKILL') } catch { /* */ }
     return res.json({ data: { service: name, status: 'stopped', pid } })
   }
 
   if (name === 'temporal') {
-    const composeFile = join(INSTALL_DIR, 'temporal', 'docker-compose.yml')
-    if (existsSync(composeFile)) {
+    if (existsSync(COMPOSE_FILE)) {
       try {
-        execSync(`docker compose -f ${composeFile} down`, { timeout: 30000 })
+        compose(['stop', 'temporal'])
         return res.json({ data: { service: name, status: 'stopped' } })
       } catch { /* */ }
     }
@@ -332,35 +286,28 @@ router.post('/services/:name/stop', async (req: Request, res: Response) => {
 })
 
 // POST /services/:name/start
-router.post('/services/:name/start', async (req: Request, res: Response) => {
+router.post('/services/:name/start', requireHostControl, async (req: Request, res: Response) => {
   const name = req.params.name as string
+  if (rejectName(name, res)) return
   // Same as restart but without the stop step
   const svcDir = join(INSTALL_DIR, name)
   const envVars = readEnvFile(join(svcDir, '.env'))
-  const env = { ...process.env, ...envVars }
   let newPid = 0
 
   try {
     switch (name) {
-      case 'api': {
-        const child = spawn('node', ['dist/index.js'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-        child.unref(); newPid = child.pid || 0; break
-      }
       case 'worker': {
-        const child = spawn('python3', ['-m', 'src.worker'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-          child.on('error', (err) => { logger.error({ error: err.message }, 'spawn python3 failed') })
-        child.unref(); newPid = child.pid || 0; break
+        newPid = startDetached(name, 'python3', ['-m', 'src.worker'], workerEnv(envVars)); break
       }
       case 'temporal': {
-        const composeFile = join(INSTALL_DIR, 'temporal', 'docker-compose.yml')
-        if (existsSync(composeFile)) execSync(`docker compose -f ${composeFile} up -d`, { timeout: 30000 })
+        if (existsSync(COMPOSE_FILE)) compose(['up', '-d', 'temporal'])
         break
       }
       case 'ui': {
-        const child = spawn('npm', ['start'], { cwd: svcDir, env, detached: true, stdio: 'ignore' })
-        child.unref(); newPid = child.pid || 0; break
+        newPid = startDetached(name, 'npm', ['start'], dropExecKeys(envVars)); break
       }
     }
+    if (newPid < 0) return res.status(409).json({ error: `${name} is already running` })
     res.json({ data: { service: name, status: 'started', pid: newPid } })
   } catch (err: any) {
     sendError(req, res, 500, `Failed to start ${name}`, err)
