@@ -1,87 +1,261 @@
 import { Router } from 'express'
 import * as temporal from '../services/temporal.js'
 import * as dynamodb from '../services/dynamodb.js'
+import { logger } from '../middleware/logger.js'
+import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
 
 const router = Router()
 
-router.post('/investigate/single', async (req, res) => {
-  console.log(`[INVESTIGATE] POST /investigate/single called at ${Date.now()} from ${req.ip} body=${JSON.stringify(req.body)}`)
-  // Accept both snake_case (CLI) and camelCase (UI) parameter formats
-  const { repo_name, repoName, repo_url, repoUrl, model, chunk_size, chunkSize, force } = req.body
-  const resolvedRepoName = repo_name || repoName
-  const resolvedRepoUrl = repo_url || repoUrl
-  const resolvedChunkSize = chunk_size || chunkSize
+// Payloads must match the worker's request models, field for field
+// (reposwarm/reposwarm src/models/workflows.py). Pydantic drops unknown keys,
+// so a misplaced field is lost silently. tests/contract/ checks the shapes
+// against a copy of the worker's field list.
+//
+// The ranges below are the worker's own (pydantic Field limits and
+// WorkflowConfig.validate_*), so a bad value gets a 400 here instead of a
+// failed workflow run. Nothing is refused that the worker would take.
 
-  if (!resolvedRepoName) { res.status(400).json({ error: 'repo_name is required' }); return }
+type Check = { value?: unknown; error?: string }
 
-  let url = resolvedRepoUrl
+function optionalModel(raw: unknown): Check {
+  if (raw === undefined || raw === null) return {}
+  if (typeof raw !== 'string') return { error: 'model must be a string, e.g. claude-sonnet-5-5' }
+  return { value: raw.trim() || undefined }
+}
+
+function optionalNumber(name: string, raw: unknown, min: number, max: number, integer: boolean): Check {
+  if (raw === undefined || raw === null) return {}
+  // Numeric strings were accepted before (Number(...)); keep them working.
+  if (typeof raw === 'string' && /^\d+(\.\d+)?$/.test(raw)) raw = Number(raw)
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || (integer && !Number.isInteger(raw)) || raw < min || raw > max) {
+    return { error: `${name} must be ${integer ? 'an integer' : 'a number'} from ${min} to ${max}` }
+  }
+  return { value: raw }
+}
+
+// The values pydantic's lax bool takes, so "false" means false.
+const TRUE = new Set(['true', '1', 'yes', 'y', 'on', 't'])
+const FALSE = new Set(['false', '0', 'no', 'n', 'off', 'f'])
+
+function optionalBoolean(name: string, raw: unknown): Check {
+  if (raw === undefined || raw === null) return { value: false }
+  if (typeof raw === 'boolean') return { value: raw }
+  if (raw === 1 || raw === 0) return { value: raw === 1 }
+  if (typeof raw === 'string' && TRUE.has(raw.trim().toLowerCase())) return { value: true }
+  if (typeof raw === 'string' && FALSE.has(raw.trim().toLowerCase())) return { value: false }
+  return { error: `${name} must be true or false` }
+}
+
+// Temporal's default workflow ID limit is 1000 characters.
+const MAX_REPO_NAME = 500
+// A repos list on /investigate/daily starts one run per repo; cap the count.
+const MAX_REPOS = 50
+
+function repoNameError(name: unknown): string | undefined {
+  if (name === undefined || name === null || name === '') return 'repo_name is required'
+  if (typeof name !== 'string') return 'repo_name must be a string'
+  if (!name.trim()) return 'repo_name must not be blank'
+  if (name.length > MAX_REPO_NAME) return `repo_name must be at most ${MAX_REPO_NAME} characters`
+}
+
+/** The model override to send, and a warning when the asked model is not sent as given. */
+function modelOverride(asked: unknown, warnings: string[]): string | undefined {
+  if (typeof asked !== 'string' || !asked) return undefined
+  const provider = workerProvider()
+  const choice = chooseModel(asked, provider)
+  if (choice.warning) {
+    warnings.push(choice.warning)
+    logger.warn({ asked: shortModel(asked), sent: choice.model ?? null, provider }, choice.warning)
+  }
+  return choice.model
+}
+
+interface RunOptions { model?: string; maxTokens?: number; force: boolean }
+interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; error?: string }
+
+/** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
+async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
+  const repo = repoName.trim()
+  let url = repoUrl
   if (!url) {
     // If repo_name looks like a URL, use it directly
-    if (resolvedRepoName.startsWith('http://') || resolvedRepoName.startsWith('https://') || resolvedRepoName.startsWith('git@')) {
-      url = resolvedRepoName
+    if (repo.startsWith('http://') || repo.startsWith('https://') || repo.startsWith('git@')) {
+      url = repo
     } else {
-      const repo = await dynamodb.getRepo(resolvedRepoName)
-      if (repo) url = repo.url
+      const found = await dynamodb.getRepo(repo)
+      if (found) url = found.url
     }
   }
+  // The worker refuses an empty or non-http(s) URL.
+  if (!url) return { repo, status: 'rejected', error: `repo_url is required: no repo named '${repo}' is registered` }
+  if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
+    return { repo, status: 'rejected', error: 'repo_url must start with http:// or https://' }
+  }
+
+  // InvestigateSingleRepoRequest: repo_name, repo_url, repo_type, force,
+  // config_overrides { claude_model, max_tokens, temperature, sleep_hours,
+  // chunk_size, force_section }. No override: the worker uses its own
+  // configured model (ANTHROPIC_MODEL) and max tokens.
+  const workflowInput: Record<string, unknown> = { repo_name: repo, repo_url: url, force: opts.force }
+  const overrides: Record<string, unknown> = {}
+  if (opts.model) overrides.claude_model = opts.model
+  if (opts.maxTokens !== undefined) overrides.max_tokens = opts.maxTokens
+  if (Object.keys(overrides).length) workflowInput.config_overrides = overrides
 
   // Use a deterministic workflow ID to prevent duplicates
   // Temporal will reject if a workflow with this ID is already running
   const ts = Math.floor(Date.now() / 1000) // 1-second granularity prevents rapid double-submits
-  const workflowId = `investigate-single-${resolvedRepoName}-${ts}`
+  const workflowId = `investigate-single-${repo}-${ts}`
   try {
-    await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [{
-      repo_name: resolvedRepoName,
-      repo_url: url || '',
-      model: model || 'claude-sonnet-5-5',
-      chunk_size: resolvedChunkSize || 10,
-      force: Boolean(force),
-    }])
-    res.status(202).json({ data: { workflowId, status: 'started' } })
+    await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [workflowInput])
+    return { repo, status: 'started', workflowId }
   } catch (err: any) {
     if (err?.message?.includes('already exists') || err?.code === 6) {
-      res.status(409).json({ error: 'workflow already running for this repo', workflowId })
-    } else {
-      throw err
+      return { repo, status: 'already_running', workflowId, error: 'workflow already running for this repo' }
     }
+    throw err
   }
+}
+
+function firstError(checks: Record<string, Check>): string | undefined {
+  return Object.values(checks).find(c => c.error)?.error
+}
+
+router.post('/investigate/single', async (req, res) => {
+  console.log(`[INVESTIGATE] POST /investigate/single called at ${Date.now()} from ${req.ip} body=${JSON.stringify(req.body)}`)
+  // Accept both snake_case (CLI) and camelCase (UI) parameter formats
+  const { repo_name, repoName, repo_url, repoUrl, model, chunk_size, chunkSize, max_tokens, maxTokens, force } = req.body || {}
+  const name = repo_name || repoName
+
+  const nameError = repoNameError(name)
+  if (nameError) { res.status(400).json({ error: nameError }); return }
+  const checks = {
+    model: optionalModel(model),
+    max_tokens: optionalNumber('max_tokens', max_tokens ?? maxTokens, 100, 21000, true),
+    force: optionalBoolean('force', force),
+  }
+  const error = firstError(checks)
+  if (error) { res.status(400).json({ error }); return }
+
+  const warnings: string[] = []
+  const result = await startSingleRun(name, repo_url || repoUrl, {
+    model: modelOverride(checks.model.value, warnings),
+    maxTokens: checks.max_tokens.value as number | undefined,
+    force: checks.force.value as boolean,
+  })
+  if (result.status === 'rejected') { res.status(400).json({ error: result.error }); return }
+  if (result.status === 'already_running') { res.status(409).json({ error: result.error, workflowId: result.workflowId }); return }
+
+  // chunk_size is how many repos run in parallel; a single-repo run has no
+  // use for it and the worker ignores it there. Clients (CLI, UI) still send
+  // it, so it is accepted, not forwarded, and named in the response.
+  const ignored = (chunk_size ?? chunkSize) !== undefined ? ['chunk_size'] : []
+  res.status(202).json({ data: {
+    workflowId: result.workflowId, status: 'started',
+    ...(ignored.length ? { ignored } : {}),
+    ...(warnings.length ? { warnings } : {}),
+  } })
 })
 
 router.post('/investigate/daily', async (req, res) => {
   // Accept both snake_case (CLI) and camelCase (UI) parameter formats
+  const body = req.body || {}
   const {
     sleep_hours, sleepHours,
     chunk_size, chunkSize,
     model,
     max_tokens, maxTokens,
-    force = false,
-  } = req.body || {}
+    force,
+    repos,
+  } = body
 
-  const resolvedSleepHours = sleep_hours ?? sleepHours ?? 24
-  const resolvedChunkSize = chunk_size ?? chunkSize ?? 10
-  const resolvedMaxTokens = max_tokens ?? maxTokens
+  const checks = {
+    sleep_hours: optionalNumber('sleep_hours', sleep_hours ?? sleepHours ?? 24, 0.1, 168, false),
+    chunk_size: optionalNumber('chunk_size', chunk_size ?? chunkSize ?? 10, 1, 20, true),
+    max_tokens: optionalNumber('max_tokens', max_tokens ?? maxTokens, 100, 21000, true),
+    model: optionalModel(model),
+    force: optionalBoolean('force', force),
+  }
+  const error = firstError(checks)
+  if (error) { res.status(400).json({ error }); return }
+  const warnings: string[] = []
+  const chosenModel = modelOverride(checks.model.value, warnings)
+
+  // A repos list (the UI's custom trigger): the worker's batch run cannot
+  // take one and would run every enabled repo, so start one single-repo run
+  // per listed repo instead. null and [] mean no list.
+  if (repos !== undefined && repos !== null && !(Array.isArray(repos) && repos.length === 0)) {
+    if (!Array.isArray(repos)) { res.status(400).json({ error: 'repos must be a list of repo names' }); return }
+    const badIndex = repos.findIndex(r => repoNameError(r))
+    if (badIndex >= 0) {
+      res.status(400).json({ error: `repos[${badIndex}]: ${repoNameError(repos[badIndex])!.replace('repo_name ', '')}` }); return
+    }
+    const trimmed = repos.map((r: string) => r.trim())
+    const names = [...new Set(trimmed)]
+    const duplicates = [...new Set(trimmed.filter((r, i) => trimmed.indexOf(r) !== i))]
+    if (names.length > MAX_REPOS) {
+      res.status(400).json({ error: `repos may list at most ${MAX_REPOS} repos; got ${names.length}` }); return
+    }
+    const runs: RunResult[] = []
+    for (const name of names) {
+      try {
+        runs.push(await startSingleRun(name, undefined, {
+          model: chosenModel,
+          maxTokens: checks.max_tokens.value as number | undefined,
+          force: checks.force.value as boolean,
+        }))
+      } catch (err) {
+        // Keep going: report the runs that did start, and this one as failed.
+        logger.error({ err, repo: name }, 'fan-out: could not start the run')
+        runs.push({ repo: name, status: 'failed', error: 'could not start the run (workflow service error); retry this repo' })
+      }
+    }
+    const started = runs.filter(r => r.status === 'started').length
+    // sleep_hours and chunk_size belong to the batch run; one run per repo has no use for them.
+    const ignored = [
+      ...((sleep_hours ?? sleepHours) !== undefined ? ['sleep_hours'] : []),
+      ...((chunk_size ?? chunkSize) !== undefined ? ['chunk_size'] : []),
+    ]
+    const data = {
+      status: started ? 'started' : 'not_started',
+      mode: 'per_repo',
+      started,
+      runs,
+      ...(duplicates.length ? { duplicates_removed: duplicates } : {}),
+      ...(ignored.length ? { ignored } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    }
+    if (started) { res.status(202).json({ data }); return }
+    if (runs.some(r => r.status === 'failed')) {
+      res.status(503).json({ error: 'no run started: the workflow service failed', data }); return
+    }
+    if (runs.some(r => r.status === 'already_running')) { res.status(202).json({ data }); return }
+    res.status(400).json({ error: 'no run started: ' + runs.map(r => `${r.repo}: ${r.error}`).join('; '), data })
+    return
+  }
 
   const workflowId = `investigate-daily-${Date.now()}`
 
-  // InvestigateReposRequest Pydantic model fields:
-  //   force, claude_model, max_tokens, sleep_hours, chunk_size, iteration_count
+  // InvestigateReposRequest: force, claude_model, max_tokens, sleep_hours,
+  // chunk_size, iteration_count
   const workflowInput: Record<string, unknown> = {
-    force: Boolean(force),
-    sleep_hours: Number(resolvedSleepHours),
-    chunk_size: Number(resolvedChunkSize),
+    force: checks.force.value,
+    sleep_hours: checks.sleep_hours.value,
+    chunk_size: checks.chunk_size.value,
     iteration_count: 0,
   }
-  if (model) workflowInput.claude_model = model
-  if (resolvedMaxTokens) workflowInput.max_tokens = Number(resolvedMaxTokens)
+  if (chosenModel) workflowInput.claude_model = chosenModel
+  if (checks.max_tokens.value !== undefined) workflowInput.max_tokens = checks.max_tokens.value
 
   await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
   res.status(202).json({
     data: {
       workflowId,
       status: 'started',
-      sleepHours: resolvedSleepHours,
-      chunkSize: resolvedChunkSize,
-      force,
+      sleepHours: checks.sleep_hours.value,
+      chunkSize: checks.chunk_size.value,
+      force: checks.force.value,
+      ...(warnings.length ? { warnings } : {}),
     }
   })
 })

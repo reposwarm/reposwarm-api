@@ -1,0 +1,77 @@
+{
+  "_source": "reposwarm/reposwarm src/models/workflows.py; regenerate with tests/contract/refresh_worker_fields.py",
+  "InvestigateSingleRepoWorkflow": {
+    "repo_name": {
+      "type": "str",
+      "required": true
+    },
+    "repo_url": {
+      "type": "str",
+      "required": true
+    },
+    "repo_type": {
+      "type": "str",
+      "required": false
+    },
+    "force": {
+      "type": "bool",
+      "required": false
+    },
+    "config_overrides": {
+      "type": "ConfigOverrides",
+      "required": false
+    }
+  },
+  "InvestigateSingleRepoWorkflow.config_overrides": {
+    "claude_model": {
+      "type": "str",
+      "required": false
+    },
+    "max_tokens": {
+      "type": "int",
+      "required": false
+    },
+    "temperature": {
+      "type": "float",
+      "required": false
+    },
+    "sleep_hours": {
+      "type": "float",
+      "required": false
+    },
+    "chunk_size": {
+      "type": "int",
+      "required": false
+    },
+    "force_section": {
+      "type": "str",
+      "required": false
+    }
+  },
+  "InvestigateReposWorkflow": {
+    "force": {
+      "type": "bool",
+      "required": false
+    },
+    "claude_model": {
+      "type": "str",
+      "required": false
+    },
+    "max_tokens": {
+      "type": "int",
+      "required": false
+    },
+    "sleep_hours": {
+      "type": "float",
+      "required": false
+    },
+    "chunk_size": {
+      "type": "int",
+      "required": false
+    },
+    "iteration_count": {
+      "type": "int",
+      "required": false
+    }
+  }
+}
