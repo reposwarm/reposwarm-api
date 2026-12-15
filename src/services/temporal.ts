@@ -245,21 +245,81 @@ export async function startWorkflow(workflowType: string, workflowId: string, ar
   return handle.firstExecutionRunId
 }
 
-/** Whether the latest run of this id is open (running or paused). Not found, or any error, is false: callers rely on startWorkflow's own refusal. */
-export async function isWorkflowRunning(workflowId: string): Promise<boolean> {
+/** An open run as Temporal's visibility list shows it. */
+export interface OpenRun { workflowId: string; runId: string; startTime: string }
+
+/**
+ * Every open run of one workflow type. The query uses only `=` and `AND` on
+ * WorkflowType and ExecutionStatus, which SQL and Elasticsearch visibility
+ * both take (Temporal 1.29, the version the deploy templates pin). The list
+ * lags a start by the visibility delay (usually well under a second).
+ */
+export async function listOpenRuns(workflowType: string): Promise<OpenRun[]> {
+  const query = encodeURIComponent(`WorkflowType='${workflowType}' AND ExecutionStatus='Running'`)
+  const runs: OpenRun[] = []
+  let token = ''
+  // shortcut: at most 20 pages of 1000; upgrade if one install ever has more open runs.
+  for (let page = 0; page < 20; page++) {
+    const data = await temporalGet(`/workflows?query=${query}&maximumPageSize=1000${token ? `&nextPageToken=${encodeURIComponent(token)}` : ''}`)
+    for (const e of data.executions || []) {
+      if (e.execution?.workflowId && e.execution?.runId) {
+        runs.push({ workflowId: e.execution.workflowId, runId: e.execution.runId, startTime: e.startTime || '' })
+      }
+    }
+    token = data.nextPageToken || ''
+    if (!token) break
+  }
+  return runs
+}
+
+// Temporal's HTTP API shows a payload either as the JSON value itself
+// (payload shorthand) or as { metadata, data: base64 }.
+function decodePayload(p: any): unknown {
+  if (p && typeof p === 'object' && typeof p.data === 'string' && p.metadata) {
+    try { return JSON.parse(Buffer.from(p.data, 'base64').toString('utf-8')) } catch { return undefined }
+  }
+  return p
+}
+
+/** The first argument a run was started with (from its first history event), or undefined. */
+export async function startInput(workflowId: string, runId: string): Promise<any> {
+  const data = await temporalGet(`/workflows/${encodeURIComponent(workflowId)}/history?execution.runId=${encodeURIComponent(runId)}&maximumPageSize=1`)
+  const first = data.history?.events?.[0]
+  const attrs = first?.workflowExecutionStartedEventAttributes || first?.attributes
+  const payloads = attrs?.input?.payloads
+  return Array.isArray(payloads) ? decodePayload(payloads[0]) : undefined
+}
+
+/** Status and start time of one run (gRPC describe). */
+export async function describeRun(workflowId: string, runId: string): Promise<{ status: string; startTime: string }> {
+  const client = await getGrpcClient()
   try {
-    const client = await getGrpcClient()
-    const info = await client.workflow.getHandle(workflowId).describe()
-    return info.status?.name === 'RUNNING' || info.status?.name === 'PAUSED'
+    const info = await client.workflow.getHandle(workflowId, runId).describe()
+    return { status: info.status?.name || 'UNKNOWN', startTime: new Date(info.startTime).toISOString() }
   } catch (e) {
-    if (!notFound(e)) logger.warn({ err: e, workflowId }, 'Could not check whether the workflow is running')
-    return false
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
   }
 }
 
-export async function terminateWorkflow(workflowId: string, reason?: string): Promise<void> {
+/** A terminate of a run that is not open: 409, the caller named a closed run. */
+export class RunClosed extends PublicError {
+  status = 409
+  constructor(status: string) { super(`Workflow run is not running (${status.toLowerCase()}); nothing to terminate`) }
+}
+
+/**
+ * Terminate a workflow. With runId only that run, and only while it is open
+ * (a closed run is refused with 409). Without runId, the open run of the id
+ * (Temporal's own choice, as before).
+ */
+export async function terminateWorkflow(workflowId: string, reason?: string, runId?: string): Promise<void> {
   const client = await getGrpcClient()
-  const handle = client.workflow.getHandle(workflowId)
+  if (runId) {
+    const { status } = await describeRun(workflowId, runId)
+    if (status !== 'RUNNING' && status !== 'PAUSED') throw new RunClosed(status)
+  }
+  const handle = client.workflow.getHandle(workflowId, runId)
   try {
     await handle.terminate(reason || 'Terminated via API')
   } catch (e) {

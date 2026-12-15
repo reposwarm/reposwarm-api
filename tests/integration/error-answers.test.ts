@@ -94,6 +94,7 @@ afterEach(() => { vi.restoreAllMocks(); delete process.env.GITHUB_TOKEN })
 describe('central error handler', () => {
   it('Temporal start failure: generic 500 with a request id, no message/stack/token (NH-5)', async () => {
     mockSend.mockResolvedValue({ Item: undefined })
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({ executions: [] }) }) // nothing open
     mockWorkflowStart.mockRejectedValueOnce(poisoned())
     const res = await request.post('/investigate/single').set(AUTH).send({ repo_name: 'r', repo_url: 'https://example.com/r.git' })
     expect(res.status).toBe(500)

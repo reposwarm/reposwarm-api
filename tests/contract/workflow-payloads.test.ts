@@ -14,7 +14,7 @@ import { fileURLToPath } from 'url'
 
 const { mockStartWorkflow } = vi.hoisted(() => ({ mockStartWorkflow: vi.fn() }))
 vi.mock('../../src/utils/inference.js', () => ({ readWorkerEnv: vi.fn(() => ({})) }))
-vi.mock('../../src/services/temporal.js', () => ({ startWorkflow: mockStartWorkflow, isWorkflowRunning: vi.fn().mockResolvedValue(false) }))
+vi.mock('../../src/services/temporal.js', () => ({ startWorkflow: mockStartWorkflow, listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'RUNNING', startTime: '2026-12-15T10:00:00.000Z' }) }))
 vi.mock('../../src/services/dynamodb.js', () => ({
   getRepo: vi.fn().mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' }),
   listRepos: vi.fn().mockResolvedValue([{ name: 'my-repo', url: 'https://github.com/org/my-repo' }]),

@@ -30,7 +30,7 @@ const { mockStartWorkflow, mockGetRepo, mockListRepos } = vi.hoisted(() => ({
 // ── mock temporal (no real Temporal server) ──────────────────────────────────
 vi.mock('../../../src/services/temporal.js', () => ({
   startWorkflow: mockStartWorkflow,
-  isWorkflowRunning: vi.fn().mockResolvedValue(false),
+  listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'RUNNING', startTime: '2026-12-15T10:00:00.000Z' }),
 }))
 
 // ── mock dynamodb ────────────────────────────────────────────────────────────
@@ -391,7 +391,8 @@ describe('model from released callers never turns a working run into a failed on
   beforeEach(() => {
     vi.clearAllMocks()
     mockStartWorkflow.mockResolvedValue('wf')
-    mockGetRepo.mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' })
+    // one URL per name: two names with one URL are one repo (one run)
+    mockGetRepo.mockImplementation(async (name: string) => ({ name, url: `https://github.com/org/${name}` }))
   })
 
   const single = async (model: string) => {

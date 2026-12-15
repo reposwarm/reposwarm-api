@@ -33,7 +33,12 @@ router.get('/workflows/:id/history', async (req, res) => {
 })
 
 router.post('/workflows/:id/terminate', async (req, res) => {
-  await temporal.terminateWorkflow(req.params.id, req.body?.reason)
+  // Optional runId (body or query): end only that run, and refuse it once closed.
+  const runId = req.body?.runId ?? req.query.runId
+  if (runId !== undefined && (typeof runId !== 'string' || !runId.trim() || runId.length > 100)) {
+    res.status(400).json({ error: 'runId must be a non-empty string' }); return
+  }
+  await temporal.terminateWorkflow(req.params.id, req.body?.reason, runId?.trim())
   res.json({ data: { terminated: true } })
 })
 

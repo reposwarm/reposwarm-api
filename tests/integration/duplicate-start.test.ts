@@ -31,7 +31,10 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: { start: mockWorkflowStart } } })
+  Client: vi.fn().mockImplementation(function () { return { workflow: {
+    start: mockWorkflowStart,
+    getHandle: () => ({ describe: async () => ({ status: { name: 'RUNNING' }, startTime: new Date('2026-12-15T10:00:00Z') }) }),
+  } } })
 }))
 // Safety on a shared host: nothing here may signal or spawn a real process.
 vi.mock('child_process', () => ({
@@ -39,6 +42,9 @@ vi.mock('child_process', () => ({
   execFileSync: vi.fn(() => { throw new Error('execFileSync is stubbed in tests') }),
   spawn: vi.fn(() => { throw new Error('spawn is stubbed in tests') }),
 }))
+
+// Temporal's visibility list: nothing open.
+vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ executions: [] }) })))
 
 import supertest from 'supertest'
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, NamespaceNotFoundError, ServiceError } from '@temporalio/client'
@@ -69,7 +75,7 @@ beforeEach(() => {
   mockSend.mockImplementation(async (cmd: any) => cmd._type === 'Get'
     ? { Item: { repository_name: cmd.Key.repository_name, url: `https://github.com/o/${cmd.Key.repository_name}` } }
     : { Items: ['is-obj', 'a', 'b'].map(n => ({ repository_name: n, analysis_timestamp: 0, url: `https://github.com/o/${n}` })) })
-  mockWorkflowStart.mockResolvedValue({ workflowId: 'wf' })
+  mockWorkflowStart.mockResolvedValue({ workflowId: 'wf', firstExecutionRunId: 'r1' })
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
     vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => { logged.push(JSON.stringify(args)) }) as any)
@@ -124,7 +130,7 @@ describe('duplicate start: 409 on every start route (N4)', () => {
     mockWorkflowStart.mockRejectedValueOnce(alreadyStarted())
     const res = await dailyBatch()
     expect(res.status).toBe(409)
-    expect(res.body.error).toBe('a daily investigation is already running (investigate-daily)')
+    expect(res.body.error).toMatch(/^a daily investigation is already running \(investigate-daily-\d+\)$/)
     expectNoInternals(res)
   })
 
