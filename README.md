@@ -81,9 +81,9 @@ A JSON error answer (any 4xx or 5xx) looks like this, whatever `NODE_ENV` is:
 - Two answers keep their own shape: `/ask` and `/ask/arch` answer `{ "data": { "success": false, "error": … } }` (on askbox failures `data` also has `requestId`), and `GET /wiki/:repo/raw` answers a plain-text 404.
 - The full detail is in the server log under the same `requestId`. There is no switch to put it in the answer; for local debugging read the log (`LOG_LEVEL=debug` for more).
 
-Tokens are kept out of the log:
+Tokens are kept out of the log, best-effort: the scrubber catches only the shapes listed here, and a secret in any other shape can still reach the log.
 
-- The logger scrubs every `err`, `error` and `detail` field of every log line: URL userinfo, `Bearer`/`Basic` values, `key`/`token`/`secret`/`password`-style `name: value` or `name=value` pairs, `sk-…`, `ghp_…`, `glpat-…`, `AKIA…`/`ASIA…` shapes, and the exact values of env vars whose names contain `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `ACCESS_KEY` or end in `_PAT` (values of 8+ chars).
+- The logger scrubs every `err`, `error` and `detail` field of every log line: URL userinfo, `Bearer`/`Basic` values, `key`/`token`/`secret`/`password`-style `name: value` or `name=value` pairs (also as `\"name\":\"value\"` inside an escaped JSON string), `sk-…`, `ghp_…`, `glpat-…`, `AKIA…`/`ASIA…` shapes, and the exact values of env vars whose names contain `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `ACCESS_KEY` or end in `_PAT` (values of 8+ chars).
 - Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
 - The request log has the method, the path without query string, and only the `host`, `user-agent`, `content-type`, `content-length`, `accept`, `origin` and `referer` (no query) headers.
 

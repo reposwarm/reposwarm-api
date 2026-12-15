@@ -49,6 +49,18 @@ describe('log scrubbing at the logger', () => {
     expect(log()).not.toContain(SHAPED)
   })
 
+  it.each([
+    ['one backslash', '{"code":13,"message":"rpc said {\\"api_key\\":\\"ZZJSONKEY-a1b2c3d4\\"} and token=ZZTOKVAL-9f8e7d6c"}'],
+    ['two backslashes', '{"message":"outer {\\\\"api_key\\\\":\\\\"ZZJSONKEY-a1b2c3d4\\\\"}"}'],
+    ['three backslashes', 'x {\\\\\\"client_secret\\\\\\": \\\\\\"ZZJSONKEY-a1b2c3d4\\\\\\"}'],
+  ])('a secret pair inside an escaped JSON string is scrubbed (%s)', async (_label, body) => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 500, text: async () => body })
+    expect(await healthCheck()).toBe(false)
+    expect(log()).toContain('Temporal health check failed')
+    expect(log()).not.toContain('ZZJSONKEY')
+    expect(log()).not.toContain('ZZTOKVAL')
+  })
+
   it("this request's bearer and a secret env value are scrubbed by exact value", async () => {
     mockFetch.mockRejectedValueOnce(new Error(`askbox refused ${AUTH_TOKEN} and ${ENV_SECRET}`))
     const res = await request.post('/ask/arch').set('Authorization', `Bearer ${AUTH_TOKEN}`).send({ question: 'q' })

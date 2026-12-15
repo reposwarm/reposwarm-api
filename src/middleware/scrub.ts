@@ -38,7 +38,8 @@ export function scrub(text: string, req?: Request, env?: Record<string, string |
   return out
     .replace(/\/\/[^\s/@:]*:[^\s/@]*@/g, `//${REDACTED}@`)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
-    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|pat|credential)[\w-]*"?\s*[:=]\s*"?)[^\s"',;&}]{4,}/gi, `$1${REDACTED}`)
+    // `\\*` before each quote: the pair may sit inside an escaped JSON string (\", \\\", ...).
+    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|pat|credential)[\w-]*\\*"?\s*[:=]\s*\\*"?)[^\s"'\\,;&}]{4,}/gi, `$1${REDACTED}`)
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)
 }
 
