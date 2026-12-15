@@ -14,6 +14,13 @@
  *   uses its own model, and the reply carries a warning saying so.
  *
  * It never picks a different model.
+ *
+ * Callers' built-in defaults are not a choice. The API cannot tell a default
+ * from a real pick, so it decides by value: us.anthropic.claude-sonnet-4-6
+ * (every released CLI up to v1.3.186, and the UI) is never sent, and
+ * claude-sonnet-5-5 (CLI v1.3.187) is not sent when the worker's provider is
+ * unknown or a proxy. On main these were dropped too, so the worker's own
+ * model runs, as before.
  */
 import { readFileSync } from 'fs'
 import { join, dirname } from 'path'
@@ -36,6 +43,14 @@ const BEDROCK_TO_PLAIN = new Map(Object.keys(BEDROCK).map(alias => [BEDROCK[alia
 // Bedrock cross-region prefixes the worker accepts (src/model_ids.py).
 const BEDROCK_PREFIX = /^(us|us-gov|eu|apac|jp|au|ca|in|global)\.anthropic\./
 const BEDROCK_ARN = /^arn:aws[a-z-]*:bedrock:/
+const OLD_CALLER_DEFAULT = 'us.anthropic.claude-sonnet-4-6'
+const CLI_DEFAULT = 'claude-sonnet-5-5'
+// Echoed values in warnings and logs are cut to this length.
+const MAX_ECHO = 100
+
+export function shortModel(model: string): string {
+  return model.length > MAX_ECHO ? `${model.slice(0, MAX_ECHO)}...` : model
+}
 
 /**
  * The provider the worker uses, read the way the worker reads it
@@ -57,13 +72,17 @@ export function chooseModel(raw: string, provider: WorkerProvider): ModelChoice 
   const asked = raw.trim()
   if (!asked) return {}
   // An alias from the table (sonnet, opus, ...) means that table entry.
+  const shown = shortModel(asked)
+  if (asked === OLD_CALLER_DEFAULT || (asked === CLI_DEFAULT && (provider === 'unknown' || provider === 'litellm'))) {
+    return { warning: `model '${shown}' is a caller's built-in default, so it is not sent; the run uses the worker's own model (ANTHROPIC_MODEL). To pick a model on purpose, set ANTHROPIC_MODEL on the worker or pass another model ID` }
+  }
   const id = PLAIN[asked] ?? asked
   const plain = PLAIN_IDS.has(id) ? id : BEDROCK_TO_PLAIN.get(id)
   const keep = (model: string): ModelChoice => (model === asked ? { model } : {
-    model, warning: `model '${asked}' sent as '${model}', the same model in the form this worker takes`,
+    model, warning: `model '${shown}' sent as '${model}', the same model in the form this worker takes`,
   })
   const skip = (why: string): ModelChoice => ({
-    warning: `model '${asked}' not sent (${why}); the run uses the worker's own model`,
+    warning: `model '${shown}' not sent (${why}); the run uses the worker's own model`,
   })
 
   if (provider === 'bedrock') {

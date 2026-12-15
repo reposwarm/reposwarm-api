@@ -23,11 +23,19 @@ type Row = [string, string, 'anthropic' | 'bedrock' | 'litellm' | 'unknown', str
 
 // The tester's M1 table: what released callers send today, per worker provider.
 const released: Row[] = [
-  // CLI default with no provider setup; UI Triggers default
-  ['CLI/UI default', 'us.anthropic.claude-sonnet-4-6', 'anthropic', 'claude-sonnet-4-6', true],
-  ['CLI/UI default', 'us.anthropic.claude-sonnet-4-6', 'bedrock', 'us.anthropic.claude-sonnet-4-6', false],
-  ['CLI/UI default', 'us.anthropic.claude-sonnet-4-6', 'litellm', 'claude-sonnet-4-6', true],
-  ['CLI/UI default', 'us.anthropic.claude-sonnet-4-6', 'unknown', 'claude-sonnet-4-6', true],
+  // CLI up to v1.3.186 and UI Triggers default: a built-in default, never sent
+  ['old caller default', 'us.anthropic.claude-sonnet-4-6', 'anthropic', undefined, true],
+  ['old caller default', 'us.anthropic.claude-sonnet-4-6', 'bedrock', undefined, true],
+  ['old caller default', 'us.anthropic.claude-sonnet-4-6', 'litellm', undefined, true],
+  ['old caller default', 'us.anthropic.claude-sonnet-4-6', 'unknown', undefined, true],
+  // CLI v1.3.187 default: not a choice where the provider is unknown or a proxy
+  ['CLI v1.3.187 default', 'claude-sonnet-5-5', 'unknown', undefined, true],
+  ['CLI v1.3.187 default', 'claude-sonnet-5-5', 'litellm', undefined, true],
+  ['CLI v1.3.187 default', 'claude-sonnet-5-5', 'anthropic', 'claude-sonnet-5-5', false],
+  ['CLI v1.3.187 default', 'claude-sonnet-5-5', 'bedrock', 'claude-sonnet-5-5', false],
+  // UI "Opus 4.6": a real choice
+  ['UI Opus 4.6', 'us.anthropic.claude-opus-4-6-v1', 'bedrock', 'us.anthropic.claude-opus-4-6-v1', false],
+  ['UI Opus 4.6', 'us.anthropic.claude-opus-4-6-v1', 'anthropic', 'claude-opus-4-6', true],
   // CLI embedded bundle after provider setup (retired)
   ['CLI embedded bundle', 'claude-sonnet-4-20250514', 'anthropic', undefined, true],
   ['CLI embedded bundle', 'claude-sonnet-4-20250514', 'bedrock', undefined, true],

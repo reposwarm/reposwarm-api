@@ -169,8 +169,8 @@ describe('POST /investigate/single — camelCase + snake_case parameter support'
     it.each([
       [{ repo_name: 'my-repo', model: 42 }, /model must be/],
       [{ repo_name: 'my-repo', force: 'maybe' }, /force must be true or false/],
-      [{ repo_name: '   ' }, /repo_name is required/],
-      [{ repo_name: 42 }, /repo_name is required/],
+      [{ repo_name: '   ' }, /repo_name must not be blank/],
+      [{ repo_name: 42 }, /repo_name must be a string/],
       [{ repo_name: 'x'.repeat(501) }, /at most 500/],
       [{ repo_name: 'my-repo', max_tokens: 50 }, /max_tokens must be/],
       [{ repo_name: 'my-repo', repo_url: 'git@github.com:org/my-repo.git' }, /http:\/\/ or https:\/\//],
@@ -343,7 +343,7 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
   it('accepts camelCase maxTokens', async () => {
     const res = await request(buildApp())
       .post('/investigate/daily')
-      .send({ maxTokens: 4096, model: 'claude-sonnet-5-5' })
+      .send({ maxTokens: 4096, model: 'claude-opus-5-5' })
 
     expect(res.status).toBe(202)
     expect(mockStartWorkflow).toHaveBeenCalledWith(
@@ -351,7 +351,7 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
       expect.any(String),
       [
         expect.objectContaining({
-          claude_model: 'claude-sonnet-5-5',
+          claude_model: 'claude-opus-5-5',
           max_tokens: 4096,
         }),
       ]
@@ -366,7 +366,8 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
     [{ model: 7 }, /model must be/],
     [{ force: 2 }, /force must be true or false/],
     [{ repos: 'a' }, /repos must be a list/],
-    [{ repos: ['a', ' '] }, /repos must be a list/],
+    [{ repos: ['a', ' '] }, /repos\[1\]: must not be blank/],
+    [{ repos: ['a', 7] }, /repos\[1\]: must be a string/],
     [{ repos: Array.from({ length: 51 }, (_, i) => `r${i}`) }, /at most 50/],
   ])('returns 400 for %j', async (body, error) => {
     const res = await request(buildApp()).post('/investigate/daily').send(body)
@@ -396,19 +397,60 @@ describe('model from released callers never turns a working run into a failed on
     return { res, payload: mockStartWorkflow.mock.calls[0]?.[2][0] }
   }
 
-  it('CLI/UI default us.anthropic.claude-sonnet-4-6 on a Claude API worker: same model, plain ID, warned', async () => {
-    mockWorkerEnv.mockReturnValue({ ANTHROPIC_API_KEY: 'k' })
-    const { res, payload } = await single('us.anthropic.claude-sonnet-4-6')
-    expect(res.status).toBe(202)
-    expect(payload.config_overrides).toEqual({ claude_model: 'claude-sonnet-4-6' })
-    expect(res.body.data.warnings[0]).toMatch(/sent as 'claude-sonnet-4-6'/)
+  // The tester's caller-default table: never a choice, on every provider.
+  const workers: [string, Record<string, string>][] = [
+    ['Claude API', { ANTHROPIC_API_KEY: 'k' }],
+    ['Bedrock eu-west-1', { CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-west-1' }],
+    ['LiteLLM', { ANTHROPIC_BASE_URL: 'http://proxy:4000' }],
+    ['unknown', {}],
+  ]
+  for (const [worker, env] of workers) {
+    it(`CLI v1.3.186 / UI default us.anthropic.claude-sonnet-4-6 on ${worker}: no override, warned`, async () => {
+      mockWorkerEnv.mockReturnValue(env)
+      const { res, payload } = await single('us.anthropic.claude-sonnet-4-6')
+      expect(res.status).toBe(202)
+      expect(payload).not.toHaveProperty('config_overrides')
+      expect(res.body.data.warnings[0]).toMatch(/built-in default.*worker's own model.*ANTHROPIC_MODEL/)
+    })
+
+    it(`UI custom trigger fan-out with the default on ${worker}: no override on any run`, async () => {
+      mockWorkerEnv.mockReturnValue(env)
+      const res = await request(buildApp()).post('/investigate/daily')
+        .send({ repos: ['a', 'b'], model: 'us.anthropic.claude-sonnet-4-6', chunkSize: 10 })
+      expect(res.status).toBe(202)
+      expect(mockStartWorkflow).toHaveBeenCalledTimes(2)
+      for (const call of mockStartWorkflow.mock.calls) expect(call[2][0]).not.toHaveProperty('config_overrides')
+      expect(res.body.data.warnings).toHaveLength(1)
+    })
+  }
+
+  it.each([['unknown', {}], ['LiteLLM', { ANTHROPIC_BASE_URL: 'http://proxy:4000' }]])(
+    'CLI v1.3.187 default claude-sonnet-5-5 on %s: no override, warned', async (_w, env) => {
+      mockWorkerEnv.mockReturnValue(env as Record<string, string>)
+      const { res, payload } = await single('claude-sonnet-5-5')
+      expect(payload).not.toHaveProperty('config_overrides')
+      expect(res.body.data.warnings[0]).toMatch(/built-in default/)
+    })
+
+  it.each([['Claude API', { ANTHROPIC_API_KEY: 'k' }], ['Bedrock', { CLAUDE_CODE_USE_BEDROCK: '1' }]])(
+    'claude-sonnet-5-5 on %s is a real choice: sent', async (_w, env) => {
+      mockWorkerEnv.mockReturnValue(env as Record<string, string>)
+      const { res, payload } = await single('claude-sonnet-5-5')
+      expect(payload.config_overrides).toEqual({ claude_model: 'claude-sonnet-5-5' })
+      expect(res.body.data).not.toHaveProperty('warnings')
+    })
+
+  it('UI "Opus 4.6" on Bedrock is a real choice: sent as is', async () => {
+    mockWorkerEnv.mockReturnValue({ CLAUDE_CODE_USE_BEDROCK: '1' })
+    const { payload } = await single('us.anthropic.claude-opus-4-6-v1')
+    expect(payload.config_overrides).toEqual({ claude_model: 'us.anthropic.claude-opus-4-6-v1' })
   })
 
-  it('same default on a Bedrock worker: sent as is, no warning', async () => {
-    mockWorkerEnv.mockReturnValue({ CLAUDE_CODE_USE_BEDROCK: '1' })
-    const { res, payload } = await single('us.anthropic.claude-sonnet-4-6')
-    expect(payload.config_overrides).toEqual({ claude_model: 'us.anthropic.claude-sonnet-4-6' })
-    expect(res.body.data).not.toHaveProperty('warnings')
+  it('a long model value is cut to 100 characters in the warning', async () => {
+    mockWorkerEnv.mockReturnValue({ ANTHROPIC_API_KEY: 'k' })
+    const { res } = await single('claude-' + 'x'.repeat(300))
+    expect(res.body.data.warnings[0].length).toBeLessThan(220)
+    expect(res.body.data.warnings[0]).toContain('...')
   })
 
   it.each([
@@ -512,6 +554,43 @@ describe('POST /investigate/daily with repos', () => {
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/no run started: missing:/)
     expect(mockStartWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('notes removed duplicates', async () => {
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['a', 'a', ' a ', 'b'] })
+    expect(res.body.data.duplicates_removed).toEqual(['a'])
+    expect(mockStartWorkflow).toHaveBeenCalledTimes(2)
+  })
+
+  const throwFor = (bad: string[]) => mockStartWorkflow.mockImplementation(async (_t: string, id: string) => {
+    if (bad.some(b => id.startsWith(`investigate-single-${b}-`))) throw new Error('connect ECONNREFUSED 10.0.0.5:7233\n    at stack line')
+    return 'wf'
+  })
+
+  it('second of three throws: 202, the others started, that one failed', async () => {
+    throwFor(['b'])
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['a', 'b', 'c'] })
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow).toHaveBeenCalledTimes(3)
+    expect(res.body.data.runs.map((r: any) => [r.repo, r.status])).toEqual([['a', 'started'], ['b', 'failed'], ['c', 'started']])
+    expect(res.body.data.started).toBe(2)
+    expect(res.body.data.runs[1].error).not.toMatch(/ECONNREFUSED|stack|\n/)
+  })
+
+  it('first throws: 202, the rest started', async () => {
+    throwFor(['a'])
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['a', 'b', 'c'] })
+    expect(res.status).toBe(202)
+    expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['failed', 'started', 'started'])
+  })
+
+  it('all throw: 503 with every per-repo result', async () => {
+    throwFor(['a', 'b', 'c'])
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['a', 'b', 'c'] })
+    expect(res.status).toBe(503)
+    expect(res.body.error).toMatch(/no run started/)
+    expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['failed', 'failed', 'failed'])
+    expect(JSON.stringify(res.body)).not.toMatch(/ECONNREFUSED|stack/)
   })
 
   it.each([[null], [[]]])('repos %j means the batch run', async repos => {

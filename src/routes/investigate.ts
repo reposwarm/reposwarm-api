@@ -2,7 +2,7 @@ import { Router } from 'express'
 import * as temporal from '../services/temporal.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
-import { chooseModel, workerProvider } from '../utils/model-choice.js'
+import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
 
 const router = Router()
 
@@ -52,7 +52,9 @@ const MAX_REPO_NAME = 500
 const MAX_REPOS = 50
 
 function repoNameError(name: unknown): string | undefined {
-  if (typeof name !== 'string' || !name.trim()) return 'repo_name is required'
+  if (name === undefined || name === null || name === '') return 'repo_name is required'
+  if (typeof name !== 'string') return 'repo_name must be a string'
+  if (!name.trim()) return 'repo_name must not be blank'
   if (name.length > MAX_REPO_NAME) return `repo_name must be at most ${MAX_REPO_NAME} characters`
 }
 
@@ -63,13 +65,13 @@ function modelOverride(asked: unknown, warnings: string[]): string | undefined {
   const choice = chooseModel(asked, provider)
   if (choice.warning) {
     warnings.push(choice.warning)
-    logger.warn({ asked, sent: choice.model ?? null, provider }, choice.warning)
+    logger.warn({ asked: shortModel(asked), sent: choice.model ?? null, provider }, choice.warning)
   }
   return choice.model
 }
 
 interface RunOptions { model?: string; maxTokens?: number; force: boolean }
-interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected'; workflowId?: string; error?: string }
+interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; error?: string }
 
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
@@ -183,20 +185,30 @@ router.post('/investigate/daily', async (req, res) => {
   // take one and would run every enabled repo, so start one single-repo run
   // per listed repo instead. null and [] mean no list.
   if (repos !== undefined && repos !== null && !(Array.isArray(repos) && repos.length === 0)) {
-    if (!Array.isArray(repos) || repos.some(r => repoNameError(r))) {
-      res.status(400).json({ error: 'repos must be a list of repo names' }); return
+    if (!Array.isArray(repos)) { res.status(400).json({ error: 'repos must be a list of repo names' }); return }
+    const badIndex = repos.findIndex(r => repoNameError(r))
+    if (badIndex >= 0) {
+      res.status(400).json({ error: `repos[${badIndex}]: ${repoNameError(repos[badIndex])!.replace('repo_name ', '')}` }); return
     }
-    const names = [...new Set(repos.map((r: string) => r.trim()))]
+    const trimmed = repos.map((r: string) => r.trim())
+    const names = [...new Set(trimmed)]
+    const duplicates = [...new Set(trimmed.filter((r, i) => trimmed.indexOf(r) !== i))]
     if (names.length > MAX_REPOS) {
       res.status(400).json({ error: `repos may list at most ${MAX_REPOS} repos; got ${names.length}` }); return
     }
     const runs: RunResult[] = []
     for (const name of names) {
-      runs.push(await startSingleRun(name, undefined, {
-        model: chosenModel,
-        maxTokens: checks.max_tokens.value as number | undefined,
-        force: checks.force.value as boolean,
-      }))
+      try {
+        runs.push(await startSingleRun(name, undefined, {
+          model: chosenModel,
+          maxTokens: checks.max_tokens.value as number | undefined,
+          force: checks.force.value as boolean,
+        }))
+      } catch (err) {
+        // Keep going: report the runs that did start, and this one as failed.
+        logger.error({ err, repo: name }, 'fan-out: could not start the run')
+        runs.push({ repo: name, status: 'failed', error: 'could not start the run (workflow service error); retry this repo' })
+      }
     }
     const started = runs.filter(r => r.status === 'started').length
     // sleep_hours and chunk_size belong to the batch run; one run per repo has no use for them.
@@ -209,10 +221,15 @@ router.post('/investigate/daily', async (req, res) => {
       mode: 'per_repo',
       started,
       runs,
+      ...(duplicates.length ? { duplicates_removed: duplicates } : {}),
       ...(ignored.length ? { ignored } : {}),
       ...(warnings.length ? { warnings } : {}),
     }
-    if (started || runs.some(r => r.status === 'already_running')) { res.status(202).json({ data }); return }
+    if (started) { res.status(202).json({ data }); return }
+    if (runs.some(r => r.status === 'failed')) {
+      res.status(503).json({ error: 'no run started: the workflow service failed', data }); return
+    }
+    if (runs.some(r => r.status === 'already_running')) { res.status(202).json({ data }); return }
     res.status(400).json({ error: 'no run started: ' + runs.map(r => `${r.repo}: ${r.error}`).join('; '), data })
     return
   }
