@@ -28,6 +28,30 @@ const FAKE = [
   'us.anthropic.claude-haiku-4-5',
 ]
 
+// Known-good IDs per provider: the agreed table. Plain IDs are keys of the
+// worker's BEDROCK_MODEL_IDS, Bedrock IDs are its values (ACTIVE profiles).
+// A new ID goes here only after it is checked against the worker.
+const PLAIN_KNOWN = [
+  'claude-sonnet-5-5',
+  'claude-opus-5-5',
+  'claude-haiku-5-5',
+  'claude-fable-5-2',
+  'claude-sonnet-4-6',
+  'claude-opus-4-6',
+]
+const KNOWN: Record<string, string[]> = {
+  anthropic: PLAIN_KNOWN,
+  litellm: PLAIN_KNOWN,
+  bedrock: [
+    'us.anthropic.claude-sonnet-5-5',
+    'us.anthropic.claude-opus-5-5',
+    'us.anthropic.claude-haiku-5-5',
+    'us.anthropic.claude-fable-5-2',
+    'us.anthropic.claude-sonnet-4-6',
+    'us.anthropic.claude-opus-4-6-v1',
+  ],
+}
+
 // [region.]anthropic.claude-<name>[-vN[:M]] with a known cross-region prefix.
 const BEDROCK_ID = /^(us|us-gov|eu|apac|jp|au|ca|in|global)\.anthropic\.claude-[a-z0-9-]+(-v\d+(:\d+)?)?$/
 // Claude API form: claude-<name>, no provider prefix, no Bedrock version suffix.
@@ -54,6 +78,11 @@ describe('providers.json model IDs', () => {
           expect(RETIRED, id).not.toContain(base(id))
           expect(base(id), id).not.toMatch(/^claude-(3|2|instant)/)
         }
+      })
+
+      it('holds only known-good IDs for its provider', () => {
+        expect(KNOWN, name).toHaveProperty(name)
+        for (const id of ids) expect(KNOWN[name], id).toContain(id)
       })
 
       it('uses the ID shape its provider takes', () => {
