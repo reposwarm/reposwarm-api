@@ -48,6 +48,16 @@ const MUST_SCRUB: Array<[string, string]> = [
   ['name is just key', `key: ${S}`],
   ['_PAT name', `AZURE_DEVOPS_PAT=${S}`],
   ['pat followed by _', `github_pat_x=${S}`],
+  // blind helper review of the benign-word change: none of these may survive
+  ...([
+    'commonKey', 'daemonKey', 'adhocKey', 'abandonKey', 'londonKey', 'MAXTOKENSECRET', 'maxtokensecret',
+    'used_tokensecret', 'tokens_internal', 'tokensInternal', 'accessTokensInbound', 'tokens_outbound',
+    'TOKENS_INFO', 'x-tokens-in', 'refreshTokensTotal', 'user_tokens_count', 'totaltokens_used',
+    'inputtokenstotal', 'unused_tokens', 'githubPatHash', 'monkeyToken', 'patchSecret', 'passWord', 'apiKey', 'secretKey', 'pathPassWord',
+  ].map(n => [`benign-word edge: ${n}`, `${n}=${S}`] as [string, string])),
+  ['benign-word edge in a URL value', `url=https://h/x?commonKey=${S}`],
+  ['benign-word edge in a JSON message', `{"message":"daemonKey=${S}"}`],
+  ['benign-word edge, escaped JSON', `{${BS1}"adhocKey${BS1}":${BS1}"${S}${BS1}"}`],
 ]
 
 // The shape itself is the secret: the whole token must go.
@@ -79,6 +89,8 @@ const MUST_NOT_MANGLE: string[] = [
   'pathname: /v1/repos',
   'patch: 1.2.3',
   'keyword: hello',
+  'x_pathname: /v1/repos',
+  'maxTokens=4000 inputTokens=10',
 ]
 
 // Hostile inputs (keyword-like text with no ':'/'=', separator runs, ...) that once

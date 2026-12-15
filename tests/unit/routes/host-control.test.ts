@@ -505,6 +505,10 @@ describe('GET /workers/:id/env?reveal=true', () => {
       `GITHUB_TOKEN=${SECRET}`, 'CLAUDE_CODE_USE_BEDROCK=1', 'AWS_REGION=us-east-1', 'AWS_PROFILE=default',
       'ANTHROPIC_MODEL=us.anthropic.claude-sonnet-5-5', `AWS_SECRET_ACCESS_KEY=${SECRET}`, `AWS_ACCESS_KEY_ID=${SECRET}`,
       `ANTHROPIC_BASE_URL=https://u:${SECRET}@proxy:4000`, `OPENAI_KEY=${SECRET}`, `MY_DB_PWD=${SECRET}`,
+      // credentials inside values of allowed URL keys (blind helper review)
+      `ARCH_HUB_BASE_URL=https://proxy.example/v1?api_key=${SECRET}`, `DEFAULT_REPO_URL=ghp_${SECRET}@github.com/o/r`,
+      `TEMPORAL_SERVER_URL=https://u:pa/${SECRET}@host/x`, `GITLAB_URL=https://gitlab.example/?token=${SECRET}`,
+      'DYNAMODB_ENDPOINT_URL=http://localhost:8000',
     ].join('\n') + '\n')
     const res = await request(authed).get('/workers/worker-1/env?reveal=true')
     const v = (k: string) => res.body.data.entries.find((e: any) => e.key === k).value
@@ -512,6 +516,7 @@ describe('GET /workers/:id/env?reveal=true', () => {
     expect(v('AWS_REGION')).toBe('us-east-1')
     expect(v('AWS_PROFILE')).toBe('default')
     expect(v('ANTHROPIC_MODEL')).toBe('us.anthropic.claude-sonnet-5-5')
+    expect(v('DYNAMODB_ENDPOINT_URL')).toBe('http://localhost:8000')
     expect(res.text).not.toContain(SECRET.slice(4, -4))
     expect(res.body.data.revealed).toBe(false)
   })

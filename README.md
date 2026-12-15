@@ -112,9 +112,10 @@ What it can act on, when on:
   `?reveal=true` shows every value in full only to an authenticated caller
   while host control is on (`revealed: true`). Otherwise `?reveal=true` shows
   only known worker settings whose name is not secret-looking (model IDs,
-  `CLAUDE_CODE_USE_BEDROCK`, `AWS_REGION`, `AWS_PROFILE`, ...) in full and keeps
-  credentials, URLs with a user or password, and unknown keys masked
-  (`revealed: false`).
+  `CLAUDE_CODE_USE_BEDROCK`, `AWS_REGION`, `AWS_PROFILE`, ...) in full, and only
+  when the value holds no `//…@` and nothing the log scrubber would hide
+  (`?api_key=…`, `ghp_…`, `sk-…`). Credentials, such values, and unknown keys
+  stay masked (`revealed: false`).
 - A `stop` that does not end the process answers `409` and keeps the pid file.
 - The API does not stop, start or restart itself (`409`); use
   `reposwarm restart api`. `upgrade api` still exits after the upgrade so a
@@ -150,7 +151,7 @@ The scrubber has fixed limits, so a caller cannot make it slow: it looks at the 
 - Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
 - The request log holds a fixed set of fields per request: `req.id` (the requestId), `req.method`, `req.url` (path only, no query string), `res.statusCode` and `responseTime` (ms), plus pino's level, time, pid, hostname and message. No request or response headers are logged at all, so `Authorization`, `Cookie`, `Set-Cookie`, `x-api-key` and the like never reach it, and neither does a token in a query string. (`GET /health` at the root is not logged.)
 
-Known gaps of the `name: value` scan (not claimed): a value is hidden only up to the first space, quote, backslash, comma, `;`, `&` or `}`; a value needs at least 4 characters before the first of those (`password=;x`, `"password":"my x"`, `"\\u0053…"` are missed); the separator allows at most 8 spaces and 8 backslashes on each side and no newline; a name is read as its last 64 `[A-Za-z0-9_-]` characters, so `db.password.value=x` is read as `value`; `pwd` and other names without `key`, `token`, `secret`, `password`, `passwd`, `pat` or `credential` are not secret names. These words in a name do not count, so their values stay readable: `monkey`, `donkey`, `turkey`, `jockey`, `hockey`, `whiskey`, `keyboard`, `keyword`, `keystroke`, `path…`, `patch`, `pattern`, and token counts (`max_tokens`, `input_tokens`, `output_tokens`, `total_tokens`, `prompt_tokens`, `completion_tokens`, `used_tokens`, `tokens_used`, `tokens_in`, `tokens_out`, `tokens_count`, `tokens_total`); the rest of the name still counts (`monkey_api_key` is secret). A name that is just `key` is still secret.
+Known gaps of the `name: value` scan (not claimed): a value is hidden only up to the first space, quote, backslash, comma, `;`, `&` or `}`; a value needs at least 4 characters before the first of those (`password=;x`, `"password":"my x"`, `"\\u0053…"` are missed); the separator allows at most 8 spaces and 8 backslashes on each side and no newline; a name is read as its last 64 `[A-Za-z0-9_-]` characters, so `db.password.value=x` is read as `value`; `pwd` and other names without `key`, `token`, `secret`, `password`, `passwd`, `pat` or `credential` are not secret names. A name is split into parts at `_`, `-` and camelCase; a part that is exactly one of `monkey`, `donkey`, `turkey`, `jockey`, `hockey`, `whiskey`, `keyboard`, `keyword`, `keystroke`, `path`, `pathname`, `patch`, `pattern` is dropped and the rest is tested as before, so `monkey: x` and `pathname: x` stay readable while `monkey_api_key`, `daemonKey`, `githubPatHash` and `passWord` are secret. A whole name that is a token count (`max_tokens`, `input_tokens`, `output_tokens`, `total_tokens`, `prompt_tokens`, `completion_tokens`, `used_tokens`, `tokens_used`, `tokens_in`, `tokens_out`, `tokens_count`, `tokens_total`, in any case, with or without `_`/`-`) is not secret; longer names such as `tokens_internal` or `max_tokens_secret` are. A name that is just `key` is still secret.
 
 Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
 

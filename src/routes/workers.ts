@@ -2,6 +2,7 @@ import { Router, Request, Response } from 'express'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
 import { sendError } from '../middleware/error-handler.js'
+import { scrub } from '../middleware/scrub.js'
 import { WorkerInfo, EnvEntry } from '../types/index.js'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
 import { join, dirname, basename } from 'path'
@@ -365,11 +366,12 @@ router.get('/workers/:id', async (req: Request, res: Response) => {
 })
 
 // A RepoSwarm worker setting that is not a credential: a known key (see
-// workerEnvKeyAllowed) without a secret-looking name and not a URL with userinfo.
-// Any other key in the file counts as a secret.
+// workerEnvKeyAllowed) without a secret-looking name, whose value holds no
+// URL userinfo (`//...@`, any chars) and nothing the log scrubber would hide
+// (`?api_key=`, `ghp_...`, `sk-...`). Any other key in the file counts as a secret.
 const SECRET_ENV_KEY = /TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|CREDENTIAL|_PAT$/i
 function plainSetting(key: string, value: string): boolean {
-  return workerEnvKeyAllowed(key) && !SECRET_ENV_KEY.test(key) && !/\/\/[^\s/@]+@/.test(value)
+  return workerEnvKeyAllowed(key) && !SECRET_ENV_KEY.test(key) && !/\/\/\S*@/.test(value) && scrub(value) === value
 }
 
 // GET /workers/:id/env
