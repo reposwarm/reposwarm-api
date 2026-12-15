@@ -13,6 +13,7 @@ import { readFileSync } from 'fs'
 import { fileURLToPath } from 'url'
 
 const { mockStartWorkflow } = vi.hoisted(() => ({ mockStartWorkflow: vi.fn() }))
+vi.mock('../../src/utils/inference.js', () => ({ readWorkerEnv: vi.fn(() => ({})) }))
 vi.mock('../../src/services/temporal.js', () => ({ startWorkflow: mockStartWorkflow }))
 vi.mock('../../src/services/dynamodb.js', () => ({
   getRepo: vi.fn().mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' }),
@@ -85,6 +86,9 @@ describe('workflow payloads match the worker request models', () => {
       { sleep_hours: 12, chunk_size: 5, model: 'claude-opus-5-5', max_tokens: 16000, force: true }],
     ['daily, camelCase', '/investigate/daily', { sleepHours: 0.5, chunkSize: 3, maxTokens: 4096 }],
     ['daily, empty body', '/investigate/daily', {}],
+    ['daily with repos (one single run per repo)', '/investigate/daily',
+      { repos: ['my-repo'], model: 'claude-opus-5-5', max_tokens: 16000, chunkSize: 10, force: 'true' }],
+    ['single with max_tokens', '/investigate/single', { repo_name: 'my-repo', max_tokens: 16000 }],
   ]
 
   for (const [name, path, body] of cases) {

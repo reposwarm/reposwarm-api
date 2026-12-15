@@ -32,6 +32,10 @@ vi.mock('../../../src/services/temporal.js', () => ({
 }))
 
 // ── mock dynamodb ────────────────────────────────────────────────────────────
+// ── the worker's .env decides its provider; never read this host's real one ──
+const { mockWorkerEnv } = vi.hoisted(() => ({ mockWorkerEnv: vi.fn(() => ({}) as Record<string, string>) }))
+vi.mock('../../../src/utils/inference.js', () => ({ readWorkerEnv: mockWorkerEnv }))
+
 vi.mock('../../../src/services/dynamodb.js', () => ({
   getRepo: mockGetRepo,
   listRepos: vi.fn().mockResolvedValue([]),
@@ -164,8 +168,11 @@ describe('POST /investigate/single — camelCase + snake_case parameter support'
   describe('bad input gets a 400, not a failed run', () => {
     it.each([
       [{ repo_name: 'my-repo', model: 42 }, /model must be/],
-      [{ repo_name: 'my-repo', model: 'claude opus' }, /model must be/],
-      [{ repo_name: 'my-repo', force: 'false' }, /force must be true or false/],
+      [{ repo_name: 'my-repo', force: 'maybe' }, /force must be true or false/],
+      [{ repo_name: '   ' }, /repo_name is required/],
+      [{ repo_name: 42 }, /repo_name is required/],
+      [{ repo_name: 'x'.repeat(501) }, /at most 500/],
+      [{ repo_name: 'my-repo', max_tokens: 50 }, /max_tokens must be/],
       [{ repo_name: 'my-repo', repo_url: 'git@github.com:org/my-repo.git' }, /http:\/\/ or https:\/\//],
     ])('%j', async (body, error) => {
       const res = await request(buildApp()).post('/investigate/single').send(body)
@@ -336,7 +343,7 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
   it('accepts camelCase maxTokens', async () => {
     const res = await request(buildApp())
       .post('/investigate/daily')
-      .send({ maxTokens: 4096, model: 'us.anthropic.claude-sonnet-4-6' })
+      .send({ maxTokens: 4096, model: 'claude-sonnet-5-5' })
 
     expect(res.status).toBe(202)
     expect(mockStartWorkflow).toHaveBeenCalledWith(
@@ -344,7 +351,7 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
       expect.any(String),
       [
         expect.objectContaining({
-          claude_model: 'us.anthropic.claude-sonnet-4-6',
+          claude_model: 'claude-sonnet-5-5',
           max_tokens: 4096,
         }),
       ]
@@ -356,9 +363,11 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
     [{ chunkSize: 21 }, /chunk_size must be/],
     [{ sleep_hours: 0.01 }, /sleep_hours must be a number from 0.1 to 168/],
     [{ max_tokens: 50000 }, /max_tokens must be an integer from 100 to 21000/],
-    [{ model: '' + ' x' }, /model must be/],
-    [{ force: 1 }, /force must be true or false/],
-    [{ repos: ['a', 'b'] }, /repos is not supported/],
+    [{ model: 7 }, /model must be/],
+    [{ force: 2 }, /force must be true or false/],
+    [{ repos: 'a' }, /repos must be a list/],
+    [{ repos: ['a', ' '] }, /repos must be a list/],
+    [{ repos: Array.from({ length: 51 }, (_, i) => `r${i}`) }, /at most 50/],
   ])('returns 400 for %j', async (body, error) => {
     const res = await request(buildApp()).post('/investigate/daily').send(body)
     expect(res.status).toBe(400)
@@ -372,3 +381,143 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
     expect(mockStartWorkflow.mock.calls[0][2][0]).toMatchObject({ sleep_hours: 12, chunk_size: 5 })
   })
 })
+
+// ── M1: released callers send stale or Bedrock-shaped defaults ──────────────
+
+describe('model from released callers never turns a working run into a failed one', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockStartWorkflow.mockResolvedValue('wf')
+    mockGetRepo.mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' })
+  })
+
+  const single = async (model: string) => {
+    const res = await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', model, chunk_size: 10 })
+    return { res, payload: mockStartWorkflow.mock.calls[0]?.[2][0] }
+  }
+
+  it('CLI/UI default us.anthropic.claude-sonnet-4-6 on a Claude API worker: same model, plain ID, warned', async () => {
+    mockWorkerEnv.mockReturnValue({ ANTHROPIC_API_KEY: 'k' })
+    const { res, payload } = await single('us.anthropic.claude-sonnet-4-6')
+    expect(res.status).toBe(202)
+    expect(payload.config_overrides).toEqual({ claude_model: 'claude-sonnet-4-6' })
+    expect(res.body.data.warnings[0]).toMatch(/sent as 'claude-sonnet-4-6'/)
+  })
+
+  it('same default on a Bedrock worker: sent as is, no warning', async () => {
+    mockWorkerEnv.mockReturnValue({ CLAUDE_CODE_USE_BEDROCK: '1' })
+    const { res, payload } = await single('us.anthropic.claude-sonnet-4-6')
+    expect(payload.config_overrides).toEqual({ claude_model: 'us.anthropic.claude-sonnet-4-6' })
+    expect(res.body.data).not.toHaveProperty('warnings')
+  })
+
+  it.each([
+    'claude-sonnet-4-20250514',
+    'us.anthropic.claude-sonnet-4-20250514-v1:0',
+    'us.anthropic.claude-haiku-3-5-20241022-v1:0',
+  ])('retired or unknown %s: no override, the worker model runs, warned', async model => {
+    mockWorkerEnv.mockReturnValue({ CLAUDE_CODE_USE_BEDROCK: '1' })
+    const { res, payload } = await single(model)
+    expect(res.status).toBe(202)
+    expect(payload).not.toHaveProperty('config_overrides')
+    expect(res.body.data.warnings[0]).toMatch(/not sent/)
+  })
+
+  it('daily batch run: a stale model is not sent either', async () => {
+    mockWorkerEnv.mockReturnValue({ ANTHROPIC_API_KEY: 'k' })
+    const res = await request(buildApp()).post('/investigate/daily').send({ model: 'claude-sonnet-4-20250514' })
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow.mock.calls[0][2][0]).not.toHaveProperty('claude_model')
+    expect(res.body.data.warnings).toHaveLength(1)
+  })
+})
+
+// ── M3: not stricter than the worker ────────────────────────────────────────
+
+describe('values the worker takes are taken here too', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockWorkerEnv.mockReturnValue({})
+    mockStartWorkflow.mockResolvedValue('wf')
+    mockGetRepo.mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' })
+  })
+
+  it.each([
+    [true, true], [false, false], ['true', true], ['false', false], [1, true], [0, false], ['FALSE', false], ['yes', true],
+  ])('force %j -> %j', async (force, expected) => {
+    const res = await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', force })
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow.mock.calls[0][2][0].force).toBe(expected)
+  })
+
+  it('trims the model', async () => {
+    await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', model: '  claude-opus-5-5 ' })
+    expect(mockStartWorkflow.mock.calls[0][2][0].config_overrides).toEqual({ claude_model: 'claude-opus-5-5' })
+  })
+
+  it('a long model name is not refused (no worker limit)', async () => {
+    const res = await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', model: 'm'.repeat(300) })
+    expect(res.status).toBe(202)
+  })
+
+  it('max_tokens on a single run goes in config_overrides', async () => {
+    await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', max_tokens: 16000 })
+    expect(mockStartWorkflow.mock.calls[0][2][0].config_overrides).toEqual({ max_tokens: 16000 })
+  })
+})
+
+// ── M2: daily with a repos list starts one single-repo run per repo ─────────
+
+describe('POST /investigate/daily with repos', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockWorkerEnv.mockReturnValue({})
+    mockStartWorkflow.mockResolvedValue('wf')
+    mockGetRepo.mockImplementation(async (name: string) =>
+      name === 'missing' ? null : { name, url: `https://github.com/org/${name}` })
+  })
+
+  it('the UI custom trigger: one run per repo, with the model, chunk size not forwarded', async () => {
+    const res = await request(buildApp()).post('/investigate/daily')
+      .send({ repos: ['a', 'b', 'a'], model: 'claude-opus-5-5', chunkSize: 10 })
+
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow).toHaveBeenCalledTimes(2)
+    for (const [i, name] of ['a', 'b'].entries()) {
+      const [type, id, [payload]] = mockStartWorkflow.mock.calls[i]
+      expect(type).toBe('InvestigateSingleRepoWorkflow')
+      expect(id).toMatch(new RegExp(`^investigate-single-${name}-`))
+      expect(payload).toEqual({
+        repo_name: name, repo_url: `https://github.com/org/${name}`, force: false,
+        config_overrides: { claude_model: 'claude-opus-5-5' },
+      })
+    }
+    expect(res.body.data).toMatchObject({ status: 'started', mode: 'per_repo', started: 2, ignored: ['chunk_size'] })
+    expect(res.body.data.runs.map((r: any) => [r.repo, r.status])).toEqual([['a', 'started'], ['b', 'started']])
+  })
+
+  it('reports each repo: one unregistered, one already running', async () => {
+    mockStartWorkflow.mockImplementation(async (_t: string, id: string) => {
+      if (id.includes('-busy-')) throw Object.assign(new Error('workflow already exists'), { code: 6 })
+      return 'wf'
+    })
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['a', 'missing', 'busy'] })
+    expect(res.status).toBe(202)
+    expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['started', 'rejected', 'already_running'])
+    expect(res.body.data.runs[1].error).toMatch(/no repo named 'missing'/)
+  })
+
+  it('400 when no run could start', async () => {
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos: ['missing'] })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/no run started: missing:/)
+    expect(mockStartWorkflow).not.toHaveBeenCalled()
+  })
+
+  it.each([[null], [[]]])('repos %j means the batch run', async repos => {
+    const res = await request(buildApp()).post('/investigate/daily').send({ repos })
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow.mock.calls[0][0]).toBe('InvestigateReposWorkflow')
+  })
+})
+
