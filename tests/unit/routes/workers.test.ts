@@ -131,9 +131,9 @@ describe('Workers Routes', () => {
         }
       })
 
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return {
         send: mockSend
-      } as any))
+      } as any })
 
       const res = await request(app)
         .post('/api/workers/worker-1/inference-check')
@@ -159,9 +159,9 @@ describe('Workers Routes', () => {
         message: 'User is not authorized to perform bedrock:InvokeModel'
       })
 
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return {
         send: mockSend
-      } as any))
+      } as any })
 
       const res = await request(app)
         .post('/api/workers/worker-1/inference-check')
@@ -232,9 +232,9 @@ describe('Workers Routes', () => {
         output: { message: { content: [{ text: 'OK' }] } }
         })
 
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return {
         send: mockSend
-      } as any))
+      } as any })
 
       const res = await request(app)
         .post('/api/workers/worker-1/inference-check')

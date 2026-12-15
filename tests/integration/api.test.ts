@@ -19,33 +19,33 @@ vi.mock('aws-jwt-verify', () => ({
 }))
 
 vi.mock('@aws-sdk/client-dynamodb', () => ({
-  DynamoDBClient: vi.fn().mockImplementation(() => ({}))
+  DynamoDBClient: vi.fn().mockImplementation(function () { return {} })
 }))
 
 vi.mock('@aws-sdk/lib-dynamodb', () => ({
   DynamoDBDocumentClient: { from: vi.fn().mockReturnValue({ send: mockSend }) },
-  ScanCommand: vi.fn().mockImplementation((p) => ({ _type: 'Scan', ...p })),
-  GetCommand: vi.fn().mockImplementation((p) => ({ _type: 'Get', ...p })),
-  PutCommand: vi.fn().mockImplementation((p) => ({ _type: 'Put', ...p })),
-  DeleteCommand: vi.fn().mockImplementation((p) => ({ _type: 'Delete', ...p })),
-  QueryCommand: vi.fn().mockImplementation((p) => ({ _type: 'Query', ...p })),
-  UpdateCommand: vi.fn().mockImplementation((p) => ({ _type: 'Update', ...p }))
+  ScanCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Scan', ...p } }),
+  GetCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Get', ...p } }),
+  PutCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Put', ...p } }),
+  DeleteCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Delete', ...p } }),
+  QueryCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Query', ...p } }),
+  UpdateCommand: vi.fn().mockImplementation(function (p) { return { _type: 'Update', ...p } })
 }))
 
 vi.mock('@aws-sdk/client-codecommit', () => ({
-  CodeCommitClient: vi.fn().mockImplementation(() => ({ send: vi.fn() })),
+  CodeCommitClient: vi.fn().mockImplementation(function () { return { send: vi.fn() } }),
   ListRepositoriesCommand: vi.fn(),
   BatchGetRepositoriesCommand: vi.fn()
 }))
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(() => ({
+  Client: vi.fn().mockImplementation(function () { return {
     workflow: {
       start: mockWorkflowStart,
       getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate })
     }
-  }))
+  } })
 }))
 
 vi.stubGlobal('fetch', mockFetch)

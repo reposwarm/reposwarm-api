@@ -319,7 +319,7 @@ describe('Inference Module', () => {
       const mockSend = vi.fn().mockResolvedValue({
         output: { message: { content: [{ text: 'OK' }] } },
       })
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({ send: mockSend } as any))
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return { send: mockSend } as any })
 
       const result = await infer({ prompt: 'Hi' })
 
@@ -340,7 +340,7 @@ describe('Inference Module', () => {
       const mockSend = vi.fn().mockResolvedValue({
         output: { message: { content: [{ text: 'OK' }] } },
       })
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({ send: mockSend } as any))
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return { send: mockSend } as any })
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.authMethod).toBe('access-keys')
@@ -353,7 +353,7 @@ describe('Inference Module', () => {
       )
 
       const mockSend = vi.fn().mockRejectedValue(new Error('AccessDeniedException'))
-      vi.mocked(BedrockRuntimeClient).mockImplementation(() => ({ send: mockSend } as any))
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return { send: mockSend } as any })
 
       const result = await infer({ prompt: 'Hi' })
       expect(result.success).toBe(false)
