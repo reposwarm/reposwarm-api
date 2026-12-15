@@ -53,7 +53,23 @@ const EXEC_ENV_KEY = /^(PATH|LD_.*|DYLD_.*|PYTHON.*|NODE_OPTIONS|NODE_PATH|NPM_C
 export const UNSAFE_ENV_VALUE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/
 
 export function dropExecKeys(vars: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(vars).filter(([k, v]) => !EXEC_ENV_KEY.test(k) && !UNSAFE_ENV_VALUE.test(v)))
+  return keepEnv('ui', vars, (k, v) => !EXEC_ENV_KEY.test(k) && !UNSAFE_ENV_VALUE.test(v))
+}
+
+// Filter a service's .env for a start and log the NAMES (never values) of the
+// keys left out, once per call. Each start calls this once.
+export function keepEnv(service: string, vars: Record<string, string>, keep: (k: string, v: string) => boolean): Record<string, string> {
+  const kept: Record<string, string> = {}
+  const dropped: string[] = []
+  for (const [k, v] of Object.entries(vars)) {
+    if (keep(k, v)) kept[k] = v
+    else dropped.push(k.slice(0, 64))
+  }
+  if (dropped.length) {
+    logger.warn({ service, dropped: dropped.slice(0, 20), count: dropped.length },
+      `${service} .env: ${dropped.length} key(s) not passed to the started process (not a known setting, or a value with a control character)`)
+  }
+  return kept
 }
 
 // Same pid file the CLI local install writes: <install>/<svc>/<svc>.pid

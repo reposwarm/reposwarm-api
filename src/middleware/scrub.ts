@@ -39,6 +39,23 @@ const MAX_STRINGS = 500
 const MAX_TOTAL_CHARS = 65_536
 
 const SECRET_WORD = /key|token|secret|password|passwd|pat|credential/i
+// Names that hold a secret word but name no secret. A name is split into parts
+// at `_`, `-` and camelCase; a part that is exactly one of BENIGN_PART is dropped,
+// the rest is rejoined and tested as before (`monkey_api_key`, `daemonKey`, `githubPatHash`
+// stay secret). A whole name in COUNT_NAME (separators dropped, any case) is a
+// token count, not a token. Exact matches only: no part of a longer word is cut.
+const BENIGN_PART = new Set(['monkey', 'donkey', 'turkey', 'jockey', 'hockey', 'whiskey',
+  'keyboard', 'keyword', 'keystroke', 'path', 'pathname', 'patch', 'pattern'])
+const COUNT_NAME = new Set(['maxtokens', 'inputtokens', 'outputtokens', 'totaltokens', 'prompttokens',
+  'completiontokens', 'usedtokens', 'tokensused', 'tokensin', 'tokensout', 'tokenscount', 'tokenstotal'])
+
+function secretName(name: string): boolean {
+  if (!SECRET_WORD.test(name)) return false
+  if (COUNT_NAME.has(name.replace(/[_-]/g, '').toLowerCase())) return false
+  // Rejoined, so a secret word split by camelCase (`passWord`) still counts.
+  return SECRET_WORD.test(name.split(/[_-]+|(?<=[a-z0-9])(?=[A-Z])/).filter(p => !BENIGN_PART.has(p.toLowerCase())).join(''))
+}
+
 // `name<sep>value`, every repeat in the name and separator bounded.
 // `\\{0,8}` before each quote: the pair may sit inside an escaped JSON string (\", \\\", ...).
 // Only the first 4 value chars are matched; a secret value is extended to the end
@@ -59,7 +76,7 @@ function scrubPairs(text: string): string {
   PAIR.lastIndex = 0
   for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
     const [, name, sep] = m
-    if (SECRET_WORD.test(name)) {
+    if (secretName(name)) {
       let end = m.index + name.length + sep.length
       while (end < text.length && !RUN_END.test(text[end])) end++
       out += text.slice(last, m.index) + name + sep + REDACTED

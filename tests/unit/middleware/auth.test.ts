@@ -4,10 +4,12 @@ import { Request, Response, NextFunction } from 'express'
 process.env.API_BEARER_TOKEN = 'test-token-xyz'
 process.env.LOG_LEVEL = 'silent'
 
-const { mockVerify } = vi.hoisted(() => {
+const { mockVerify, mockTokenLookup } = vi.hoisted(() => {
   const mockVerify = vi.fn()
-  return { mockVerify }
+  return { mockVerify, mockTokenLookup: vi.fn() }
 })
+
+vi.mock('../../../src/services/dynamodb.js', () => ({ getApiTokenByHash: mockTokenLookup }))
 
 vi.mock('../../../src/config.js', () => ({
   config: {
@@ -26,6 +28,7 @@ vi.mock('aws-jwt-verify', () => ({
 }))
 
 import { authMiddleware, resetVerifier } from '../../../src/middleware/auth.js'
+import { logger } from '../../../src/middleware/logger.js'
 
 function mockReqRes(opts: { auth?: string; cookie?: string } = {}) {
   const req = { headers: { authorization: opts.auth, cookie: opts.cookie } } as any as Request
@@ -39,6 +42,7 @@ describe('authMiddleware', () => {
     vi.clearAllMocks()
     resetVerifier()
     mockVerify.mockRejectedValue(new Error('Invalid token'))
+    mockTokenLookup.mockResolvedValue(null)
   })
 
   it('rejects missing Authorization header', async () => {
@@ -106,5 +110,39 @@ describe('authMiddleware', () => {
     const { req, res, next } = mockReqRes({ cookie: 'reposwarm-ui-auth=bad-jwt' })
     await authMiddleware(req, res, next)
     expect(res.status).toHaveBeenCalledWith(401)
+  })
+})
+
+describe('auth log lines carry the request id', () => {
+  beforeEach(() => {
+    vi.restoreAllMocks()
+    resetVerifier()
+    mockVerify.mockRejectedValue(new Error('Invalid token'))
+  })
+
+  function withId() {
+    const r = mockReqRes({ auth: 'Bearer wrong-token-value' })
+    ;(r.req as any).id = 'req-id-1234'
+    return r
+  }
+
+  it("'Authentication failed' has requestId", async () => {
+    mockTokenLookup.mockResolvedValue(null)
+    const warn = vi.spyOn(logger, 'warn').mockImplementation((() => undefined) as any)
+    const { req, res, next } = withId()
+    await authMiddleware(req, res, next)
+    expect(res.status).toHaveBeenCalledWith(401)
+    expect(warn).toHaveBeenCalledWith({ requestId: 'req-id-1234' }, 'Authentication failed: invalid token')
+  })
+
+  it("'DynamoDB token lookup failed' has requestId, and the token is scrubbed", async () => {
+    mockTokenLookup.mockRejectedValue(new Error('lookup of wrong-token-value failed'))
+    const debug = vi.spyOn(logger, 'debug').mockImplementation((() => undefined) as any)
+    vi.spyOn(logger, 'warn').mockImplementation((() => undefined) as any)
+    const { req, res, next } = withId()
+    await authMiddleware(req, res, next)
+    const line = debug.mock.calls.find(([, msg]) => msg === 'DynamoDB token lookup failed')
+    expect(line?.[0]).toMatchObject({ requestId: 'req-id-1234' })
+    expect(JSON.stringify(line)).not.toContain('wrong-token-value')
   })
 })
