@@ -46,6 +46,11 @@ vi.mock('@temporalio/client', () => ({
   Client: vi.fn().mockImplementation(function () { return { workflow: { start: mockWorkflowStart } } })
 }))
 vi.stubGlobal('fetch', mockFetch)
+// Safety on a shared host: nothing here may signal or spawn a real process.
+vi.mock('child_process', () => ({
+  execSync: vi.fn(() => { throw new Error('execSync is stubbed in tests') }),
+  spawn: vi.fn(() => { throw new Error('spawn is stubbed in tests') }),
+}))
 
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
@@ -78,6 +83,7 @@ beforeEach(() => {
   mockSend.mockReset()
   mockFetch.mockReset()
   logged = []
+  vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
     vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => { logged.push(JSON.stringify(args)) }) as any)
   }
@@ -150,7 +156,28 @@ describe('central error handler', () => {
   it('keeps useful validation messages unchanged', async () => {
     const res = await request.post('/repos').set(AUTH).send({})
     expect(res.status).toBe(400)
-    expect(res.body).toEqual({ error: 'name and url are required' })
+    expect(res.body).toEqual({ error: 'name and url are required', requestId: expect.stringMatching(UUID) })
+  })
+
+  it('401 keeps its message and gains a request id', async () => {
+    const res = await request.get('/repos')
+    expect(res.status).toBe(401)
+    expect(res.body).toEqual({ error: 'Missing or invalid Authorization header', requestId: expect.stringMatching(UUID) })
+    expect(res.body.requestId).toBe(res.headers['x-request-id'])
+  })
+
+  it('unknown route: JSON 404, not an HTML page', async () => {
+    const res = await request.post('/v1/nosuch/route').set(AUTH)
+    expect(res.status).toBe(404)
+    expect(res.headers['content-type']).toMatch(/application\/json/)
+    expect(res.body).toEqual({ error: 'Not found', requestId: expect.stringMatching(UUID) })
+    expect(res.body.requestId).toBe(res.headers['x-request-id'])
+  })
+
+  it('/ask keeps its main shape for a 400', async () => {
+    const res = await request.post('/ask').set(AUTH).send({})
+    expect(res.status).toBe(400)
+    expect(res.body).toEqual({ data: { success: false, error: 'question is required' } })
   })
 })
 

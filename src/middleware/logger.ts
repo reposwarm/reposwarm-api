@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto'
 import pino from 'pino'
 import pinoHttp from 'pino-http'
 import { config } from '../config.js'
+import { scrubError } from './scrub.js'
+
+// Every logged error goes through the scrubber here, once, whoever logs it.
+const scrubbed = (value: unknown) => scrubError(value)
+export const logSerializers = { err: scrubbed, error: scrubbed, detail: scrubbed }
 
 export const logger = pino({
   level: config.logLevel,
+  serializers: logSerializers,
   // Credentials in request and response headers never reach the log.
   redact: {
     paths: [
@@ -36,12 +42,10 @@ function serializeReq(req: any) {
   return { id: req.id, method: req.method, url: String(req.url ?? '').split('?')[0], headers, remoteAddress: req.remoteAddress }
 }
 
-const options = {
-  logger,
+const httpLoggerOptions = {
   genReqId,
   serializers: { req: serializeReq },
   autoLogging: { ignore: (req: any) => req.url === '/health' },
 }
-export const httpLogger = (pinoHttp as any).default
-  ? (pinoHttp as any).default(options)
-  : (pinoHttp as any)(options)
+const createHttpLogger = (pinoHttp as any).default ?? pinoHttp
+export const httpLogger = createHttpLogger({ ...httpLoggerOptions, logger })

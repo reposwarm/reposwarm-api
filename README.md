@@ -67,23 +67,31 @@ Send `Authorization: Bearer <token>` with either:
 
 ## Errors
 
-An error answer looks like this, whatever `NODE_ENV` is:
+A JSON error answer (any 4xx or 5xx) looks like this, whatever `NODE_ENV` is:
 
 ```json
 { "error": "Internal server error", "requestId": "6382dfd2-2b91-45bc-8eeb-d011182f7aff" }
 ```
 
-- Validation errors (400, 404, 409) keep their own message, e.g. `"name and url are required"`.
-- A server error (5xx) never carries a stack trace, a file path, an upstream service's reply or a request header. A failing provider is named with its HTTP status only (e.g. `"GitHub API error 401"`).
-- Every answer has an `X-Request-Id` header, and error answers also have `requestId`. Quote it when you report a problem.
-- The full detail is in the server log under the same `requestId`. Tokens are kept out of the log: the request log has no query string and only plain headers; error text is scrubbed of credentials, secret-looking env values (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*_PAT`), URL userinfo and common token shapes.
-- There is no switch to put the detail in the answer; for local debugging, read the log (`LOG_LEVEL=debug` for more).
+- `requestId` is the same id as the `X-Request-Id` header, which every answer has. The server makes it; a caller-sent `X-Request-Id` is ignored. Quote it when you report a problem.
+- Messages written by the routes (400, 401, 404, 409) are unchanged, e.g. `"name and url are required"`. Only `requestId` is added.
+- A 5xx says `"Internal server error"`, unless the route names the failure itself, e.g. `"GitHub API error 401"` or `"Failed to restart ui"`. No answer carries a stack trace, a server file path, an upstream service's reply or a request header value.
+- Request body errors get fixed text: `"Request body is not valid JSON"` (400), `"Request body is too large"` (413), `"Unsupported charset"` (415).
+- An unknown route answers `404 { "error": "Not found", "requestId": … }`.
+- Two answers keep their own shape: `/ask` and `/ask/arch` answer `{ "data": { "success": false, "error": … } }` (on askbox failures `data` also has `requestId`), and `GET /wiki/:repo/raw` answers a plain-text 404.
+- The full detail is in the server log under the same `requestId`. There is no switch to put it in the answer; for local debugging read the log (`LOG_LEVEL=debug` for more).
+
+Tokens are kept out of the log:
+
+- The logger scrubs every `err`, `error` and `detail` field of every log line: URL userinfo, `Bearer`/`Basic` values, `key`/`token`/`secret`/`password`-style `name: value` or `name=value` pairs, `sk-…`, `ghp_…`, `glpat-…`, `AKIA…`/`ASIA…` shapes, and the exact values of env vars whose names contain `TOKEN`, `SECRET`, `PASSWORD`, `API_KEY` or `ACCESS_KEY` or end in `_PAT` (values of 8+ chars).
+- Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
+- The request log has the method, the path without query string, and only the `host`, `user-agent`, `content-type`, `content-length`, `accept`, `origin` and `referer` (no query) headers.
 
 Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
 
 ## Docker
 
-The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev`) plus the built `dist/`.
+The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev --ignore-scripts`) plus the built `dist/`.
 
 Pre-built images are published on every push to `main`:
 

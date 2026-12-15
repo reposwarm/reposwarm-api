@@ -2,7 +2,7 @@ import express from 'express'
 import cors from 'cors'
 import helmet from 'helmet'
 import { httpLogger } from './middleware/logger.js'
-import { errorHandler } from './middleware/error-handler.js'
+import { errorHandler, notFound, requestIdInErrors } from './middleware/error-handler.js'
 import { authMiddleware } from './middleware/auth.js'
 import healthRouter from './routes/health.js'
 import reposRouter from './routes/repos.js'
@@ -22,6 +22,7 @@ export function createApp() {
 
   // First, so every answer (including a bad-JSON 400) has a request id.
   app.use(httpLogger)
+  app.use(requestIdInErrors)
   app.use(helmet())
   app.use(cors())
   app.use(express.json())
@@ -61,6 +62,7 @@ export function createApp() {
   root.use(askRouter)
   root.use(infrastructureRouter)
   app.use(root)
+  app.use(notFound)
   app.use(errorHandler)
 
   return app

@@ -2,6 +2,9 @@ import { randomUUID } from 'node:crypto'
 import { STATUS_CODES } from 'node:http'
 import { Request, Response, NextFunction } from 'express'
 import { logger } from './logger.js'
+import { scrub, scrubError } from './scrub.js'
+
+export { scrub }
 
 /**
  * An error whose message was written for callers: no upstream body, path,
@@ -30,69 +33,6 @@ const BODY_ERRORS: Record<string, string> = {
   'parameters.too.many': 'Too many parameters',
 }
 
-const REDACTED = '[redacted]'
-const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
-
-/** Values that must never reach a log line: this request's credentials and secret env values. */
-function secretsFor(req?: Request, env: Record<string, string | undefined> = {}): string[] {
-  const out: string[] = []
-  const auth = req?.headers?.authorization
-  if (typeof auth === 'string') {
-    const token = auth.replace(/^\S+\s+/, '')
-    if (token) out.push(token)
-  }
-  const cookie = req?.headers?.cookie
-  if (typeof cookie === 'string') {
-    for (const part of cookie.split(';')) {
-      const value = part.slice(part.indexOf('=') + 1).trim()
-      if (value) out.push(value)
-    }
-  }
-  for (const source of [process.env, env]) {
-    for (const [key, value] of Object.entries(source)) {
-      if (value && SECRET_ENV.test(key)) out.push(value)
-    }
-  }
-  // shortcut: values under 8 chars are not scrubbed (too many false hits); fine for real tokens.
-  return out.filter(v => v.length >= 8)
-}
-
-/**
- * Remove secrets from text bound for a log: this request's credentials, secret-named
- * values in process.env and in `env` (e.g. the worker .env), URL userinfo, and
- * anything shaped like `Bearer x`, `token=x`, `"api_key": "x"`.
- */
-export function scrub(text: string, req?: Request, env?: Record<string, string | undefined>): string {
-  let out = text
-  for (const secret of secretsFor(req, env)) out = out.split(secret).join(REDACTED)
-  return out
-    .replace(/\/\/[^\s/@:]*:[^\s/@]*@/g, `//${REDACTED}@`)
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
-    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|pat|credential)[\w-]*"?\s*[:=]\s*"?)[^\s"',;&}]{4,}/gi, `$1${REDACTED}`)
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)
-}
-
-/** A log-safe copy of an error: message, stack and cause chain with secrets scrubbed. */
-function scrubError(err: unknown, req?: Request, depth = 0): unknown {
-  if (err instanceof Error) {
-    const e = err as Error & { code?: unknown; type?: unknown; status?: unknown }
-    return {
-      type: e.name,
-      message: scrub(e.message ?? '', req),
-      stack: e.stack ? scrub(e.stack, req) : undefined,
-      code: e.code,
-      bodyType: e.type,
-      status: e.status,
-      cause: depth < 3 && e.cause !== undefined ? scrubError(e.cause, req, depth + 1) : undefined,
-    }
-  }
-  if (err === undefined || err === null) return err
-  return scrub(typeof err === 'string' ? err : safeJson(err), req)
-}
-
-function safeJson(value: unknown): string {
-  try { return JSON.stringify(value) } catch { return String(value) }
-}
 
 export function requestIdOf(req: Request): string {
   const id = (req as any).id
@@ -130,4 +70,25 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
     return res.end()
   }
   sendError(req, res, status, publicMessage(err, status), err)
+}
+
+/**
+ * Every JSON error answer (4xx/5xx with a string `error`) also carries `requestId`,
+ * the same id as the X-Request-Id header. Status and message are left alone.
+ */
+export function requestIdInErrors(req: Request, res: Response, next: NextFunction) {
+  const json = res.json.bind(res)
+  res.json = (body?: any) => {
+    if (res.statusCode >= 400 && body && typeof body === 'object' && !Array.isArray(body) &&
+        typeof body.error === 'string' && body.requestId === undefined) {
+      body = { ...body, requestId: requestIdOf(req) }
+    }
+    return json(body)
+  }
+  next()
+}
+
+/** Unknown route: JSON 404 instead of Express's HTML page. */
+export function notFound(req: Request, res: Response) {
+  res.status(404).json({ error: 'Not found', requestId: requestIdOf(req) })
 }
