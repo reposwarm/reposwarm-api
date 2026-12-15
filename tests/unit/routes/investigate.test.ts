@@ -138,6 +138,16 @@ describe('POST /investigate/single — camelCase + snake_case parameter support'
         ]
       )
     })
+
+    it('defaults to the plain claude-sonnet-5-5 ID, which the worker accepts on every provider', async () => {
+      await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo' })
+
+      expect(mockStartWorkflow).toHaveBeenCalledWith(
+        'InvestigateSingleRepoWorkflow',
+        expect.any(String),
+        [expect.objectContaining({ model: 'claude-sonnet-5-5' })]
+      )
+    })
   })
 
   // ── camelCase (bug fix — these should FAIL before the fix) ─────────────────

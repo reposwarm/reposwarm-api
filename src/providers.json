@@ -10,13 +10,15 @@
         ]
       },
       "models": {
-        "sonnet": "claude-sonnet-4-20250514",
-        "opus": "claude-opus-4-20250514",
-        "haiku": "claude-haiku-4-5-20241022",
-        "sonnet-3.5": "claude-3-5-sonnet-20241022"
+        "sonnet": "claude-sonnet-5-5",
+        "opus": "claude-opus-5-5",
+        "haiku": "claude-haiku-5-5",
+        "fable": "claude-fable-5-2",
+        "sonnet-4.6": "claude-sonnet-4-6",
+        "opus-4.6": "claude-opus-4-6"
       },
       "defaultModel": "sonnet",
-      "defaultSmallModel": "claude-haiku-4-5-20241022",
+      "defaultSmallModel": "claude-haiku-5-5",
       "pinVars": {
         "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -67,13 +69,15 @@
         "defaultAuthMethod": "iam-role"
       },
       "models": {
-        "sonnet": "us.anthropic.claude-sonnet-4-20250514-v1:0",
-        "opus": "us.anthropic.claude-opus-4-6-v1:0",
-        "haiku": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
-        "sonnet-3.5": "us.anthropic.claude-3-5-sonnet-20241022-v2:0"
+        "sonnet": "us.anthropic.claude-sonnet-5-5",
+        "opus": "us.anthropic.claude-opus-5-5",
+        "haiku": "us.anthropic.claude-haiku-5-5",
+        "fable": "us.anthropic.claude-fable-5-2",
+        "sonnet-4.6": "us.anthropic.claude-sonnet-4-6",
+        "opus-4.6": "us.anthropic.claude-opus-4-6-v1"
       },
       "defaultModel": "sonnet",
-      "defaultSmallModel": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "defaultSmallModel": "us.anthropic.claude-haiku-5-5",
       "pinVars": {
         "opus": "ANTHROPIC_DEFAULT_OPUS_MODEL",
         "sonnet": "ANTHROPIC_DEFAULT_SONNET_MODEL",
@@ -90,12 +94,15 @@
         ]
       },
       "models": {
-        "sonnet": "claude-sonnet-4-20250514",
-        "opus": "claude-opus-4-20250514",
-        "haiku": "claude-haiku-4-5-20241022"
+        "sonnet": "claude-sonnet-5-5",
+        "opus": "claude-opus-5-5",
+        "haiku": "claude-haiku-5-5",
+        "fable": "claude-fable-5-2",
+        "sonnet-4.6": "claude-sonnet-4-6",
+        "opus-4.6": "claude-opus-4-6"
       },
       "defaultModel": "sonnet",
-      "defaultSmallModel": "claude-haiku-4-5-20241022"
+      "defaultSmallModel": "claude-haiku-5-5"
     }
   },
   "commonEnvVars": [
