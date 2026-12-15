@@ -34,7 +34,7 @@ const REDACTED = '[redacted]'
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
 
 /** Values that must never reach a log line: this request's credentials and secret env values. */
-function secretsFor(req?: Request): string[] {
+function secretsFor(req?: Request, env: Record<string, string | undefined> = {}): string[] {
   const out: string[] = []
   const auth = req?.headers?.authorization
   if (typeof auth === 'string') {
@@ -48,17 +48,28 @@ function secretsFor(req?: Request): string[] {
       if (value) out.push(value)
     }
   }
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value && SECRET_ENV.test(key)) out.push(value)
+  for (const source of [process.env, env]) {
+    for (const [key, value] of Object.entries(source)) {
+      if (value && SECRET_ENV.test(key)) out.push(value)
+    }
   }
   // shortcut: values under 8 chars are not scrubbed (too many false hits); fine for real tokens.
   return out.filter(v => v.length >= 8)
 }
 
-export function scrub(text: string, req?: Request): string {
+/**
+ * Remove secrets from text bound for a log: this request's credentials, secret-named
+ * values in process.env and in `env` (e.g. the worker .env), URL userinfo, and
+ * anything shaped like `Bearer x`, `token=x`, `"api_key": "x"`.
+ */
+export function scrub(text: string, req?: Request, env?: Record<string, string | undefined>): string {
   let out = text
-  for (const secret of secretsFor(req)) out = out.split(secret).join(REDACTED)
-  return out.replace(/\b(Bearer|token|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
+  for (const secret of secretsFor(req, env)) out = out.split(secret).join(REDACTED)
+  return out
+    .replace(/\/\/[^\s/@:]*:[^\s/@]*@/g, `//${REDACTED}@`)
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
+    .replace(/\b([\w-]*(?:key|token|secret|password|passwd|pat|credential)[\w-]*"?\s*[:=]\s*"?)[^\s"',;&}]{4,}/gi, `$1${REDACTED}`)
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)
 }
 
 /** A log-safe copy of an error: message, stack and cause chain with secrets scrubbed. */
@@ -105,13 +116,14 @@ export function sendError(req: Request, res: Response, status: number, message: 
 export function publicMessage(err: any, status: number): string {
   if (err instanceof PublicError) return err.message
   if (typeof err?.type === 'string' && BODY_ERRORS[err.type]) return BODY_ERRORS[err.type]
-  if (status >= 500) return 'Internal server error'
+  if (status >= 500 || status < 400) return 'Internal server error'
   return STATUS_CODES[status] || 'Request failed'
 }
 
 export function errorHandler(err: any, req: Request, res: Response, _next: NextFunction) {
-  const raw = Number(err?.status ?? err?.statusCode)
-  const status = Number.isInteger(raw) && raw >= 400 && raw <= 599 ? raw : 500
+  // Same fallback as before (status || statusCode || 500); only an invalid code becomes 500.
+  const raw = Number(err?.status || err?.statusCode || 500)
+  const status = Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : 500
   if (res.headersSent) {
     logError(req, err, 'Error after response started')
     // Not next(err): Express's default handler prints the raw stack to stderr.

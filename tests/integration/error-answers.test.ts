@@ -50,6 +50,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { logger } from '../../src/middleware/logger.js'
+import { scrub, errorHandler } from '../../src/middleware/error-handler.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -204,5 +205,64 @@ describe('per-route catches', () => {
     expect(res.status).toBe(200)
     expect(res.body.data.error).toBe('Cannot reach askbox')
     expectNoLeak(res)
+  })
+})
+
+describe('askbox job data', () => {
+  const failedJob = { id: 'j1', question: 'q', status: 'failed', adapter: 'a', error: `Traceback\n  File "/srv/askbox/app.py", line 12\nupstream said ${UPSTREAM_TOKEN}`, created_at: 1, tool_calls: 0 }
+
+  it('GET /ask/arch/:id: a failed job says "Ask failed", the traceback goes to the log', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => failedJob })
+    const res = await request.get('/ask/arch/j1').set(AUTH)
+    expect(res.status).toBe(200)
+    expect(res.body.data.error).toBe('Ask failed')
+    expect(res.body.data.requestId).toMatch(UUID)
+    expectNoLeak(res)
+    expect(logged.join('\n')).not.toContain(UPSTREAM_TOKEN)
+  })
+
+  it('GET /ask/arch/:id: the id cannot steer the askbox path', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: false, status: 404 })
+    await request.get('/ask/arch/..%2F..%2Fx%3Fq%3D1').set(AUTH)
+    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/ask\/\.\.%2F\.\.%2Fx%3Fq%3D1$/)
+  })
+
+  it('GET /ask/arch: the list carries known fields only, no job error text', async () => {
+    mockFetch.mockResolvedValueOnce({ ok: true, status: 200, json: async () => [{ ...failedJob, extra: '/srv/secret/path' }] })
+    const res = await request.get('/ask/arch').set(AUTH)
+    expect(res.body.data.jobs[0]).toMatchObject({ id: 'j1', status: 'failed', error: 'Ask failed' })
+    expect(res.body.data.jobs[0].extra).toBeUndefined()
+    expectNoLeak(res)
+    expect(res.text).not.toContain('/srv/')
+  })
+})
+
+describe('log scrubbing', () => {
+  it('removes secrets passed in (e.g. the worker .env), URL userinfo and key=value tokens', () => {
+    const env = { ANTHROPIC_API_KEY: 'workerEnvKeyValue123' }
+    const out = scrub('Invalid key: workerEnvKeyValue123 at http://svc:hunter2pass@proxy:4000/v1 token=abcd1234efgh "api_key": "zzzz9999"', undefined, env)
+    expect(out).not.toContain('workerEnvKeyValue123')
+    expect(out).not.toContain('hunter2pass')
+    expect(out).not.toContain('abcd1234efgh')
+    expect(out).not.toContain('zzzz9999')
+  })
+
+  it('removes well-known token shapes even when nothing names them', () => {
+    const out = scrub('failed with sk-ant-fakekey0123456789 and ghp_fakeToken0123456789')
+    expect(out).not.toMatch(/sk-ant-fake|ghp_fake/)
+  })
+})
+
+describe('status codes', () => {
+  it.each([
+    [{ status: 0, statusCode: 404 }, 404],
+    [{ status: 409 }, 409],
+    [{ statusCode: 503 }, 503],
+    [{}, 500],
+    [{ status: 'nonsense' }, 500],
+  ])('%j answers %i, as before', (err, code) => {
+    const res: any = { headersSent: false, status: vi.fn().mockReturnThis(), json: vi.fn() }
+    errorHandler(Object.assign(new Error('x'), err), { headers: {} } as any, res, vi.fn())
+    expect(res.status).toHaveBeenCalledWith(code)
   })
 })

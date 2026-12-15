@@ -4,6 +4,7 @@ import crypto from 'node:crypto'
 import { config } from '../config.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from './logger.js'
+import { scrub } from './error-handler.js'
 
 let cognitoVerifier: ReturnType<typeof CognitoJwtVerifier.create> | null = null
 
@@ -63,7 +64,7 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
       }
       return next()
     } catch (err) {
-      logger.debug({ err: String(err) }, 'Cognito JWT verification failed')
+      logger.debug({ err: scrub(String(err), req) }, 'Cognito JWT verification failed')
     }
   }
 
@@ -83,7 +84,7 @@ export async function authMiddleware(req: Request, res: Response, next: NextFunc
       return next()
     }
   } catch (err) {
-    logger.debug({ err: String(err) }, 'DynamoDB token lookup failed')
+    logger.debug({ err: scrub(String(err), req) }, 'DynamoDB token lookup failed')
   }
 
   logger.warn('Authentication failed: invalid token')

@@ -76,10 +76,10 @@ An error answer looks like this, whatever `NODE_ENV` is:
 - Validation errors (400, 404, 409) keep their own message, e.g. `"name and url are required"`.
 - A server error (5xx) never carries a stack trace, a file path, an upstream service's reply or a request header. A failing provider is named with its HTTP status only (e.g. `"GitHub API error 401"`).
 - Every answer has an `X-Request-Id` header, and error answers also have `requestId`. Quote it when you report a problem.
-- The full detail is in the server log under the same `requestId`. Tokens are scrubbed from the log: the `Authorization` and `Cookie` headers, and secret-looking env values (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*_PAT`).
+- The full detail is in the server log under the same `requestId`. Tokens are kept out of the log: the request log has no query string and only plain headers; error text is scrubbed of credentials, secret-looking env values (`*TOKEN*`, `*SECRET*`, `*PASSWORD*`, `*API_KEY*`, `*ACCESS_KEY*`, `*_PAT`), URL userinfo and common token shapes.
 - There is no switch to put the detail in the answer; for local debugging, read the log (`LOG_LEVEL=debug` for more).
 
-Workflow data is not an error answer: `GET /workflows/:id` still returns a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
+Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
 
 ## Docker
 

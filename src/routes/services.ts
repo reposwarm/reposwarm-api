@@ -1,10 +1,10 @@
 import { Router, Request, Response } from 'express'
 import { ServiceInfo } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { sendError } from '../middleware/error-handler.js'
+import { sendError, scrub } from '../middleware/error-handler.js'
 import { execSync, spawn } from 'child_process'
 import { readFileSync, existsSync } from 'fs'
-import { join } from 'path'
+import { join, basename } from 'path'
 import os from 'os'
 
 const router = Router()
@@ -100,7 +100,8 @@ router.get('/services/:name/logs', async (req: Request, res: Response) => {
     const content = readFileSync(logFile, 'utf-8')
     const allLines = content.split('\n').filter(l => l.trim())
     const tail = allLines.slice(-lines)
-    return res.json({ data: { service: name, logFile, lines: tail, total: allLines.length } })
+    // File name only, no server path; lines scrubbed of tokens like any log output.
+    return res.json({ data: { service: name, logFile: basename(logFile), lines: tail.map(l => scrub(l, req)), total: allLines.length } })
   }
 
   res.json({ data: { service: name, logFile: null, lines: [], total: 0 } })

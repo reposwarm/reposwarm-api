@@ -150,7 +150,7 @@ export async function infer(config: InferenceConfig): Promise<InferenceResult> {
     }
   } catch (error: any) {
     const authMethod = provider === 'bedrock' ? detectAuthMethod(envOverrides) : 'unknown'
-    logger.warn({ provider, err: scrub(String(error?.stack || error)), detail: scrub(typeof error?.cause === 'string' ? error.cause : JSON.stringify(error?.cause ?? '')) }, 'Inference failed')
+    logger.warn({ provider, err: scrub(String(error?.stack || error), undefined, envOverrides), detail: scrub(typeof error?.cause === 'string' ? error.cause : JSON.stringify(error?.cause ?? ''), undefined, envOverrides) }, 'Inference failed')
     return {
       success: false, provider, model, authMethod,
       latencyMs: Date.now() - startTime,
@@ -214,7 +214,7 @@ async function inferBedrock(
 
     if (!response.ok) {
       const detail = await response.json().catch(() => ({}))
-      logger.warn({ status: response.status, detail: scrub(JSON.stringify(detail)) }, 'Bedrock inference failed')
+      logger.warn({ status: response.status, detail: scrub(JSON.stringify(detail), undefined, envOverrides) }, 'Bedrock inference failed')
       return {
         success: false, text: '', authMethod,
         error: `Bedrock returned HTTP ${response.status}`,
