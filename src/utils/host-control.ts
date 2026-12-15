@@ -47,8 +47,13 @@ const SERVICE_CMD: Record<string, RegExp> = { worker: /python/, ui: /\b(npm|node
 // see workerEnvKeyAllowed in routes/workers.ts).
 const EXEC_ENV_KEY = /^(PATH|LD_.*|DYLD_.*|PYTHON.*|NODE_OPTIONS|NODE_PATH|NPM_CONFIG_.*|BASH_ENV|ENV|SHELL|IFS)$/i
 
+// Control characters and Unicode line breaks: a value holding one could end a
+// .env line early for whoever parses the file next.
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+export const UNSAFE_ENV_VALUE = /[\u0000-\u001f\u007f\u0085\u2028\u2029]/
+
 export function dropExecKeys(vars: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(vars).filter(([k]) => !EXEC_ENV_KEY.test(k)))
+  return Object.fromEntries(Object.entries(vars).filter(([k, v]) => !EXEC_ENV_KEY.test(k) && !UNSAFE_ENV_VALUE.test(v)))
 }
 
 // Same pid file the CLI local install writes: <install>/<svc>/<svc>.pid

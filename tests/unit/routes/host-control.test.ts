@@ -39,6 +39,12 @@ vi.mock('../../../src/services/temporal.js', () => ({
 }))
 
 const UNRELATED = 4242
+// Control characters and Unicode line breaks refused in env values.
+const BAD_VALUE_CHARS: Array<[string, string]> = [
+  ['LF', '\n'], ['CR', '\r'], ['NUL', '\u0000'], ['TAB', '\t'], ['VT', '\u000b'], ['FF', '\u000c'],
+  ['ESC', '\u001b'], ['US', '\u001f'], ['DEL', '\u007f'], ['NEL U+0085', '\u0085'],
+  ['LS U+2028', '\u2028'], ['PS U+2029', '\u2029'],
+]
 // Keys the security test used to make git run a command, or that tools read.
 const TESTER_KEYS = ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_SSH_COMMAND', 'GIT_ASKPASS', 'HOME', 'EDITOR', 'PERL5OPT', 'GCONV_PATH']
 // Every key reposwarm-cli main e564479 sends to PUT /workers/:id/env/:key from
@@ -357,6 +363,30 @@ describe('host control on', () => {
   }, 15000)
 })
 
+describe('env values at spawn', () => {
+  beforeEach(() => { process.env.ENABLE_HOST_CONTROL = 'true' })
+  // LF cannot sit inside a value read from the file (lines split on it), so it is covered at write only.
+  it.each(BAD_VALUE_CHARS.filter(([n]) => n !== 'LF'))('a worker .env value with %s is not passed to the started worker', async (_name, ch) => {
+    writeFileSync(join(dir, 'worker', '.env'), `GITHUB_TOKEN=fake${ch}X\nLOG_LEVEL=debug\n`)
+    const res = await request(app).post('/services/worker/start')
+    expect(res.status).toBe(200)
+    const env = (rec.exec.find(([fn]) => fn === 'spawn')?.[3] as any).env
+    expect(env.LOG_LEVEL).toBe('debug')
+    expect(env.GITHUB_TOKEN).toBe(process.env.GITHUB_TOKEN)
+  })
+
+  it.each(BAD_VALUE_CHARS.filter(([n]) => n !== 'LF'))('a ui .env value with %s is not passed to the started UI', async (_name, ch) => {
+    writeFileSync(join(dir, 'ui', '.env'), `NEXT_PUBLIC_X=a${ch}b\nPORT_UI=3001\n`)
+    try {
+      const res = await request(app).post('/services/ui/start')
+      expect(res.status).toBe(200)
+      const env = (rec.exec.find(([fn]) => fn === 'spawn')?.[3] as any).env
+      expect(env.PORT_UI).toBe('3001')
+      expect(env.NEXT_PUBLIC_X).toBeUndefined()
+    } finally { rmSync(join(dir, 'ui', '.env'), { force: true }) }
+  })
+})
+
 describe('worker env writes', () => {
   it.each([
     ...TESTER_KEYS, 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_COUNT', 'FOO', 'opus',
@@ -384,7 +414,8 @@ describe('worker env writes', () => {
     expect(existsSync(join(dir, 'worker', '.env'))).toBe(false)
   })
 
-  it.each(['a\nINJECTED=1', 'a\rINJECTED=1', 'a\u0000b'])('PUT value %j answers 400 and writes nothing', async (value) => {
+  it.each(BAD_VALUE_CHARS)('PUT value with %s answers 400 and writes nothing', async (_name, ch) => {
+    const value = `a${ch}INJECTED=1`
     const res = await request(app).put('/workers/worker-1/env/LOG_LEVEL').send({ value })
     expect(res.status).toBe(400)
     expect(existsSync(join(dir, 'worker', '.env'))).toBe(false)

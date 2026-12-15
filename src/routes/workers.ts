@@ -9,7 +9,7 @@ import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
 import * as temporalService from '../services/temporal.js'
-import { INSTALL_DIR, WORKER_IDS, requireHostControl, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
+import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
 
 const router = Router()
 
@@ -440,7 +440,7 @@ export function workerEnvKeyAllowed(key: string): boolean {
 }
 
 export function workerEnv(vars: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(vars).filter(([k]) => workerEnvKeyAllowed(k)))
+  return Object.fromEntries(Object.entries(vars).filter(([k, v]) => workerEnvKeyAllowed(k) && !UNSAFE_ENV_VALUE.test(v)))
 }
 
 function unknownWorker(id: string, res: Response): boolean {
@@ -458,8 +458,8 @@ router.put('/workers/:id/env/:key', async (req: Request, res: Response) => {
   if (!ENV_KEY.test(key) || !workerEnvKeyAllowed(key)) {
     return res.status(400).json({ error: `${key} is not a RepoSwarm worker setting. Only keys from GET /providers and the worker's documented settings can be set.` })
   }
-  if (typeof value !== 'string' || /[\r\n\0]/.test(value)) {
-    return res.status(400).json({ error: 'value must be a single-line string' })
+  if (typeof value !== 'string' || UNSAFE_ENV_VALUE.test(value)) {
+    return res.status(400).json({ error: 'value must be a single-line string with no control characters or line breaks' })
   }
 
   const envPath = workerEnvPath()

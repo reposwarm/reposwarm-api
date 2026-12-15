@@ -49,6 +49,7 @@ vi.stubGlobal('fetch', mockFetch)
 // Safety on a shared host: nothing here may signal or spawn a real process.
 vi.mock('child_process', () => ({
   execSync: vi.fn(() => { throw new Error('execSync is stubbed in tests') }),
+  execFileSync: vi.fn(() => { throw new Error('execFileSync is stubbed in tests') }),
   spawn: vi.fn(() => { throw new Error('spawn is stubbed in tests') }),
 }))
 
@@ -208,10 +209,14 @@ describe('per-route catches', () => {
   })
 
   it('services upgrade: no server path in a 404', async () => {
-    const res = await request.post('/services/api/upgrade').set(AUTH)
-    expect(res.status).toBe(404)
-    expect(res.body.error).toBe('Service directory not found for api')
-    expectNoLeak(res)
+    // Host control must be on to reach the directory check (child_process and process.kill are stubbed above).
+    process.env.ENABLE_HOST_CONTROL = 'true'
+    try {
+      const res = await request.post('/services/api/upgrade').set(AUTH)
+      expect(res.status).toBe(404)
+      expect(res.body.error).toBe('Service directory not found for api')
+      expectNoLeak(res)
+    } finally { delete process.env.ENABLE_HOST_CONTROL }
   })
 
   it('ask/arch: askbox error body is not relayed', async () => {
