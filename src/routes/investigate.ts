@@ -33,7 +33,7 @@ router.post('/investigate/single', async (req, res) => {
     await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [{
       repo_name: resolvedRepoName,
       repo_url: url || '',
-      model: model || 'us.anthropic.claude-sonnet-4-6',
+      model: model || 'claude-sonnet-5-5',
       chunk_size: resolvedChunkSize || 10,
       force: Boolean(force),
     }])

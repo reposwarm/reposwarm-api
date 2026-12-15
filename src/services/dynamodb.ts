@@ -342,7 +342,7 @@ export async function getConfig(): Promise<RepoSwarmConfig> {
   }))
   if (!res.Item) {
     return {
-      defaultModel: 'us.anthropic.claude-sonnet-4-6',
+      defaultModel: 'claude-sonnet-5-5',
       chunkSize: 10, sleepDuration: 2000, parallelLimit: 3, tokenLimit: 200000,
       scheduleExpression: 'rate(6 hours)'
     }
