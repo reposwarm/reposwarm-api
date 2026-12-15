@@ -3,16 +3,15 @@ import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
 import { sendError } from '../middleware/error-handler.js'
 import { WorkerInfo, EnvEntry } from '../types/index.js'
-import { execSync, spawn } from 'child_process'
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
 import { join, dirname, basename } from 'path'
 import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
 import * as temporalService from '../services/temporal.js'
+import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
 
 const router = Router()
-const INSTALL_DIR = process.env.REPOSWARM_INSTALL_DIR || join(os.homedir(), 'reposwarm')
 
 // ─── Providers Bundle ───────────────────────────────────────────
 
@@ -216,27 +215,6 @@ function writeEnvFile(path: string, vars: Record<string, string>): void {
   writeFileSync(path, lines.join('\n') + '\n', { mode: 0o600 })
 }
 
-function findPID(service: string): number {
-  const patterns: Record<string, string[]> = {
-    api: ['node.*reposwarm-api', 'node.*dist/index'],
-    worker: ['python.*src.worker', 'python.*worker'],
-    temporal: ['temporal-server'],
-    ui: ['next-server', 'node.*reposwarm-ui'],
-  }
-  for (const pattern of (patterns[service] || [])) {
-    try {
-      const out = execSync(`pgrep -f '${pattern}'`, { encoding: 'utf-8', timeout: 3000 }).trim()
-      const pid = parseInt(out.split('\n')[0])
-      if (pid > 0) return pid
-    } catch { /* not found */ }
-  }
-  return 0
-}
-
-function isProcessRunning(pid: number): boolean {
-  try { process.kill(pid, 0); return true } catch { return false }
-}
-
 function readLogTail(service: string, lines: number): string[] {
   const candidates = [
     join(INSTALL_DIR, 'logs', `${service}.log`),
@@ -265,9 +243,9 @@ async function gatherWorkers(): Promise<WorkerInfo[]> {
     if (!found) envErrors.push(req.key)
   }
 
-  const pid = findPID('worker')
+  const pid = ownedPid('worker')
   let status: WorkerInfo['status'] = 'stopped'
-  if (pid > 0 && isProcessRunning(pid)) {
+  if (pid > 0 && isRunning(pid)) {
     status = envErrors.length > 0 ? 'failed' : 'healthy'
   }
 
@@ -422,11 +400,67 @@ router.get('/workers/:id/env', async (req: Request, res: Response) => {
   res.json({ data: { envFile: basename(envPath), entries } })
 })
 
+// One line in a .env file per key: a key with '=' or a value with a newline
+// would write extra variables.
+const ENV_KEY = /^[A-Za-z_][A-Za-z0-9_]*$/
+
+// Worker settings the worker itself reads, beyond the providers bundle:
+// reposwarm/reposwarm src/**/*.py os.environ/os.getenv reads and its
+// .env.example / env.example / env.local.example (main aee9e2d). Left out on
+// purpose: keys the platform or the worker sets itself (GIT_CONFIG_COUNT,
+// AWS_CONTAINER_CREDENTIALS_RELATIVE_URI, AWS_EXECUTION_ENV, ECS_CONTAINER_METADATA_URI).
+const WORKER_SETTINGS = [
+  'ARCH_HUB_BASE_URL', 'ARCH_HUB_FILES_DIR', 'ARCH_HUB_LOCAL_PATH', 'ARCH_HUB_MODE', 'ARCH_HUB_REPO_NAME',
+  'AZURE_DEVOPS_ENABLED', 'AZURE_DEVOPS_PROJECT', 'BITBUCKET_ENABLED', 'BITBUCKET_HOST', 'BITBUCKET_WORKSPACE',
+  'CODECOMMIT_ENABLED', 'CODECOMMIT_PASSWORD', 'CODECOMMIT_USERNAME', 'GITLAB_ENABLED', 'GITLAB_HOST',
+  'DEFAULT_ORG_NAME', 'DEFAULT_REPO_URL', 'DYNAMODB_ENDPOINT', 'DYNAMODB_ENDPOINT_URL', 'DYNAMODB_TABLE',
+  'GIT_USER_EMAIL', 'GIT_USER_NAME', 'LOCAL_TESTING', 'LOG_LEVEL', 'MAX_TOKENS',
+  'PROMPT_CONTEXT_STORAGE', 'PROMPT_CONTEXT_STORAGE_DIR', 'PYTHONUNBUFFERED', 'SKIP_DYNAMODB_CHECK',
+  'TEMPORAL_API_KEY', 'TEMPORAL_IDENTITY', 'TEMPORAL_NAMESPACE', 'TEMPORAL_SERVER_URL', 'TEMPORAL_TASK_QUEUE',
+  'TEMPORAL_WORKER', 'WORKFLOW_CHUNK_SIZE', 'WORKFLOW_SLEEP_HOURS',
+]
+
+// Every key RepoSwarm defines for the worker: the providers bundle (known,
+// common, provider, auth-method, pin and git-provider vars, with alts) plus
+// WORKER_SETTINGS. Only these may be written to the worker .env or passed from
+// it to a worker we start; anything else (GIT_*, HOME, EDITOR, ...) could make
+// the worker's tools run a command.
+export function workerEnvKeyAllowed(key: string): boolean {
+  const b = getProvidersBundle()
+  const keys = new Set<string>([...WORKER_SETTINGS, ...(b.knownEnvVars || [])])
+  const add = (evs?: EnvVarDef[]) => { for (const ev of evs || []) { keys.add(ev.key); for (const a of ev.alts || []) keys.add(a) } }
+  add(b.commonEnvVars)
+  for (const p of Object.values(b.providers || {})) {
+    add(p.envVars?.always)
+    for (const am of Object.values(p.envVars?.authMethods || {})) add(am.envVars)
+    for (const v of Object.values(p.pinVars || {})) keys.add(v)
+  }
+  for (const g of Object.values(b.gitProviders || {})) add(g.envVars)
+  return keys.has(key)
+}
+
+export function workerEnv(vars: Record<string, string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(vars).filter(([k, v]) => workerEnvKeyAllowed(k) && !UNSAFE_ENV_VALUE.test(v)))
+}
+
+function unknownWorker(id: string, res: Response): boolean {
+  if (WORKER_IDS.includes(id)) return false
+  res.status(404).json({ error: `Worker '${id}' not found` })
+  return true
+}
+
 // PUT /workers/:id/env/:key
 router.put('/workers/:id/env/:key', async (req: Request, res: Response) => {
   const key = req.params.key as string
+  if (unknownWorker(req.params.id as string, res)) return
   const { value } = req.body
   if (!value) return res.status(400).json({ error: 'value is required' })
+  if (!ENV_KEY.test(key) || !workerEnvKeyAllowed(key)) {
+    return res.status(400).json({ error: `${key} is not a RepoSwarm worker setting. Only keys from GET /providers and the worker's documented settings can be set.` })
+  }
+  if (typeof value !== 'string' || UNSAFE_ENV_VALUE.test(value)) {
+    return res.status(400).json({ error: 'value must be a single-line string with no control characters or line breaks' })
+  }
 
   const envPath = workerEnvPath()
   const vars = readEnvFile(envPath)
@@ -441,6 +475,8 @@ router.put('/workers/:id/env/:key', async (req: Request, res: Response) => {
 // DELETE /workers/:id/env/:key
 router.delete('/workers/:id/env/:key', async (req: Request, res: Response) => {
   const key = req.params.key as string
+  if (unknownWorker(req.params.id as string, res)) return
+  if (!ENV_KEY.test(key)) return res.status(400).json({ error: 'key must match [A-Za-z_][A-Za-z0-9_]*' })
   const envPath = workerEnvPath()
   const vars = readEnvFile(envPath)
   delete vars[key]
@@ -451,32 +487,17 @@ router.delete('/workers/:id/env/:key', async (req: Request, res: Response) => {
 })
 
 // POST /workers/:id/restart
-router.post('/workers/:id/restart', async (req: Request, res: Response) => {
-  const pid = findPID('worker')
-  if (pid > 0) {
-    try { process.kill(pid, 'SIGTERM') } catch { /* already dead */ }
-    // Wait for graceful shutdown
-    await new Promise(resolve => setTimeout(resolve, 2000))
-    if (isProcessRunning(pid)) {
-      try { process.kill(pid, 'SIGKILL') } catch { /* */ }
-    }
-  }
+router.post('/workers/:id/restart', requireHostControl, async (req: Request, res: Response) => {
+  if (unknownWorker(req.params.id as string, res)) return
+  await stopOwned('worker')
 
   // Start worker
   const workerDir = join(INSTALL_DIR, 'worker')
   const envVars = readEnvFile(join(workerDir, '.env'))
-  const env = { ...process.env, ...envVars }
 
   try {
-    const child = spawn('python3', ['-m', 'src.worker'], {
-      cwd: workerDir, env, detached: true, stdio: 'ignore'
-    })
-    child.on('error', (err) => {
-      logger.error({ error: err.message }, 'spawn python3 failed — is python3 installed?')
-    })
-    child.unref()
-
-    const newPid = child.pid || 0
+    const newPid = startDetached('worker', 'python3', ['-m', 'src.worker'], workerEnv(envVars))
+    if (newPid < 0) return res.status(409).json({ error: 'worker is still running' })
     logger.info({ pid: newPid }, 'Worker restarted')
     res.json({ data: { service: 'worker', status: 'restarted', pid: newPid } })
   } catch (err: any) {

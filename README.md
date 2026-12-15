@@ -49,14 +49,68 @@ npm start       # Production
 | GET | `/workers` | Yes | List connected workers |
 | GET | `/workers/:id` | Yes | Worker detail |
 | GET | `/workers/:id/env` | Yes | Worker environment variables |
-| POST | `/workers/:id/env/:key` | Yes | Set worker env var |
+| PUT | `/workers/:id/env/:key` | Yes | Set worker env var (RepoSwarm worker settings only, one-line value) |
 | DELETE | `/workers/:id/env/:key` | Yes | Delete worker env var |
 | POST | `/workers/:id/inference-check` | Yes | Test LLM inference |
+| POST | `/workers/:id/restart` | Yes | Restart the worker (host control) |
 | GET | `/services` | Yes | List service statuses |
 | GET | `/services/:name/logs` | Yes | Tail service logs |
-| POST | `/services/:name/restart` | Yes | Restart a service |
-| POST | `/services/:name/stop` | Yes | Stop a service |
-| POST | `/services/:name/upgrade` | Yes | Upgrade service (git pull + build + restart) |
+| POST | `/services/:name/restart` | Yes | Restart a service (host control) |
+| POST | `/services/:name/start` | Yes | Start a service (host control) |
+| POST | `/services/:name/stop` | Yes | Stop a service (host control) |
+| POST | `/services/:name/upgrade` | Yes | Upgrade service (git pull + build + restart) (host control) |
+
+## Host control (`ENABLE_HOST_CONTROL`)
+
+The routes marked "host control" start, stop, restart, upgrade or signal
+processes and containers on the machine the API runs on. They are **off by
+default**: they answer `403` and run nothing until you start the API with
+`ENABLE_HOST_CONTROL=true` or `ENABLE_HOST_CONTROL=1`, exactly (no other
+spelling, case or spaces). The read-only routes (`GET /services`,
+`GET /services/:name/logs`, `GET /workers`, `GET /workers/:id`) work either way.
+While it is off they run no command, except `lsof` on macOS to read a
+process's directory; while it is on, `GET /services` also asks `systemctl` and
+`docker ps` which manager runs each service.
+
+**CLI local install:** until `ENABLE_HOST_CONTROL=true` is in the API's env,
+`reposwarm config worker-env set --restart` (and the restart after `config git`)
+only warns, so run `reposwarm restart worker` yourself; `reposwarm start`,
+`stop` and `restart` still work because the CLI falls back to managing the
+processes itself.
+
+**Risk.** With it on, anyone holding an API token can stop your services,
+start them again, and run `git pull`, `npm install`, `npm run build` and
+`pip3 install` in the install directory (`REPOSWARM_INSTALL_DIR`, default
+`~/reposwarm`). Turn it on only on a single-user machine where the API is
+reachable from `localhost` alone, such as the `reposwarm` CLI local install.
+
+What it can act on, when on:
+- Only the services `api`, `worker`, `temporal`, `ui` and the workers
+  `worker-1` / `investigate-worker-1`. Any other name answers `404`.
+- A process only when its pid is in `<install dir>/<service>/<service>.pid`
+  (the file the CLI and this API write when they start it) **and** that process
+  runs in `<install dir>/<service>` **and** its command looks like that service
+  (`python` for the worker, `npm` / `node` / `next` for the UI). It never
+  searches the process list. Linux and macOS only.
+- Containers only through `docker compose -f <install dir>/temporal/docker-compose.yml`,
+  on the `temporal` service (`up -d temporal`, `stop temporal`, `up -d --force-recreate temporal`;
+  a worker restart there recreates the `worker` service).
+- Commands run as fixed argument lists, never through a shell, and no value
+  from the request is passed to them.
+- `start` answers `409` when the service already runs, so the pid file always
+  names the running copy.
+- The worker `.env` takes RepoSwarm worker settings only: the keys in
+  `GET /providers` (known, common, provider, auth-method, pin and git-provider
+  variables) plus the worker's documented settings (`WORKER_SETTINGS` in
+  `src/routes/workers.ts`). `PUT /workers/:id/env/:key` answers `400` for any
+  other key, and other keys already in the file are not passed to a worker the
+  API starts. A worker that loads `.env` by itself still reads the whole file.
+  For the UI the API drops `PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`,
+  `NODE_PATH`, `NPM_CONFIG_*`, `BASH_ENV`, `ENV`, `SHELL` and `IFS` from `ui/.env`.
+- A `stop` that does not end the process answers `409` and keeps the pid file.
+- The API does not stop, start or restart itself (`409`); use
+  `reposwarm restart api`. `upgrade api` still exits after the upgrade so a
+  process manager can start the new build.
 
 ## Auth
 
