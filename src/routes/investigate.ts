@@ -111,11 +111,18 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [workflowInput])
     return { repo, status: 'started', workflowId }
   } catch (err: any) {
-    if (err?.message?.includes('already exists') || err?.code === 6) {
-      return { repo, status: 'already_running', workflowId, error: 'workflow already running for this repo' }
+    if (alreadyStarted(err)) {
+      return { repo, status: 'already_running', workflowId, error: `an investigation of '${repo}' is already running (${workflowId})` }
     }
     throw err
   }
+}
+
+// Temporal refuses a start whose workflow ID is already running. The client
+// throws WorkflowExecutionAlreadyStartedError (no `code`); a raw gRPC error
+// carries code 6 (ALREADY_EXISTS), on itself or as the cause.
+function alreadyStarted(err: any): boolean {
+  return err?.name === 'WorkflowExecutionAlreadyStartedError' || err?.code === 6 || err?.cause?.code === 6
 }
 
 function firstError(checks: Record<string, Check>): string | undefined {
@@ -229,7 +236,9 @@ router.post('/investigate/daily', async (req, res) => {
     if (runs.some(r => r.status === 'failed')) {
       res.status(503).json({ error: 'no run started: the workflow service failed', data }); return
     }
-    if (runs.some(r => r.status === 'already_running')) { res.status(202).json({ data }); return }
+    if (runs.some(r => r.status === 'already_running')) {
+      res.status(409).json({ error: 'no run started: ' + runs.filter(r => r.status === 'already_running').map(r => r.error).join('; '), data }); return
+    }
     res.status(400).json({ error: 'no run started: ' + runs.map(r => `${r.repo}: ${r.error}`).join('; '), data })
     return
   }
@@ -247,7 +256,12 @@ router.post('/investigate/daily', async (req, res) => {
   if (chosenModel) workflowInput.claude_model = chosenModel
   if (checks.max_tokens.value !== undefined) workflowInput.max_tokens = checks.max_tokens.value
 
-  await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
+  try {
+    await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
+  } catch (err) {
+    if (!alreadyStarted(err)) throw err
+    res.status(409).json({ error: `a daily investigation is already running (${workflowId})`, workflowId }); return
+  }
   res.status(202).json({
     data: {
       workflowId,

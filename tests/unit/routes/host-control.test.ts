@@ -428,3 +428,98 @@ describe('worker env writes', () => {
     rmSync(join(dir, 'worker', '.env'))
   })
 })
+
+describe('keys dropped at start are logged by name, once per start', () => {
+  beforeEach(() => { process.env.ENABLE_HOST_CONTROL = 'true' })
+
+  it('worker start: one warn line naming the dropped keys, no values', async () => {
+    const { logger } = await import('../../../src/middleware/logger.js')
+    const warn = vi.spyOn(logger, 'warn').mockImplementation((() => undefined) as any)
+    writeFileSync(join(dir, 'worker', '.env'), 'GIT_SSH_COMMAND=fakeValueSsh123\nGITHUB_TOKEN=fake\u0001TokenValue\nLOG_LEVEL=debug\n')
+    expect((await request(app).post('/services/worker/start')).status).toBe(200)
+    const lines = warn.mock.calls.filter(([o]) => (o as any)?.dropped)
+    expect(lines).toHaveLength(1)
+    expect(lines[0][0]).toEqual({ service: 'worker', dropped: ['GIT_SSH_COMMAND', 'GITHUB_TOKEN'], count: 2 })
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/fakeValueSsh123|TokenValue/)
+  })
+
+  it('a worker .env with only known keys logs no dropped line', async () => {
+    const { logger } = await import('../../../src/middleware/logger.js')
+    const warn = vi.spyOn(logger, 'warn').mockImplementation((() => undefined) as any)
+    writeFileSync(join(dir, 'worker', '.env'), 'LOG_LEVEL=debug\n')
+    expect((await request(app).post('/services/worker/start')).status).toBe(200)
+    expect(warn.mock.calls.filter(([o]) => (o as any)?.dropped)).toEqual([])
+  })
+
+  it('ui start: names the dropped exec keys', async () => {
+    const { logger } = await import('../../../src/middleware/logger.js')
+    const warn = vi.spyOn(logger, 'warn').mockImplementation((() => undefined) as any)
+    writeFileSync(join(dir, 'ui', '.env'), 'NODE_OPTIONS=--require=/x.js\nPORT_UI=3001\n')
+    try {
+      expect((await request(app).post('/services/ui/start')).status).toBe(200)
+      const lines = warn.mock.calls.filter(([o]) => (o as any)?.dropped)
+      expect(lines.map(([o]) => o)).toEqual([{ service: 'ui', dropped: ['NODE_OPTIONS'], count: 1 }])
+    } finally { rmSync(join(dir, 'ui', '.env'), { force: true }) }
+  })
+})
+
+describe('GET /workers/:id/env?reveal=true', () => {
+  const SECRET = 'fakeRevealSecret0123456789'
+  let authed: express.Application
+  let anon: express.Application
+  beforeAll(async () => {
+    const workers = (await import('../../../src/routes/workers.js')).default
+    authed = express().use((req, _res, next) => { req.user = { sub: 'api-token', type: 'm2m' }; next() }, workers)
+    anon = express().use(workers)
+  })
+  beforeEach(() => { writeFileSync(join(dir, 'worker', '.env'), `GITHUB_TOKEN=${SECRET}\n`) })
+  const value = (res: request.Response) => res.body.data.entries.find((e: any) => e.key === 'GITHUB_TOKEN').value
+
+  it('authenticated + host control on (true or 1): full values', async () => {
+    for (const flag of ['true', '1']) {
+      process.env.ENABLE_HOST_CONTROL = flag
+      const res = await request(authed).get('/workers/worker-1/env?reveal=true')
+      expect(value(res)).toBe(SECRET)
+      expect(res.body.data.revealed).toBe(true)
+    }
+  })
+
+  it.each([undefined, '', 'TRUE', 'yes', ' true', '0', 'false'])('host control %j: masked, revealed false', async (flag) => {
+    if (flag !== undefined) process.env.ENABLE_HOST_CONTROL = flag
+    const res = await request(authed).get('/workers/worker-1/env?reveal=true')
+    expect(res.status).toBe(200)
+    expect(value(res)).toBe('fake...6789')
+    expect(res.text).not.toContain(SECRET)
+    expect(res.body.data.revealed).toBe(false)
+  })
+
+  it('no authenticated user: masked even with host control on', async () => {
+    process.env.ENABLE_HOST_CONTROL = 'true'
+    const res = await request(anon).get('/workers/worker-1/env?reveal=true')
+    expect(res.text).not.toContain(SECRET)
+    expect(res.body.data.revealed).toBe(false)
+  })
+
+  it('flag off: ?reveal=true still shows settings the CLI doctor reads, credentials stay masked', async () => {
+    writeFileSync(join(dir, 'worker', '.env'), [
+      `GITHUB_TOKEN=${SECRET}`, 'CLAUDE_CODE_USE_BEDROCK=1', 'AWS_REGION=us-east-1', 'AWS_PROFILE=default',
+      'ANTHROPIC_MODEL=us.anthropic.claude-sonnet-5-5', `AWS_SECRET_ACCESS_KEY=${SECRET}`, `AWS_ACCESS_KEY_ID=${SECRET}`,
+      `ANTHROPIC_BASE_URL=https://u:${SECRET}@proxy:4000`, `OPENAI_KEY=${SECRET}`, `MY_DB_PWD=${SECRET}`,
+    ].join('\n') + '\n')
+    const res = await request(authed).get('/workers/worker-1/env?reveal=true')
+    const v = (k: string) => res.body.data.entries.find((e: any) => e.key === k).value
+    expect(v('CLAUDE_CODE_USE_BEDROCK')).toBe('1')
+    expect(v('AWS_REGION')).toBe('us-east-1')
+    expect(v('AWS_PROFILE')).toBe('default')
+    expect(v('ANTHROPIC_MODEL')).toBe('us.anthropic.claude-sonnet-5-5')
+    expect(res.text).not.toContain(SECRET.slice(4, -4))
+    expect(res.body.data.revealed).toBe(false)
+  })
+
+  it('without ?reveal=true: masked even when both hold', async () => {
+    process.env.ENABLE_HOST_CONTROL = 'true'
+    const res = await request(authed).get('/workers/worker-1/env')
+    expect(value(res)).toBe('fake...6789')
+    expect(res.body.data.revealed).toBe(false)
+  })
+})

@@ -9,7 +9,7 @@ import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
 import * as temporalService from '../services/temporal.js'
-import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
+import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, hostControlEnabled, keepEnv, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
 
 const router = Router()
 
@@ -364,9 +364,23 @@ router.get('/workers/:id', async (req: Request, res: Response) => {
   res.json({ data: worker })
 })
 
+// A RepoSwarm worker setting that is not a credential: a known key (see
+// workerEnvKeyAllowed) without a secret-looking name and not a URL with userinfo.
+// Any other key in the file counts as a secret.
+const SECRET_ENV_KEY = /TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_KEY|CREDENTIAL|_PAT$/i
+function plainSetting(key: string, value: string): boolean {
+  return workerEnvKeyAllowed(key) && !SECRET_ENV_KEY.test(key) && !/\/\/[^\s/@]+@/.test(value)
+}
+
 // GET /workers/:id/env
+// Values are masked. ?reveal=true shows every value in full only to an
+// authenticated caller on a host where ENABLE_HOST_CONTROL is on (the same flag
+// as the host-control routes). Without that, ?reveal=true shows settings in
+// full (model IDs, CLAUDE_CODE_USE_BEDROCK, AWS_REGION: the CLI's doctor reads
+// them) but keeps credentials masked. `revealed` says whether secrets were shown.
 router.get('/workers/:id/env', async (req: Request, res: Response) => {
-  const reveal = req.query.reveal === 'true'
+  const askedReveal = req.query.reveal === 'true'
+  const revealSecrets = askedReveal && !!req.user && hostControlEnabled()
   const envPath = workerEnvPath()
   const fileVars = readEnvFile(envPath)
 
@@ -384,6 +398,7 @@ router.get('/workers/:id/env', async (req: Request, res: Response) => {
       value = process.env[key]!; source = 'environment'; set = true
     }
 
+    const reveal = revealSecrets || (askedReveal && plainSetting(key, value))
     if (!reveal && set && value.length > 8) {
       value = value.slice(0, 4) + '...' + value.slice(-4)
     } else if (!reveal && set) {
@@ -397,7 +412,7 @@ router.get('/workers/:id/env', async (req: Request, res: Response) => {
   for (const k of getKnownEnvVars()) addEntry(k)
   for (const k of Object.keys(fileVars)) addEntry(k)
 
-  res.json({ data: { envFile: basename(envPath), entries } })
+  res.json({ data: { envFile: basename(envPath), entries, revealed: revealSecrets } })
 })
 
 // One line in a .env file per key: a key with '=' or a value with a newline
@@ -440,7 +455,7 @@ export function workerEnvKeyAllowed(key: string): boolean {
 }
 
 export function workerEnv(vars: Record<string, string>): Record<string, string> {
-  return Object.fromEntries(Object.entries(vars).filter(([k, v]) => workerEnvKeyAllowed(k) && !UNSAFE_ENV_VALUE.test(v)))
+  return keepEnv('worker', vars, (k, v) => workerEnvKeyAllowed(k) && !UNSAFE_ENV_VALUE.test(v))
 }
 
 function unknownWorker(id: string, res: Response): boolean {

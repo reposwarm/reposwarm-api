@@ -48,7 +48,7 @@ npm start       # Production
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
 | GET | `/workers` | Yes | List connected workers |
 | GET | `/workers/:id` | Yes | Worker detail |
-| GET | `/workers/:id/env` | Yes | Worker environment variables |
+| GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on |
 | PUT | `/workers/:id/env/:key` | Yes | Set worker env var (RepoSwarm worker settings only, one-line value) |
 | DELETE | `/workers/:id/env/:key` | Yes | Delete worker env var |
 | POST | `/workers/:id/inference-check` | Yes | Test LLM inference |
@@ -107,6 +107,14 @@ What it can act on, when on:
   API starts. A worker that loads `.env` by itself still reads the whole file.
   For the UI the API drops `PATH`, `LD_*`, `DYLD_*`, `PYTHON*`, `NODE_OPTIONS`,
   `NODE_PATH`, `NPM_CONFIG_*`, `BASH_ENV`, `ENV`, `SHELL` and `IFS` from `ui/.env`.
+  Each start logs the names (never the values) of the keys it left out.
+- `GET /workers/:id/env` masks every value (`abcd...wxyz` or `***`).
+  `?reveal=true` shows every value in full only to an authenticated caller
+  while host control is on (`revealed: true`). Otherwise `?reveal=true` shows
+  only known worker settings whose name is not secret-looking (model IDs,
+  `CLAUDE_CODE_USE_BEDROCK`, `AWS_REGION`, `AWS_PROFILE`, ...) in full and keeps
+  credentials, URLs with a user or password, and unknown keys masked
+  (`revealed: false`).
 - A `stop` that does not end the process answers `409` and keeps the pid file.
 - The API does not stop, start or restart itself (`409`); use
   `reposwarm restart api`. `upgrade api` still exits after the upgrade so a
@@ -117,7 +125,6 @@ What it can act on, when on:
 Send `Authorization: Bearer <token>` with either:
 - A valid Cognito JWT (from `us-east-1_XgaUUc0TG`)
 - The API bearer token (from `API_BEARER_TOKEN` env var)
-# Auto-trigger test 19:30
 
 ## Errors
 
@@ -143,7 +150,7 @@ The scrubber has fixed limits, so a caller cannot make it slow: it looks at the 
 - Errors logged for a request are also scrubbed of that request's bearer token and cookie values; inference errors also of the worker `.env` secrets.
 - The request log holds a fixed set of fields per request: `req.id` (the requestId), `req.method`, `req.url` (path only, no query string), `res.statusCode` and `responseTime` (ms), plus pino's level, time, pid, hostname and message. No request or response headers are logged at all, so `Authorization`, `Cookie`, `Set-Cookie`, `x-api-key` and the like never reach it, and neither does a token in a query string. (`GET /health` at the root is not logged.)
 
-Known gaps of the `name: value` scan (not claimed): a value is hidden only up to the first space, quote, backslash, comma, `;`, `&` or `}`; a value needs at least 4 characters before the first of those (`password=;x`, `"password":"my x"`, `"\\u0053…"` are missed); the separator allows at most 8 spaces and 8 backslashes on each side and no newline; a name is read as its last 64 `[A-Za-z0-9_-]` characters, so `db.password.value=x` is read as `value`; `pwd` and other names without `key`, `token`, `secret`, `password`, `passwd`, `pat` or `credential` are not secret names.
+Known gaps of the `name: value` scan (not claimed): a value is hidden only up to the first space, quote, backslash, comma, `;`, `&` or `}`; a value needs at least 4 characters before the first of those (`password=;x`, `"password":"my x"`, `"\\u0053…"` are missed); the separator allows at most 8 spaces and 8 backslashes on each side and no newline; a name is read as its last 64 `[A-Za-z0-9_-]` characters, so `db.password.value=x` is read as `value`; `pwd` and other names without `key`, `token`, `secret`, `password`, `passwd`, `pat` or `credential` are not secret names. These words in a name do not count, so their values stay readable: `monkey`, `donkey`, `turkey`, `jockey`, `hockey`, `whiskey`, `keyboard`, `keyword`, `keystroke`, `path…`, `patch`, `pattern`, and token counts (`max_tokens`, `input_tokens`, `output_tokens`, `total_tokens`, `prompt_tokens`, `completion_tokens`, `used_tokens`, `tokens_used`, `tokens_in`, `tokens_out`, `tokens_count`, `tokens_total`); the rest of the name still counts (`monkey_api_key` is secret). A name that is just `key` is still secret.
 
 Workflow data is not an error answer: `GET /workflows/:id` and its history still return a failed workflow's `failure` (with the worker's `stackTrace`), which the UI shows.
 

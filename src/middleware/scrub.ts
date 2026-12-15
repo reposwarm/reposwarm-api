@@ -39,6 +39,14 @@ const MAX_STRINGS = 500
 const MAX_TOTAL_CHARS = 65_536
 
 const SECRET_WORD = /key|token|secret|password|passwd|pat|credential/i
+// Common words that hold a secret word but name no secret (`monkey`, `pathname`,
+// `max_tokens`). Cut out of a name before the SECRET_WORD test, so the rest of
+// the name still counts: `monkey_api_key` stays secret. A fixed list, no repeats.
+const BENIGN_WORD = /monkey|donkey|turkey|jockey|hockey|whiskey|key(?:board|word|stroke)|pat(?:h|ch|tern)|(?:max|input|output|total|prompt|completion|used)[_-]?tokens|tokens[_-]?(?:used|in|out|count|total)/gi
+
+function secretName(name: string): boolean {
+  return SECRET_WORD.test(name.replace(BENIGN_WORD, ' '))
+}
 // `name<sep>value`, every repeat in the name and separator bounded.
 // `\\{0,8}` before each quote: the pair may sit inside an escaped JSON string (\", \\\", ...).
 // Only the first 4 value chars are matched; a secret value is extended to the end
@@ -59,7 +67,7 @@ function scrubPairs(text: string): string {
   PAIR.lastIndex = 0
   for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
     const [, name, sep] = m
-    if (SECRET_WORD.test(name)) {
+    if (secretName(name)) {
       let end = m.index + name.length + sep.length
       while (end < text.length && !RUN_END.test(text[end])) end++
       out += text.slice(last, m.index) + name + sep + REDACTED
