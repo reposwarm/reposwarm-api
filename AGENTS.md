@@ -93,8 +93,9 @@ Extract token from "Authorization: Bearer <token>"
 - `POST /workflows/:id/terminate` — Terminate via `@temporalio/client` gRPC (port 7233). Body: `{ reason? }`
 
 ### Investigate
-- `POST /investigate/single` — `{ repo_name, repo_url?, model?, chunk_size? }`. Lookup repo_url from DynamoDB if not provided. Start `InvestigateSingleRepoWorkflow` via gRPC. **Use snake_case fields** (Pydantic worker).
-- `POST /investigate/daily` — Start `InvestigateDailyWorkflow` via gRPC
+- `POST /investigate/single` — `{ repo_name, repo_url?, model?, force? }` (camelCase also taken). Lookup repo_url from DynamoDB if not provided; 400 if none is found or it is not http(s). Starts `InvestigateSingleRepoWorkflow` with `{ repo_name, repo_url, force, config_overrides?: { claude_model } }`. No `model`: no override, the worker uses its own `ANTHROPIC_MODEL`. `chunk_size` is accepted but not forwarded (a single-repo run has no use for it) and is named in the response as `ignored`.
+- `POST /investigate/daily` — `{ sleep_hours? (0.1-168, default 24), chunk_size? (1-20, default 10), model?, max_tokens? (100-21000), force? }`. Starts `InvestigateReposWorkflow` with `{ force, sleep_hours, chunk_size, iteration_count: 0, claude_model?, max_tokens? }`. `repos` is refused (400): the run always covers every enabled repo.
+- Payload shapes must match the worker's pydantic models (`src/models/workflows.py` in reposwarm/reposwarm): pydantic drops unknown keys silently. `tests/contract/` checks them against `worker-request-fields.json`; refresh it with `tests/contract/refresh_worker_fields.py` when the worker changes. Bad values get a 400 with the worker's limits.
 
 ### Wiki
 - `GET /wiki` — Aggregate `_result_*` entries, group by repo, return `[{ name, sectionCount, lastUpdated, highlights }]` sorted by lastUpdated desc. **MUST paginate scans.**

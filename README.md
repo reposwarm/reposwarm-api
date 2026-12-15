@@ -31,8 +31,8 @@ npm start       # Production
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
 | POST | `/workflows/:id/terminate` | Yes | Terminate workflow |
-| POST | `/investigate/single` | Yes | Start investigation |
-| POST | `/investigate/daily` | Yes | Start daily batch |
+| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `force?`) |
+| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`) |
 | GET | `/wiki` | Yes | List documented repos |
 | GET | `/wiki/:repo` | Yes | List sections |
 | GET | `/wiki/:repo/:section` | Yes | Get content |

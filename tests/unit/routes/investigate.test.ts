@@ -133,20 +133,53 @@ describe('POST /investigate/single — camelCase + snake_case parameter support'
           expect.objectContaining({
             repo_name: 'my-repo',
             repo_url: 'https://github.com/org/my-repo',
-            chunk_size: 20,
           }),
         ]
       )
+      // A single-repo run has no use for chunk_size: not forwarded, but named.
+      expect(mockStartWorkflow.mock.calls[0][2][0]).not.toHaveProperty('chunk_size')
+      expect(res.body.data.ignored).toEqual(['chunk_size'])
     })
 
-    it('defaults to the plain claude-sonnet-5-5 ID, which the worker accepts on every provider', async () => {
+    it('sends no model override when no model is given (the worker uses its own)', async () => {
       await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo' })
 
-      expect(mockStartWorkflow).toHaveBeenCalledWith(
-        'InvestigateSingleRepoWorkflow',
-        expect.any(String),
-        [expect.objectContaining({ model: 'claude-sonnet-5-5' })]
-      )
+      const payload = mockStartWorkflow.mock.calls[0][2][0]
+      expect(payload).not.toHaveProperty('config_overrides')
+      expect(payload).not.toHaveProperty('model')
+    })
+
+    it('sends the chosen model as config_overrides.claude_model', async () => {
+      await request(buildApp()).post('/investigate/single').send({ repo_name: 'my-repo', model: 'claude-opus-5-5' })
+
+      expect(mockStartWorkflow.mock.calls[0][2][0]).toEqual({
+        repo_name: 'my-repo',
+        repo_url: 'https://github.com/org/my-repo',
+        force: false,
+        config_overrides: { claude_model: 'claude-opus-5-5' },
+      })
+    })
+  })
+
+  describe('bad input gets a 400, not a failed run', () => {
+    it.each([
+      [{ repo_name: 'my-repo', model: 42 }, /model must be/],
+      [{ repo_name: 'my-repo', model: 'claude opus' }, /model must be/],
+      [{ repo_name: 'my-repo', force: 'false' }, /force must be true or false/],
+      [{ repo_name: 'my-repo', repo_url: 'git@github.com:org/my-repo.git' }, /http:\/\/ or https:\/\//],
+    ])('%j', async (body, error) => {
+      const res = await request(buildApp()).post('/investigate/single').send(body)
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(error)
+      expect(mockStartWorkflow).not.toHaveBeenCalled()
+    })
+
+    it('an unregistered repo without repo_url', async () => {
+      mockGetRepo.mockResolvedValue(null)
+      const res = await request(buildApp()).post('/investigate/single').send({ repo_name: 'nope' })
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/repo_url is required/)
+      expect(mockStartWorkflow).not.toHaveBeenCalled()
     })
   })
 
@@ -183,7 +216,6 @@ describe('POST /investigate/single — camelCase + snake_case parameter support'
           expect.objectContaining({
             repo_name: 'my-repo',
             repo_url: 'https://github.com/org/my-repo',
-            chunk_size: 20,
           }),
         ]
       )
@@ -317,5 +349,26 @@ describe('POST /investigate/daily — camelCase + snake_case parameter support',
         }),
       ]
     )
+  })
+
+  it.each([
+    [{ chunk_size: 0 }, /chunk_size must be an integer from 1 to 20/],
+    [{ chunkSize: 21 }, /chunk_size must be/],
+    [{ sleep_hours: 0.01 }, /sleep_hours must be a number from 0.1 to 168/],
+    [{ max_tokens: 50000 }, /max_tokens must be an integer from 100 to 21000/],
+    [{ model: '' + ' x' }, /model must be/],
+    [{ force: 1 }, /force must be true or false/],
+    [{ repos: ['a', 'b'] }, /repos is not supported/],
+  ])('returns 400 for %j', async (body, error) => {
+    const res = await request(buildApp()).post('/investigate/daily').send(body)
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(error)
+    expect(mockStartWorkflow).not.toHaveBeenCalled()
+  })
+
+  it('still takes numeric strings, as before', async () => {
+    const res = await request(buildApp()).post('/investigate/daily').send({ sleep_hours: '12', chunk_size: '5' })
+    expect(res.status).toBe(202)
+    expect(mockStartWorkflow.mock.calls[0][2][0]).toMatchObject({ sleep_hours: 12, chunk_size: 5 })
   })
 })
