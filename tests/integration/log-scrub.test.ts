@@ -34,6 +34,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { healthCheck } from '../../src/services/temporal.js'
+import { scrub, scrubError } from '../../src/middleware/scrub.js'
 
 const request = supertest(createApp())
 const log = () => lines.join('')
@@ -76,5 +77,51 @@ describe('log scrubbing at the logger', () => {
     expect(log()).not.toContain('qsFakeValue0123456789')
     expect(log()).not.toContain('access_token')
     expect(log()).not.toContain(SHAPED)
+  })
+})
+
+// Hostile text: keyword-like words with no `:`/`=`, which made the old pattern backtrack for minutes.
+const HOSTILE: Record<string, string> = {
+  'keykeykey-': 'keykeykey-'.repeat(10_000),
+  'key run': 'key'.repeat(33_334),
+  'token run': 'token'.repeat(20_000),
+  'password run': 'password'.repeat(12_500),
+  'dashes': '-'.repeat(100_000),
+  'underscores': '_'.repeat(100_000),
+  'mixed words': 'api_key token-secret_'.repeat(4_762),
+  'backslashes': 'key\\\\\\\\ '.repeat(9_000),
+}
+
+describe('scrubber cost stays bounded', () => {
+  it.each(Object.entries(HOSTILE))('scrub() on 100 KB of %s is fast', (_name, text) => {
+    const t = performance.now()
+    const out = scrub(text)
+    expect(performance.now() - t).toBeLessThan(250)
+    expect(out).toMatch(/…\[truncated \d+ chars\]$/)
+  })
+
+  it('the error walker keeps at most 50 keys or items per level', () => {
+    const wide = Object.fromEntries(Array.from({ length: 500 }, (_, i) => [`k${i}`, 'v']))
+    const out = scrubError({ wide, list: Array(500).fill('x') }) as any
+    expect(Object.keys(out.wide)).toHaveLength(51)
+    expect(out.list).toHaveLength(51)
+  })
+
+  it.each([
+    ['without a token', {}],
+    ['with a token', { Authorization: `Bearer ${AUTH_TOKEN}` }],
+  ])('a 100 KB hostile bad-JSON body answers 400 fast %s, the server stays responsive, the body is not logged', async (_label, headers) => {
+    for (const text of [HOSTILE['keykeykey-'], HOSTILE['dashes'], HOSTILE['mixed words']]) {
+      lines.length = 0
+      const body = `{"name":"${text.slice(0, 99_000)}" x`
+      const t = performance.now()
+      const res = await request.post('/repos').set(headers).set('Content-Type', 'application/json').send(body)
+      expect(res.status).toBe(400)
+      expect(performance.now() - t).toBeLessThan(1000)
+      expect(log()).not.toContain(text.slice(0, 200))
+      const h = performance.now()
+      await request.get('/health')
+      expect(performance.now() - h).toBeLessThan(1000)
+    }
   })
 })
