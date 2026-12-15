@@ -253,6 +253,17 @@ describe('log scrubbing', () => {
   })
 })
 
+describe('investigate logging', () => {
+  it('does not print the request body (a repo_url can carry userinfo)', async () => {
+    const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => {})
+    mockSend.mockResolvedValue({ Item: undefined })
+    mockWorkflowStart.mockResolvedValueOnce({})
+    await request.post('/investigate/single').set(AUTH).send({ repo_name: 'r', repo_url: `https://x:${UPSTREAM_TOKEN}@github.com/o/r.git` })
+    const printed = JSON.stringify(consoleLog.mock.calls) + logged.join('\n')
+    expect(printed).not.toContain(UPSTREAM_TOKEN)
+  })
+})
+
 describe('status codes', () => {
   it.each([
     [{ status: 0, statusCode: 404 }, 404],

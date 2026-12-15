@@ -2,6 +2,7 @@ import { Router } from 'express'
 import * as temporal from '../services/temporal.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
+import { logError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
 
 const router = Router()
@@ -122,7 +123,6 @@ function firstError(checks: Record<string, Check>): string | undefined {
 }
 
 router.post('/investigate/single', async (req, res) => {
-  console.log(`[INVESTIGATE] POST /investigate/single called at ${Date.now()} from ${req.ip} body=${JSON.stringify(req.body)}`)
   // Accept both snake_case (CLI) and camelCase (UI) parameter formats
   const { repo_name, repoName, repo_url, repoUrl, model, chunk_size, chunkSize, max_tokens, maxTokens, force } = req.body || {}
   const name = repo_name || repoName
@@ -206,7 +206,7 @@ router.post('/investigate/daily', async (req, res) => {
         }))
       } catch (err) {
         // Keep going: report the runs that did start, and this one as failed.
-        logger.error({ err, repo: name }, 'fan-out: could not start the run')
+        logError(req, err, `fan-out: could not start the run for ${name}`)
         runs.push({ repo: name, status: 'failed', error: 'could not start the run (workflow service error); retry this repo' })
       }
     }
