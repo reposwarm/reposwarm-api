@@ -1,6 +1,7 @@
 import { Connection, Client } from '@temporalio/client'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
+import { PublicError } from '../middleware/error-handler.js'
 import { WorkflowExecution, WorkflowHistory } from '../types/index.js'
 import { formatStartedAgo, isWorkflowStale } from '../utils/helpers.js'
 
@@ -26,8 +27,29 @@ function normalizeStatus(raw: string): string {
 async function temporalGet(path: string): Promise<any> {
   const url = `${config.temporalHttpUrl}/api/v1/namespaces/${config.temporalNamespace}${path}`
   const res = await fetch(url)
-  if (!res.ok) throw new Error(`Temporal HTTP ${res.status}: ${await res.text()}`)
+  if (!res.ok) {
+    // httpStatus, not status: the error handler answers with `status`, and
+    // only the workflow reads below turn Temporal's 404 into ours.
+    throw Object.assign(new Error(`Temporal HTTP ${res.status}: ${await res.text()}`), { httpStatus: res.status })
+  }
   return res.json()
+}
+
+/** Temporal has no workflow (or run) with this id: the route answers 404. */
+export class WorkflowNotFound extends PublicError {
+  status = 404
+  constructor(cause?: unknown) { super('Workflow not found', { cause }) }
+}
+
+// Temporal's HTTP API answers 404 for an unknown workflow or run; the gRPC
+// client throws WorkflowNotFoundError (gRPC NOT_FOUND), also for a terminate
+// of a run that has already closed.
+function notFound(err: any): boolean {
+  return err?.httpStatus === 404 || err?.name === 'WorkflowNotFoundError'
+}
+
+function runQuery(runId?: string): string {
+  return runId ? `?runId=${encodeURIComponent(runId)}` : ''
 }
 
 export async function listWorkflows(limit = 50, enrichFailed = false): Promise<{ executions: WorkflowExecution[] }> {
@@ -107,7 +129,7 @@ function extractFailureMessage(failure: any): { message: string; source?: string
 export async function getWorkflow(workflowId: string, runId?: string): Promise<WorkflowExecution | null> {
   try {
     const encodedId = encodeURIComponent(workflowId)
-    const path = runId ? `/workflows/${encodedId}?runId=${runId}` : `/workflows/${encodedId}`
+    const path = `/workflows/${encodedId}${runQuery(runId)}`
     const data = await temporalGet(path)
     const info = data.workflowExecutionInfo || data
     const startTime = info.startTime || ''
@@ -163,15 +185,22 @@ export async function getWorkflow(workflowId: string, runId?: string): Promise<W
 
     return execution
   } catch (e) {
-    logger.error({ err: e, workflowId }, 'Failed to get workflow')
-    return null
+    // Not found is null (the route answers 404); any other failure is a
+    // server error, not a missing workflow.
+    if (notFound(e)) return null
+    throw e
   }
 }
 
 export async function getWorkflowHistory(workflowId: string, runId?: string): Promise<WorkflowHistory> {
   const encodedId = encodeURIComponent(workflowId)
-  const params = runId ? `?runId=${runId}` : ''
-  const data = await temporalGet(`/workflows/${encodedId}/history${params}`)
+  let data: any
+  try {
+    data = await temporalGet(`/workflows/${encodedId}/history${runQuery(runId)}`)
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
+  }
   return {
     events: (data.history?.events || []).map((e: any) => {
       // Temporal HTTP API returns attributes under type-specific keys like
@@ -198,20 +227,45 @@ export async function getWorkflowHistory(workflowId: string, runId?: string): Pr
 
 // === gRPC writes ===
 
+/**
+ * Start a workflow; returns its run id. While a workflow with this id runs,
+ * Temporal refuses the start (WorkflowExecutionAlreadyStartedError); once it
+ * has closed, in any state, the id may start again. These are Temporal's
+ * defaults, set here so the one-run-per-id rule does not rest on them.
+ */
 export async function startWorkflow(workflowType: string, workflowId: string, args: any[]): Promise<string> {
   const client = await getGrpcClient()
   const handle = await client.workflow.start(workflowType, {
     taskQueue: config.temporalTaskQueue,
     workflowId,
     args,
+    workflowIdConflictPolicy: 'FAIL',
+    workflowIdReusePolicy: 'ALLOW_DUPLICATE',
   })
-  return handle.workflowId
+  return handle.firstExecutionRunId
+}
+
+/** Whether the latest run of this id is open (running or paused). Not found, or any error, is false: callers rely on startWorkflow's own refusal. */
+export async function isWorkflowRunning(workflowId: string): Promise<boolean> {
+  try {
+    const client = await getGrpcClient()
+    const info = await client.workflow.getHandle(workflowId).describe()
+    return info.status?.name === 'RUNNING' || info.status?.name === 'PAUSED'
+  } catch (e) {
+    if (!notFound(e)) logger.warn({ err: e, workflowId }, 'Could not check whether the workflow is running')
+    return false
+  }
 }
 
 export async function terminateWorkflow(workflowId: string, reason?: string): Promise<void> {
   const client = await getGrpcClient()
   const handle = client.workflow.getHandle(workflowId)
-  await handle.terminate(reason || 'Terminated via API')
+  try {
+    await handle.terminate(reason || 'Terminated via API')
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
+  }
 }
 
 export async function healthCheck(): Promise<boolean> {

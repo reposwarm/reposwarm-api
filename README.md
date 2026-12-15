@@ -46,9 +46,9 @@ npm start       # Production
 | GET/PUT | `/config` | Yes | Configuration |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
-| GET | `/workers` | Yes | List connected workers |
+| GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible |
 | GET | `/workers/:id` | Yes | Worker detail |
-| GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on |
+| GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on. For a remote worker every entry is `set: false`, `source: "remote worker"` (the API's own env is not shown) |
 | PUT | `/workers/:id/env/:key` | Yes | Set worker env var (RepoSwarm worker settings only, one-line value) |
 | DELETE | `/workers/:id/env/:key` | Yes | Delete worker env var |
 | POST | `/workers/:id/inference-check` | Yes | Test LLM inference |

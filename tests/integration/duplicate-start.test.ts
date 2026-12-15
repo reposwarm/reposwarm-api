@@ -122,7 +122,7 @@ describe('duplicate start: 409 on every start route (N4)', () => {
     mockWorkflowStart.mockRejectedValueOnce(alreadyStarted())
     const res = await dailyBatch()
     expect(res.status).toBe(409)
-    expect(res.body.error).toMatch(/^a daily investigation is already running \(investigate-daily-\d+\)$/)
+    expect(res.body.error).toBe('a daily investigation is already running (investigate-daily)')
     expectNoInternals(res)
   })
 

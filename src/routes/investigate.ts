@@ -72,7 +72,7 @@ function modelOverride(asked: unknown, warnings: string[]): string | undefined {
 }
 
 interface RunOptions { model?: string; maxTokens?: number; force: boolean }
-interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; error?: string }
+interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; runId?: string; error?: string }
 
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
@@ -103,13 +103,23 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   if (opts.maxTokens !== undefined) overrides.max_tokens = opts.maxTokens
   if (Object.keys(overrides).length) workflowInput.config_overrides = overrides
 
-  // Use a deterministic workflow ID to prevent duplicates
-  // Temporal will reject if a workflow with this ID is already running
-  const ts = Math.floor(Date.now() / 1000) // 1-second granularity prevents rapid double-submits
-  const workflowId = `investigate-single-${repo}-${ts}`
+  // One run per repo: the id is the same for every start of this repo, and
+  // Temporal never runs two workflows with one id (conflict policy FAIL). Once
+  // that run has closed (completed, failed, terminated, timed out) the id may
+  // be used again (reuse policy ALLOW_DUPLICATE), so the next start works.
+  const workflowId = singleRunId(repo)
+  // The daily batch starts its child runs under another id
+  // (investigate-single-repo-<repo>, reposwarm src/workflows/investigate_repos_workflow.py).
+  // shortcut: this check and the start below are two calls, so a child the
+  // batch starts between them still runs alongside; upgrade when the worker
+  // starts its children under singleRunId(repo).
+  const childId = `investigate-single-repo-${repo}`
+  if (await temporal.isWorkflowRunning(childId)) {
+    return { repo, status: 'already_running', workflowId: childId, error: `an investigation of '${repo}' is already running (${childId})` }
+  }
   try {
-    await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [workflowInput])
-    return { repo, status: 'started', workflowId }
+    const runId = await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [workflowInput])
+    return { repo, status: 'started', workflowId, ...(typeof runId === 'string' ? { runId } : {}) }
   } catch (err: any) {
     if (alreadyStarted(err)) {
       return { repo, status: 'already_running', workflowId, error: `an investigation of '${repo}' is already running (${workflowId})` }
@@ -117,6 +127,17 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     throw err
   }
 }
+
+// The UI and the CLI read the repo back from the id by dropping a trailing
+// "-<8 or more digits>" (the old start time). A fixed run of digits keeps
+// that working; it is not a time.
+const SINGLE_ID_SUFFIX = '0000000000'
+export function singleRunId(repo: string): string {
+  return `investigate-single-${repo}-${SINGLE_ID_SUFFIX}`
+}
+// The batch run loops for good (sleep, then continue-as-new under the same
+// id), so one id means one batch loop at a time.
+export const DAILY_RUN_ID = 'investigate-daily'
 
 // Temporal refuses a start whose workflow ID is already running. The client
 // throws WorkflowExecutionAlreadyStartedError (no `code`); a raw gRPC error
@@ -159,6 +180,7 @@ router.post('/investigate/single', async (req, res) => {
   const ignored = (chunk_size ?? chunkSize) !== undefined ? ['chunk_size'] : []
   res.status(202).json({ data: {
     workflowId: result.workflowId, status: 'started',
+    ...(result.runId ? { runId: result.runId } : {}),
     ...(ignored.length ? { ignored } : {}),
     ...(warnings.length ? { warnings } : {}),
   } })
@@ -243,7 +265,7 @@ router.post('/investigate/daily', async (req, res) => {
     return
   }
 
-  const workflowId = `investigate-daily-${Date.now()}`
+  const workflowId = DAILY_RUN_ID
 
   // InvestigateReposRequest: force, claude_model, max_tokens, sleep_hours,
   // chunk_size, iteration_count
@@ -256,8 +278,9 @@ router.post('/investigate/daily', async (req, res) => {
   if (chosenModel) workflowInput.claude_model = chosenModel
   if (checks.max_tokens.value !== undefined) workflowInput.max_tokens = checks.max_tokens.value
 
+  let runId: unknown
   try {
-    await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
+    runId = await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
   } catch (err) {
     if (!alreadyStarted(err)) throw err
     res.status(409).json({ error: `a daily investigation is already running (${workflowId})`, workflowId }); return
@@ -265,6 +288,7 @@ router.post('/investigate/daily', async (req, res) => {
   res.status(202).json({
     data: {
       workflowId,
+      ...(typeof runId === 'string' ? { runId } : {}),
       status: 'started',
       sleepHours: checks.sleep_hours.value,
       chunkSize: checks.chunk_size.value,

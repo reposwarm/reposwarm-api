@@ -29,6 +29,7 @@ const { mockStartWorkflow, mockGetRepo } = vi.hoisted(() => ({
 // ── mock temporal (no real Temporal server) ──────────────────────────────────
 vi.mock('../../../src/services/temporal.js', () => ({
   startWorkflow: mockStartWorkflow,
+  isWorkflowRunning: vi.fn().mockResolvedValue(false),
 }))
 
 // ── mock dynamodb ────────────────────────────────────────────────────────────
