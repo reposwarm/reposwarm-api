@@ -43,7 +43,7 @@ vi.mock('../../../src/services/dynamodb.js', () => ({
 
 // ── AWS SDK stubs ────────────────────────────────────────────────────────────
 vi.mock('@aws-sdk/client-dynamodb', () => ({
-  DynamoDBClient: vi.fn().mockImplementation(() => ({})),
+  DynamoDBClient: vi.fn().mockImplementation(function () { return {} }),
 }))
 
 vi.mock('@aws-sdk/lib-dynamodb', () => ({
@@ -56,19 +56,19 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 }))
 
 vi.mock('@aws-sdk/client-codecommit', () => ({
-  CodeCommitClient: vi.fn().mockImplementation(() => ({ send: vi.fn() })),
+  CodeCommitClient: vi.fn().mockImplementation(function () { return { send: vi.fn() } }),
   ListRepositoriesCommand: vi.fn(),
   BatchGetRepositoriesCommand: vi.fn(),
 }))
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(() => ({
+  Client: vi.fn().mockImplementation(function () { return {
     workflow: {
       start: vi.fn().mockResolvedValue({ workflowId: 'wf-1' }),
       getHandle: vi.fn().mockReturnValue({ terminate: vi.fn() }),
     },
-  })),
+  } }),
 }))
 
 vi.mock('aws-jwt-verify', () => ({
