@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath } from '../utils/repo-key.js'
+import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -487,20 +487,20 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   }
 
   // After decoding, a name (or a URL name's path) the worker, the wiki and
-  // the CLI can carry: no control character, NUL, '\\', '?', '#' or '%'.
+  // the CLI can carry: no control character, NUL, '\\', '?', '#', '%' or bidi control.
   // The URL's userinfo is not checked, and a plain name's repo_url is not:
   // the docs go under the plain name.
   if (looksLikeUrl(repo) ? unsafeUrlPath(repo) : unsafeText(repo)) {
-    return { repo: shown(repo), status: 'rejected', error: `${looksLikeUrl(repo) ? 'the path of the repo_name URL' : 'repo_name'} holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)` }
+    return { repo: shown(repo), status: 'rejected', error: `${looksLikeUrl(repo) ? 'the path of the repo_name URL' : 'repo_name'} holds a character docs cannot be saved under (a control character, \\, ?, #, %, or a bidi control, also percent-encoded)` }
   }
-  // A run started with a URL as its name saves its docs under the URL's repo
-  // key ('~' for '/'), not the URL as typed, so the wiki finds them (R5-3).
+  // The one rule (nameRuleError): a key-shaped name (a URL, or host~owner~repo)
+  // must name the same repository as the URL the run clones.
+  const ruleError = nameRuleError(repo, url)
+  if (ruleError) return { repo: shown(repo), status: 'rejected', error: ruleError }
+  // A run with a key-shaped name saves its docs under the URL's repo key
+  // ('~' for '/'), not the name as typed, so the wiki finds them (R5-3).
   let docName = repo
-  if (looksLikeUrl(repo)) {
-    // Docs go under one repo's key only: a URL name must name repo_url's repo.
-    if (repoKey(repo) !== repoKey(url)) {
-      return { repo: shown(repo), status: 'rejected', error: 'repo_name is a URL of another repository than repo_url' }
-    }
+  if (nameKey(repo) !== undefined) {
     docName = docRepoName(url)
     // A repo registered under that very name (another URL) owns those docs.
     const owner = await tableGetRepo(docName)

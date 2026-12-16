@@ -1720,7 +1720,7 @@ describe('API-12 round 2: starts that would put docs under the wrong key are ref
   it('a URL name of another repository than repo_url: 400, nothing started', async () => {
     const res = await single({ repo_name: 'https://github.com/victim/x', repo_url: 'https://github.com/evil/y' })
     expect(res.status).toBe(400)
-    expect(res.body.error).toBe('repo_name is a URL of another repository than repo_url')
+    expect(res.body.error).toMatch(/must name the same repository as its URL/)
     expect(temporal.starts).toHaveLength(0)
   })
 
@@ -1783,5 +1783,62 @@ describe('API-12 round 3: the start checks only the path that names the docs', (
     expect((await single({ repo_name: 'https://github.com/o/r%3Fq' })).body.error).toMatch(/^the path of the repo_name URL holds/)
     registered['a?b'] = 'https://github.com/o/ok'
     expect((await single({ repo_name: 'a?b' })).body.error).toMatch(/^repo_name holds/)
+  })
+})
+
+describe('API-12 round 4: one rule for key-shaped names at start (single and daily fan-out)', () => {
+  it.each([
+    ['a "~" key name of another repo', { repo_name: 'github.com~victim~x', repo_url: 'https://github.com/evil/y' }],
+    ['upper case "~" key name of another repo', { repo_name: 'GitHub.com~Victim~X', repo_url: 'https://github.com/evil/y' }],
+    ['an IP:port "~" name of another repo', { repo_name: '10.0.1.253:8000~c-late', repo_url: 'http://10.0.1.253:8000/other.git' }],
+    ['an scp-style name of another repo', { repo_name: 'git@github.com:victim/x.git', repo_url: 'https://github.com/evil/y' }],
+    ['a URL name of another repo', { repo_name: 'https://github.com/victim/x', repo_url: 'https://github.com/evil/y' }],
+  ])('%s: 400, nothing started', async (_l, body) => {
+    const res = await single(body)
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/must name the same repository as its URL/)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it.each([
+    ['GitHub.com~Victim~X.git', 'https://github.com/victim/x'],
+    ['git@github.com:victim/x.git', 'https://github.com/victim/x'],
+    ['www.github.com~victim~x', 'https://github.com/Victim/X.git'],
+  ])('a key-shaped name %s of its own URL starts; docs under the normalized key', async (name, url) => {
+    expect((await single({ repo_name: name, repo_url: url })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~victim~x')
+  })
+
+  it.each(['my~repo', 'team~svc', '~legacy', 'a~b', 'localhost~o~r'])('a plain "~" name %s with any repo_url starts under its own name', async (name) => {
+    expect((await single({ repo_name: name, repo_url: 'https://github.com/o/anything' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe(name)
+  })
+
+  it('a URL on a host with no dot gets a doc name that cannot equal a plain "~" name', async () => {
+    expect((await single({ repo_name: 'http://localhost/o/r' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('localhost.~o~r')
+  })
+
+  it.each([
+    ['a plain name', { repo_name: 'a‮b', repo_url: 'https://github.com/o/r' }],
+    ['a URL name path', { repo_name: 'https://github.com/o/r%E2%80%AE' }],
+    ['an isolate', { repo_name: 'x⁦y', repo_url: 'https://github.com/o/r' }],
+  ])('a bidi control in %s: 400', async (_l, body) => {
+    expect((await single(body)).status).toBe(400)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a sourcehut "~user" URL starts; its doc name keeps the "~" as %7e so it reads back to the same key', async () => {
+    expect((await single({ repo_name: 'https://git.sr.ht/~sircmpwn/scdoc' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('git.sr.ht~%7esircmpwn~scdoc')
+  })
+
+  it('daily fan-out applies the rule to each registered name', async () => {
+    registered['github.com~victim~x'] = 'https://github.com/evil/y'
+    const res = await daily({ repos: ['github.com~victim~x', 'is-odd'] })
+    expect(res.status).toBe(202)
+    const bad = res.body.data.runs.find((r: any) => r.repo === 'github.com~victim~x')
+    expect(bad).toMatchObject({ status: 'rejected', error: expect.stringMatching(/must name the same repository/) })
+    expect(temporal.starts.map(s => s.options.args[0].repo_name)).toEqual(['is-odd'])
   })
 })

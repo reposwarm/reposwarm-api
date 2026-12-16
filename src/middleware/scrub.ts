@@ -114,8 +114,9 @@ function scrubWith(text: string, secrets: string[]): string {
   let out = cut(text)
   for (const secret of secrets) out = out.split(secret).join(REDACTED)
   out = out
-    // userinfo with or without a password (`//user:pw@`, `//token@`); one run per `//`, linear.
-    .replace(/\/\/[^\s/@]+@/g, `//${REDACTED}@`)
+    // userinfo with or without a password (`//user:pw@`, `//token@`), up to the
+    // last '@' before the host (a password may hold '@'); one run per `//`, linear.
+    .replace(/\/\/[^\s/]+@/g, `//${REDACTED}@`)
     .replace(/\b(Bearer|Basic)[ \t]{1,8}[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
   return scrubPairs(out)
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)

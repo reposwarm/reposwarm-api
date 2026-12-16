@@ -64,7 +64,7 @@ import { createApp } from '../../src/app.js'
 import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evidence.js'
 import { requestErrorObject } from '../../src/middleware/logger.js'
 import { docItemRepo } from '../../src/services/dynamodb.js'
-import { docRepoName, keyOfDocName } from '../../src/utils/repo-key.js'
+import { docRepoName, nameKey, nameRuleError, keyDocName, repoKey } from '../../src/utils/repo-key.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -207,12 +207,11 @@ describe('R5-3: docs of runs started with a URL are in the wiki', () => {
     ['slashes', 'https://github.com/org/group/sub/repo', 'github.com~org~group~sub~repo'],
     ['.git suffix', 'https://github.com/o/r.git', 'github.com~o~r'],
     ['upper case', 'https://GitHub.com/O/R', 'github.com~o~r'],
-    ['ssh form', 'git@github.com:o/r.git', 'git@github.com:o~r'],
     ['CodeCommit', 'https://git-codecommit.eu-west-1.amazonaws.com/v1/repos/Svc', 'git-codecommit.eu-west-1.amazonaws.com~v1~repos~svc'],
     ['a long name', `https://github.com/o/${'r'.repeat(900)}`, `github.com~o~${'r'.repeat(900)}`],
   ])('doc name of a URL with %s', (_l, url, name) => {
     expect(docRepoName(url)).toBe(name)
-    expect(keyOfDocName(name)).toBe(name.replace(/~/g, '/'))
+    expect(nameKey(name)).toBe(name.replace(/~/g, '/'))
   })
 
   it.each([
@@ -473,13 +472,15 @@ describe('round 2: a registered name is always itself in the wiki', () => {
     expect((await request.get('/v1/wiki/my~repo/APIs').set(AUTH)).body.data.content).toBe('url-run docs')
   })
 
-  it('two registered names for one URL: URL-run docs go to the first by name order', async () => {
-    repo('b-name', 'https://github.com/o/r')
-    repo('a-name', 'https://github.com/o/r')
+  it('two registered names for one URL: URL-run docs show under both, so a second row cannot take them', async () => {
+    repo('victim-x', 'https://github.com/o/r')
+    expect((await request.post('/v1/repos').set(AUTH).send({ name: 'aaa', url: 'https://github.com/o/r' })).status).toBe(201)
+    repo('aaa', 'https://github.com/o/r') // the fake table does not keep Puts
     doc('github.com~o~r', 'APIs', 'url docs')
-    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['a-name'])
-    expect((await request.get('/v1/wiki/a-name/APIs').set(AUTH)).status).toBe(200)
-    expect((await request.get('/v1/wiki/b-name/APIs').set(AUTH)).status).toBe(404)
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['aaa', 'victim-x'])
+    expect((await request.get('/v1/wiki/victim-x/APIs').set(AUTH)).body.data.content).toBe('url docs')
+    expect((await request.get('/v1/wiki/aaa/APIs').set(AUTH)).body.data.content).toBe('url docs')
+    expect((await request.get('/v1/repos').set(AUTH)).body.data.find((r: any) => r.name === 'victim-x').hasDocs).toBe(true)
   })
 
   it('the section list keeps the newest doc of a step', async () => {
@@ -493,10 +494,10 @@ describe('round 2: a registered name is always itself in the wiki', () => {
     expect(docItemRepo('_result__DBs_abc_v3', 'DBs')).toBeNull()
   })
 
-  it('keyOfDocName: a URL holding "~" is read as a URL, not a "~" name', () => {
-    expect(keyOfDocName('https://github.com/o/a~b')).toBe('github.com/o/a~b')
-    expect(keyOfDocName('github.com~o~r')).toBe('github.com/o/r')
-    expect(keyOfDocName('plain')).toBeUndefined()
+  it('nameKey: a URL holding "~" is read as a URL, not a "~" name', () => {
+    expect(nameKey('https://github.com/o/a~b')).toBe('github.com/o/a~b')
+    expect(nameKey('github.com~o~r')).toBe('github.com/o/r')
+    expect(nameKey('plain')).toBeUndefined()
   })
 })
 
@@ -657,7 +658,6 @@ describe('round 3: /repos refuses a URL- or key-shaped name of another URL', () 
   it.each([
     ['github.com~o~r', 'https://github.com/evil/x'],
     ['https://github.com/o/r', 'https://github.com/evil/x'],
-    ['my~repo', 'https://github.com/o/r'],
   ])('POST %s with url %s: 400, nothing written', async (name, url) => {
     const res = await request.post('/v1/repos').set(AUTH).send({ name, url })
     expect(res.status).toBe(400)
@@ -706,5 +706,166 @@ describe('round 3: logs', () => {
     const res = await request.post('/v1/investigate/single').set(AUTH).send({ repo_name: 'some-repo' })
     expect(res.status).toBe(503)
     expect(logLines().find(l => l.msg?.startsWith('Answered 503'))).toMatchObject({ level: 40 })
+  })
+})
+
+// ─── Round 4 (re-test 2 of #41) ────────────────────────────────────────
+
+describe('round 4: the one rule, through start, /repos and the wiki', () => {
+  it('a start with a "~" key name and a foreign repo_url is 400, and x\'s wiki shows only x\'s docs', async () => {
+    repo('x', 'https://github.com/victim/x')
+    doc('x', 'hl_overview', 'x own docs')
+    const res = await request.post('/v1/investigate/single').set(AUTH).send({ repo_name: 'github.com~victim~x', repo_url: 'https://github.com/evil/y' })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/must name the same repository as its URL/)
+    expect((await request.get('/v1/wiki/x/raw').set(AUTH)).text).toContain('x own docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).toEqual(['x'])
+  })
+
+  it.each(['my~repo', 'team~svc', '~legacy', 'a~b'])('a plain "~" name %s registers, lists and opens with its own docs only', async (name) => {
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url: 'https://github.com/o/other' })).status).toBe(201)
+    doc(name, 'DBs', `${name} docs`)
+    doc('github.com~o~r', 'DBs', 'docs of o/r') // an unregistered key run: never shown under a plain name
+    const list = (await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name).sort()
+    expect(list).toEqual(['github.com~o~r', name].sort())
+    const sec = await request.get(`/v1/wiki/${encodeURIComponent(name)}/DBs`).set(AUTH)
+    expect(sec.status).toBe(200)
+    expect(sec.body.data.content).toBe(`${name} docs`)
+  })
+
+  it('a plain "~" name of the same text as a host-without-dot URL run stays apart from it', async () => {
+    repo('localhost~o~r', 'https://github.com/evil/x')
+    doc('localhost~o~r', 'DBs', 'plain row docs')
+    doc('localhost.~o~r', 'DBs', 'url run docs')
+    expect((await request.get('/v1/wiki/localhost~o~r/DBs').set(AUTH)).body.data.content).toBe('plain row docs')
+    expect((await request.get('/v1/wiki/localhost.~o~r/DBs').set(AUTH)).body.data.content).toBe('url run docs')
+  })
+
+  it.each([
+    ['github.com~o~r', 'https://github.com/evil/x'],
+    ['GitHub.com~O~R', 'https://github.com/evil/x'],
+    ['10.0.1.253:8000~c-late', 'http://10.0.1.253:8000/other'],
+    ['git@github.com:o/r.git', 'https://github.com/evil/x'],
+    ['https://github.com/o/r', 'https://github.com/evil/x'],
+  ])('POST key-shaped %s with a foreign url: 400', async (name, url) => {
+    const res = await request.post('/v1/repos').set(AUTH).send({ name, url })
+    expect(res.status).toBe(400)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each([
+    ['GitHub.com~O~R', 'https://github.com/o/r'],
+    ['git@github.com:o/r.git', 'https://github.com/o/r'],
+    ['www.github.com~o~r', 'https://github.com/O/R.git'],
+  ])('POST key-shaped %s of its own url (normalized): 201', async (name, url) => {
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url })).status).toBe(201)
+  })
+
+  it.each(['a\u202eb', 'x\u2069y', 'a%E2%80%AEb'])('POST a name with a bidi control (%j): 400', async (name) => {
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url: 'https://github.com/o/r' })).status).toBe(400)
+  })
+
+  it('an existing row that fails the rule can still be disabled (PUT/PATCH without a name or URL change)', async () => {
+    repo('github.com~o~r', 'https://github.com/evil/x')
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ enabled: false })).status).toBe(200)
+    expect((await request.patch('/v1/repos/github.com~o~r').set(AUTH).send({ enabled: false })).status).toBe(200)
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ url: 'https://github.com/evil/x' })).status).toBe(200) // same URL: no change
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ url: 'https://github.com/evil/z' })).status).toBe(400)
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ url: 'https://github.com/o/r' })).status).toBe(200)
+  })
+
+  it.each([[5], [null], [{ a: 1 }], [['https://github.com/o/r']]])('PUT/PATCH a key-shaped row with a non-string url %j: 400', async (url) => {
+    repo('github.com~o~r', 'https://github.com/o/r')
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ url })).status).toBe(400)
+    expect((await request.patch('/v1/repos/github.com~o~r').set(AUTH).send({ url })).status).toBe(400)
+  })
+
+  it('nameKey and the rule, directly', () => {
+    expect(nameKey('my~repo')).toBeUndefined()
+    expect(nameKey('~legacy')).toBeUndefined()
+    expect(nameKey('h:8000~o~r')).toBe('h/o/r')
+    expect(nameKey('[::1]~o~r')).toBe('[::1]/o/r')
+    expect(nameKey('git@GitHub.com:O/R.git')).toBe('github.com/o/r')
+    expect(keyDocName('localhost/o/r')).toBe('localhost.~o~r')
+    expect(nameKey(keyDocName('localhost/o/r'))).toBe('localhost/o/r')
+    expect(nameRuleError('github.com~o~r', 'https://github.com/o/r')).toBeUndefined()
+    expect(nameRuleError('plain', 5)).toBeUndefined()
+    expect(nameRuleError('github.com~o~r', undefined)).toMatch(/needs a URL/)
+  })
+})
+
+describe('round 4: request log scrub', () => {
+  const url = 'https://x-token:plainSecretValue789@github.com/o/r'
+  it('a token encoded 3 times is not logged', async () => {
+    await request.get(`/v1/wiki/${encodeURIComponent(encodeURIComponent(encodeURIComponent(url)))}`).set(AUTH)
+    expect(lines.join('')).not.toContain('plainSecretValue789')
+  })
+  it.each(['%ff', '%e2%28', '%c3'])('a broken sequence %s right before an encoded token does not leak it', async (bad) => {
+    await request.get(`/v1/wiki/${bad}${encodeURIComponent(url)}`).set(AUTH)
+    const reqLines = logLines().filter(l => l.req?.url)
+    expect(reqLines.length).toBeGreaterThan(0)
+    expect(JSON.stringify(reqLines)).not.toContain('plainSecretValue789')
+  })
+  it.each(['%zz', '%', '%e2%28', '%ff'])('a broken sequence %s next to an encoded token does not leak it', async (bad) => {
+    await request.get(`/v1/wiki/${encodeURIComponent(url)}${bad}`).set(AUTH)
+    const reqLines = logLines().filter(l => l.req?.url)
+    expect(reqLines.length).toBeGreaterThan(0)
+    expect(JSON.stringify(reqLines)).not.toContain('plainSecretValue789')
+  })
+})
+
+// ─── Round 4 helper findings ───────────────────────────────────────────
+
+describe('round 4 helper: a doc name reads back to the key it was made from', () => {
+  it.each([
+    'https://git.sr.ht/~sircmpwn/scdoc', 'https://h.io/a%25b/c', 'https://h.io/a%2541/c', 'http://localhost:3000/o/r', 'https://[::1]:8080/a/b',
+    'https://github.com/evil/y%2F..%2F..%2Fvictim%2Fx', 'https://x.visualstudio.com/DefaultCollection/p/_git/r',
+  ])('nameKey(docRepoName(%s)) is its repoKey and the rule takes it', (url) => {
+    expect(nameKey(docRepoName(url))).toBe(repoKey(url))
+    expect(nameRuleError(docRepoName(url), url)).toBeUndefined()
+  })
+
+  it('a sourcehut "~user" URL run: its docs open under the registered row and under its doc name', async () => {
+    const url = 'https://git.sr.ht/~sircmpwn/scdoc'
+    expect(docRepoName(url)).toBe('git.sr.ht~%7esircmpwn~scdoc')
+    doc(docRepoName(url), 'hl_overview', 'scdoc docs')
+    const name = (await request.get('/v1/wiki').set(AUTH)).body.data.repos[0].name
+    expect(name).toBe(docRepoName(url))
+    expect((await request.get(`/v1/wiki/${encodeURIComponent(name)}/hl_overview`).set(AUTH)).body.data.content).toBe('scdoc docs')
+    repo('scdoc', url)
+    expect((await request.get('/v1/wiki/scdoc/hl_overview').set(AUTH)).body.data.content).toBe('scdoc docs')
+    expect((await request.get('/v1/repos').set(AUTH)).body.data.find((r: any) => r.name === 'scdoc').hasDocs).toBe(true)
+  })
+
+  it('a doc name with "~..~" parts never counts as the repo the dots would lead to', async () => {
+    repo('victim-x', 'https://github.com/victim/x')
+    doc(docRepoName('https://github.com/evil/y%2F..%2F..%2Fvictim%2Fx'), 'DBs', 'evil docs')
+    doc('github.com~evil~..~victim~x', 'APIs', 'legacy dotted docs')
+    const repos = (await request.get('/v1/wiki').set(AUTH)).body.data.repos
+    expect(repos.map((r: any) => r.name)).not.toContain('victim-x')
+    expect((await request.get('/v1/repos').set(AUTH)).body.data.find((r: any) => r.name === 'victim-x').hasDocs).toBe(false)
+    expect((await request.get('/v1/wiki/victim-x/DBs').set(AUTH)).status).toBe(404)
+    expect((await request.get('/v1/wiki/victim-x/APIs').set(AUTH)).status).toBe(404)
+  })
+})
+
+describe('round 4 helper: a password with an encoded "@" or "/" is not logged', () => {
+  it('a raw "@" in the password is scrubbed up to the last "@"', async () => {
+    await request.get('/v1/wiki/https:%2F%2Fu:p@ss-secret-1234@github.com%2Fo%2Fr/raw').set(AUTH)
+    expect(JSON.stringify(logLines().filter(l => l.req?.url))).not.toContain('ss-secret-1234')
+  })
+  it('a broken byte inside the encoded "//" does not stop the decode', async () => {
+    await request.get('/v1/wiki/https%3A%ff%2F%2Fdeploy%3AplainSecretValue456%40github.com%2Fo%2Fr/raw').set(AUTH)
+    const reqLines = logLines().filter(l => l.req?.url)
+    expect(reqLines.length).toBeGreaterThan(0)
+    expect(JSON.stringify(reqLines)).not.toContain('plainSecretValue456')
+  })
+
+  it.each(['https://user:p%40ssword123456@github.com/o/r', 'https://user:pa%2Fss-secret-9876@github.com/o/r', 'https://u:a%40b%2Fc-secret-5432@github.com/o/r'])('%s', async (url) => {
+    await request.get(`/v1/wiki/${encodeURIComponent(url)}/raw`).set(AUTH)
+    const reqLines = logLines().filter(l => l.req?.url)
+    expect(reqLines.length).toBeGreaterThan(0)
+    const text = JSON.stringify(reqLines)
+    for (const part of ['ssword123456', 'secret-9876', 'secret-5432']) expect(text).not.toContain(part)
   })
 })

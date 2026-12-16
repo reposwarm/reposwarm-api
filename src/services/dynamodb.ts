@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { repoKey, keyOfDocName, looksLikeUrl } from '../utils/repo-key.js'
+import { repoKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -123,53 +123,55 @@ export function docItemRepo(fullKey: string, step: unknown): string | null {
 
 /**
  * The repo list as the wiki needs it: registered names, and repo key ->
- * registered name (the first name, in name order, when two share a key).
+ * every registered name of that URL (in name order). A key's URL-run docs
+ * show under each of them, so registering the same URL again cannot take
+ * them from a row.
  */
-export interface Registry { names: Map<string, string | undefined>; byKey: Map<string, string> }
+export interface Registry { names: Map<string, string | undefined>; byKey: Map<string, string[]> }
 
 async function registry(registered?: Repository[]): Promise<Registry> {
   const names = new Map<string, string | undefined>()
-  const byKey = new Map<string, string>()
+  const byKey = new Map<string, string[]>()
   for (const r of [...(registered ?? await listRepos())].sort((x, y) => x.name.localeCompare(y.name))) {
     const key = r.url ? repoKey(r.url) : undefined
     names.set(r.name, key)
-    if (key !== undefined && !byKey.has(key)) byKey.set(key, r.name)
+    if (key !== undefined) byKey.set(key, [...(byKey.get(key) ?? []), r.name])
   }
   return { names, byKey }
 }
 
 /**
- * The name a doc name is shown under, or null when it is hidden.
+ * The names a doc name is shown under, or none when it is hidden.
  * - A registered name is itself, unless it is URL-shaped and names another
  *   repo than its own URL: docs saved under a URL are that URL's repo's
  *   docs (a run started by a URL name clones the name, not the row's URL).
  * - An unregistered '~' or URL name (and such a registered URL name) maps to
- *   its repo key: to the registered owner of that key by URL, else to the
+ *   its repo key: to every registered row of that key by URL, else to the
  *   '~' form of the key.
- * - That '~' form is hidden (null) when a repo with another URL is registered
+ * - That '~' form is hidden (none) when a repo with another URL is registered
  *   under it: those docs are never folded into an unrelated repo. Rename that
  *   row (POST/PUT/PATCH /repos now refuse such names) to show them.
  */
-export function shownName(name: string, reg: Registry): string | null {
-  const key = keyOfDocName(name)
-  if (reg.names.has(name) && !(key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key)) return name
-  if (key === undefined) return name
-  const owner = reg.byKey.get(key)
-  if (owner !== undefined) return owner
-  const fallback = key.replace(/\//g, '~')
-  if (reg.names.has(fallback) && reg.names.get(fallback) !== key) return null
-  return fallback
+export function shownNames(name: string, reg: Registry): string[] {
+  const key = nameKey(name)
+  if (reg.names.has(name) && !(key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key)) return [name]
+  if (key === undefined) return [name]
+  const owners = reg.byKey.get(key)
+  if (owners !== undefined) return owners
+  const fallback = keyDocName(key)
+  if (reg.names.has(fallback) && reg.names.get(fallback) !== key) return []
+  return [fallback]
 }
 
-const docKeyName = (name: string) => (keyOfDocName(name) ?? name).replace(/\//g, '~')
+const docKeyName = (name: string) => { const k = nameKey(name); return k === undefined ? name : keyDocName(k) }
 
 /** The repo key whose unregistered '~' and URL docs are shown under `name`, if any. */
 function keyShownAs(name: string, reg: Registry): string | undefined {
   if (reg.names.has(name)) {
     const key = reg.names.get(name)
-    return key !== undefined && reg.byKey.get(key) === name ? key : undefined
+    return key !== undefined && reg.byKey.get(key)?.includes(name) ? key : undefined
   }
-  const key = keyOfDocName(name)
+  const key = nameKey(name)
   return key !== undefined && !reg.byKey.has(key) ? key : undefined
 }
 
@@ -186,15 +188,16 @@ export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
 
 export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   const reg = await registry()
-  const shown = shownName(asked, reg)
-  // Hidden (see shownName): nothing to read; the answer is 404 under the key's '~' form.
-  if (shown === null) return { name: docKeyName(asked), prefixes: [], reg }
-  const name = shown
+  const shown = shownNames(asked, reg)
+  // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
+  if (shown.length === 0) return { name: docKeyName(asked), prefixes: [], reg }
+  // Asked by a registered name: that row; else the first row the docs show under.
+  const name = shown.includes(asked) ? asked : shown[0]
   const prefixes = new Set([`_result_${name}_`])
   // The repo's key, when its unregistered '~' docs and URL docs show here.
   const key = keyShownAs(name, reg)
   if (key !== undefined) {
-    prefixes.add(`_result_${key.replace(/\//g, '~')}_`)
+    prefixes.add(`_result_${keyDocName(key)}_`)
     prefixes.add('_result_http') // docs saved under the URL (http://, https://), before R5-3
   }
   return { name, prefixes: [...prefixes], reg }
@@ -213,7 +216,7 @@ async function wikiItems(repo: WikiRepo, extra: { step?: string; content?: boole
   })
   return items.filter(i => {
     const name = docItemRepo(String(i.repository_name ?? ''), i.step_name)
-    return name !== null && shownName(name, repo.reg) === repo.name
+    return name !== null && shownNames(name, repo.reg).includes(repo.name)
   })
 }
 
@@ -231,13 +234,13 @@ export async function listWikiRepos(registered?: Repository[]): Promise<WikiRepo
   for (const item of items) {
     const name = docItemRepo(String(item.repository_name ?? ''), item.step_name)
     if (name === null) continue
-    const matched = shownName(name, reg)
-    if (matched === null) continue
-    if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
-    const entry = repoMap.get(matched)!
-    entry.sections.add(item.step_name)
-    const createdAt = item.created_at as string || ''
-    if (createdAt > entry.lastUpdated) entry.lastUpdated = createdAt
+    for (const matched of shownNames(name, reg)) {
+      if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
+      const entry = repoMap.get(matched)!
+      entry.sections.add(item.step_name)
+      const createdAt = item.created_at as string || ''
+      if (createdAt > entry.lastUpdated) entry.lastUpdated = createdAt
+    }
   }
 
   const HIGHLIGHT_SECTIONS = ['hl_overview', 'security_check', 'DBs', 'APIs', 'deployment', 'dependencies']

@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
-import { repoKey, keyOfDocName } from '../utils/repo-key.js'
+import { nameRuleError } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -24,21 +24,15 @@ router.get('/repos', async (_req, res) => {
   res.json({ data: withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos })
 })
 
-// A name shaped like a URL or a repo key (host~owner~repo) must be the key
-// of the row's own URL: else its wiki entry would stand for another repo.
-const NAME_KEY_ERROR = 'A repo name shaped like a URL or a repo key (host~owner~repo) must name the repo\'s own URL'
-function nameNamesOtherRepo(name: unknown, url: unknown): boolean {
-  const key = typeof name === 'string' ? keyOfDocName(name) : undefined
-  return key !== undefined && (typeof url !== 'string' || !url || repoKey(url) !== key)
-}
-
 router.post('/repos', async (req, res) => {
   const { name, url, source, enabled } = req.body
   if (!name || !url) {
     res.status(400).json({ error: 'name and url are required' })
     return
   }
-  if (nameNamesOtherRepo(name, url)) { res.status(400).json({ error: NAME_KEY_ERROR }); return }
+  // The one rule (nameRuleError in utils/repo-key.ts).
+  const ruleError = typeof name === 'string' ? nameRuleError(name, url) : undefined
+  if (ruleError) { res.status(400).json({ error: ruleError }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
   res.status(201).json({ data: { name, url, source: source || 'GitHub', enabled: enabled !== false } })
 })
@@ -52,7 +46,12 @@ router.get('/repos/:name', async (req, res) => {
 router.put('/repos/:name', async (req, res) => {
   const repo = await dynamodb.getRepo(req.params.name)
   if (!repo) { res.status(404).json({ error: 'Repository not found' }); return }
-  if (nameNamesOtherRepo(req.params.name, req.body?.url ?? repo.url)) { res.status(400).json({ error: NAME_KEY_ERROR }); return }
+  // The rule applies when the URL changes; an update that keeps name and URL
+  // (e.g. enabled: false) works for any existing row.
+  if (req.body?.url !== undefined && req.body.url !== repo.url) {
+    const ruleError = nameRuleError(req.params.name, req.body.url)
+    if (ruleError) { res.status(400).json({ error: ruleError }); return }
+  }
   await dynamodb.updateRepo(req.params.name, req.body)
   res.json({ data: { ...repo, ...req.body } })
 })
@@ -62,7 +61,11 @@ router.patch('/repos/:name', async (req, res) => {
   const existing = await dynamodb.getRepo(name)
   if (!existing) return res.status(404).json({ error: `Repo '${name}' not found` })
   const updated = { ...existing, ...req.body }
-  if (nameNamesOtherRepo(updated.name, updated.url)) return res.status(400).json({ error: NAME_KEY_ERROR })
+  // The rule applies when the name or the URL changes (see PUT).
+  if (updated.name !== existing.name || updated.url !== existing.url) {
+    const ruleError = typeof updated.name === 'string' ? nameRuleError(updated.name, updated.url) : 'name must be a string'
+    if (ruleError) return res.status(400).json({ error: ruleError })
+  }
   await dynamodb.putRepo(updated)
   res.json({ data: updated })
 })
