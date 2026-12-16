@@ -135,10 +135,33 @@ async function keyOfRun(run: temporal.OpenRun): Promise<string> {
 /** The repository table did not answer in time: 503, nothing was started. */
 export class TableUnavailable extends PublicError {
   status = 503
-  constructor() { super('The repository table (DynamoDB) did not answer; nothing was started. Try again.') }
+  constructor(cause?: unknown) { super('The repository table (DynamoDB) is not available right now (slow, busy or unreachable); nothing was started. Try again.', { cause }) }
+}
+
+/** The table refused the API for a setup reason (key schema, role, missing table): 502, nothing started. */
+export class TableRefused extends PublicError {
+  status = 502
+  constructor(cause?: unknown) { super('The repository table (DynamoDB) refused the API\'s request; nothing was started. Check DYNAMODB_TABLE and the API role.', { cause }) }
+}
+
+/**
+ * A table call in a start: bounded like a Temporal call, and its errors
+ * answered honestly. Transient (slow, throttled, 5xx, network): 503. Setup
+ * (key schema, permission, no table): `onSetup`, else 502. Other errors pass.
+ */
+async function table<T>(call: Promise<T>, onSetup?: (err: unknown) => T): Promise<T> {
+  try {
+    return await within(call, config.temporalTimeoutMs, () => new TableUnavailable())
+  } catch (err) {
+    if (err instanceof TableUnavailable) throw err
+    const kind = dynamodb.tableErrorKind(err)
+    if (kind === 'transient') throw new TableUnavailable(err)
+    if (kind === 'setup') { if (onSetup) return onSetup(err); throw new TableRefused(err) }
+    throw err
+  }
 }
 // A start reads the table too (a name's URL, an old run's repo): bounded like a Temporal call.
-const tableGetRepo = (name: string) => within(dynamodb.getRepo(name), config.temporalTimeoutMs, () => new TableUnavailable())
+const tableGetRepo = (name: string) => table(dynamodb.getRepo(name))
 
 // A run's repo never changes, so its key is kept (by run id) across requests.
 // A failed lookup is not kept, and fails the start (500/503): no key, no guess.
@@ -184,7 +207,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R
 // LEASE_MS if its holder dies). The run a start made is remembered, in this
 // process and in the lease item, until Temporal says it is closed or gone; the
 // next start asks Temporal for it directly (describe, no lag).
-const LOCK_WAIT_MS = 30_000
+const LOCK_WAIT_MS = config.startWaitMs
 const LEASE_MS = 60_000
 const MAX_RECENT = 10_000
 
@@ -226,7 +249,8 @@ async function stillOpen(run: temporal.OpenRun): Promise<temporal.OpenRun | unde
   try {
     // No runId: a start whose outcome is unknown; ask for the id's latest run.
     const d = await temporal.describeRun(run.workflowId, run.runId || undefined)
-    if (d.status === 'RUNNING' || d.status === 'PAUSED') return run.runId ? run : { ...run, runId: d.runId, startTime: d.startTime }
+    // Temporal's start time, not the one a copy recorded with its own clock: every copy orders runs alike.
+    if (d.status === 'RUNNING' || d.status === 'PAUSED') return { ...run, runId: run.runId || d.runId, startTime: d.startTime }
   } catch (err) {
     if (!(err instanceof temporal.WorkflowNotFound)) throw err
   }
@@ -252,9 +276,33 @@ async function firstOpen(runs: temporal.OpenRun[]): Promise<temporal.OpenRun | u
 }
 
 /** What a guarded start holds: the shared lease, and the run last recorded in it. */
-interface Guard { run?: dynamodb.LeaseRun; hold(run?: dynamodb.LeaseRun): Promise<boolean> }
+interface Guard {
+  run?: dynamodb.LeaseRun
+  hold(run?: dynamodb.LeaseRun): Promise<boolean>
+  /** Set when our run could not be recorded: the lease is then left to run out, not ended. */
+  keep?: boolean
+}
 
-const table = <T>(call: Promise<T>) => within(call, config.temporalTimeoutMs, () => new TableUnavailable())
+// A table that cannot hold the lease at all (keyed differently, a role
+// without UpdateItem, no table): starts fall back to this process's guard
+// (the lock and the memory), as before the lease. Checked again after
+// SETUP_RETRY_MS, so a fixed table is picked up. Never on a transient error.
+const SETUP_RETRY_MS = 10 * 60_000
+let leaseRefusedAt = -Infinity
+/** Tests only: forget a table that refused the lease. */
+export function forgetLeaseRefusal() { leaseRefusedAt = -Infinity; dynamodb.startLease.usable = true; delete dynamodb.startLease.reason; delete dynamodb.startLease.since }
+const noLease = (): Guard => ({ hold: async () => true })
+function leaseRefused(err: any): false {
+  leaseRefusedAt = performance.now()
+  const reason = `${String(err?.name ?? 'Error')}: the table cannot hold the start lease`
+  dynamodb.startLease.usable = false
+  dynamodb.startLease.reason = reason
+  dynamodb.startLease.since = new Date().toISOString()
+  // Once per SETUP_RETRY_MS, not per request.
+  logger.warn({ err }, `${reason}; starts use this process's guard only (one run per repo is then per API copy). Check the table keys (repository_name + analysis_timestamp) and the API role (dynamodb:UpdateItem).`)
+  return false
+}
+
 const holderPrefix = randomUUID()
 let holders = 0
 
@@ -265,25 +313,44 @@ let holders = 0
  * itself after LEASE_MS.
  */
 async function withLease<T>(key: string, fn: (guard: Guard) => Promise<T>): Promise<T> {
+  if (performance.now() - leaseRefusedAt < SETUP_RETRY_MS) return fn(noLease())
   const holder = `${holderPrefix}:${++holders}`
   // The wait is timed on this process's own clock; the lease's expiry is wall
   // time, which every copy shares.
   const until = performance.now() + LOCK_WAIT_MS
-  let took: { run?: dynamodb.LeaseRun } | false
-  while (!(took = await table(dynamodb.takeLease(key, holder, LEASE_MS)))) {
+  let took: { run?: dynamodb.LeaseRun } | false | 'refused'
+  while (!(took = await table<{ run?: dynamodb.LeaseRun } | false | 'refused'>(dynamodb.takeLease(key, holder, LEASE_MS), err => (leaseRefused(err), 'refused')))) {
     if (performance.now() >= until) throw new StartBusy()
     await new Promise(r => setTimeout(r, 50 + Math.random() * 150))
   }
+  if (took === 'refused') return fn(noLease())
+  if (!dynamodb.startLease.usable) { dynamodb.startLease.usable = true; delete dynamodb.startLease.reason; delete dynamodb.startLease.since }
   const guard: Guard = { run: took.run, hold: run => table(dynamodb.holdLease(key, holder, LEASE_MS, run)) }
   try {
     return await fn(guard)
   } finally {
-    await table(dynamodb.endLease(key, holder)).catch(err => logger.warn({ err, key }, 'Could not end a start lease; it ends by itself'))
+    // A run we could not record stays guarded by the lease until it runs
+    // out (LEASE_MS), long enough for the list to show the run.
+    if (guard.keep) logger.warn({ key }, 'Start lease left to run out: its run is not recorded in it')
+    else await table(dynamodb.endLease(key, holder)).catch(err => logger.warn({ err, key }, 'Could not end a start lease; it ends by itself'))
   }
 }
 
 /** Both guards: this process's lock, then the lease shared by all API copies. */
-const guarded = <T>(key: string, fn: (guard: Guard) => Promise<T>) => withKeyLock(key, () => withLease(key, fn))
+async function guarded<T>(key: string, fn: (guard: Guard) => Promise<T>): Promise<T> {
+  try {
+    return await withKeyLock(key, () => withLease(key, fn))
+  } catch (err) {
+    // A start route says what happened to the start: Temporal failed before
+    // it (a start whose outcome is unknown says so itself).
+    if (err instanceof temporal.TemporalUnavailable && !(err instanceof temporal.StartUnknown)) {
+      throw err instanceof temporal.TemporalBusy
+        ? new temporal.TemporalBusy(err, 'The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds.')
+        : new temporal.TemporalUnavailable(err, 'The workflow service (Temporal) did not answer; nothing was started. Try again.')
+    }
+    throw err
+  }
+}
 
 /**
  * Start, and remember the run at once (here and in the lease): an error later
@@ -295,17 +362,23 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
   if (!(await guard.hold())) throw new StartBusy()
   const record = async (run: temporal.OpenRun) => {
     remember(key, run)
-    try {
-      if (await guard.hold(run)) return
-      // Our lease ended while the start was in flight (a stall, or a copy
-      // whose clock is far ahead) and another copy took it: its run, if it
-      // made one, is in the item now. The second look weighs it against ours.
-      logger.warn({ workflowId, key }, 'A start outlived its lease; checking the run another copy recorded')
-      guard.run = await table(dynamodb.leaseRun(key))
-    } catch (err) {
-      // Best effort: if the table fails here the second look still runs.
-      logger.warn({ err, workflowId }, 'Could not record a run in its start lease')
+    // Two tries. If the run still is not recorded (the table hung, throttled
+    // or failed), the lease is not ended early: it runs out by itself, so
+    // another copy waits instead of starting while the list may still lag.
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        if (await guard.hold(run)) return
+        // Our lease ended while the start was in flight (a stall, or a copy
+        // whose clock is far ahead) and another copy took it: its run, if it
+        // made one, is in the item now. The second look weighs it against ours.
+        logger.warn({ workflowId, key }, 'A start outlived its lease; checking the run another copy recorded')
+        guard.run = await table(dynamodb.leaseRun(key)).catch(() => undefined)
+        return
+      } catch (err) {
+        logger.warn({ err, workflowId, attempt }, 'Could not record a run in its start lease')
+      }
     }
+    guard.keep = true
   }
   try {
     const runId = await temporal.startWorkflow(workflowType, workflowId, [input])
@@ -325,8 +398,8 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
  * `keyOf` says), the run this process remembers and the run recorded in the
  * lease. List rows are not yet checked: firstOpen asks Temporal.
  */
-async function openRunsOf(key: string, workflowType: string, keyOf: (r: temporal.OpenRun) => Promise<string>, guard?: Guard): Promise<temporal.OpenRun[]> {
-  const open = await temporal.listOpenRuns(workflowType)
+async function openRunsOf(key: string, workflowType: string, keyOf: (r: temporal.OpenRun) => Promise<string>, guard?: Guard, withPaused = true): Promise<temporal.OpenRun[]> {
+  const open = await temporal.listOpenRuns(workflowType, withPaused)
   const keys = await mapLimit(open, HISTORY_READS, keyOf)
   const found = open.filter((_, i) => keys[i] === key)
   for (const extra of [await rememberedOpen(key), guard?.run && await stillOpen(guard.run)]) {
@@ -334,9 +407,9 @@ async function openRunsOf(key: string, workflowType: string, keyOf: (r: temporal
   }
   return found.sort(older)
 }
-const openSingleRuns = (key: string, guard?: Guard) => openRunsOf(key, 'InvestigateSingleRepoWorkflow', cachedKeyOfRun, guard)
+const openSingleRuns = (key: string, guard?: Guard, withPaused = true) => openRunsOf(key, 'InvestigateSingleRepoWorkflow', cachedKeyOfRun, guard, withPaused)
 const BATCH_KEY = '#batch'
-const openBatchRuns = (guard?: Guard) => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY, guard)
+const openBatchRuns = (guard?: Guard, withPaused = true) => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY, guard, withPaused)
 
 // Caller text goes into answers only cut short and scrubbed: a repo name or
 // URL can carry a token.
@@ -414,24 +487,26 @@ async function guardedStart(repo: string, key: string, guard: Guard, workflowInp
   // The lock, the lease and the remembered runs already rule out a racer
   // from this API; the second look is for a run the worker or another
   // client started.
-  const winner = await afterStart(key, workflowId, runId, () => openSingleRuns(key, guard))
+  // The second look skips the paused list: a run paused now was open, and listed, at the first look.
+  const winner = await afterStart(key, workflowId, runId, () => openSingleRuns(key, guard, false))
   if (winner) return runningAnswer(repo, winner)
   return { repo: shown(repo), status: 'started', workflowId, runId }
 }
 
 /**
- * The second look, after our start. If Temporal fails here our run has
- * started and is remembered, so the answer is still "started" (not a 503
- * that says nothing started); only the cross-process tie-break is skipped.
+ * The second look, after our start. If it fails (Temporal down or rate
+ * limited, the table, anything) our run has started and is remembered, so
+ * the answer is still "started", naming it; only the tie-break is skipped.
+ * The one error kept: a duplicate we could not end (two runs open).
  */
 async function afterStart(key: string, workflowId: string, runId: string, look: () => Promise<temporal.OpenRun[]>): Promise<temporal.OpenRun | undefined> {
   try {
     const mine = await temporal.describeRun(workflowId, runId)
     remember(key, { workflowId, runId, startTime: mine.startTime })
     return await endIfNewer(workflowId, { runId, startTime: mine.startTime }, await look())
-  } catch (err) {
-    if (!(err instanceof temporal.TemporalUnavailable)) throw err
-    logger.warn({ workflowId, runId, err }, 'Temporal failed after a start; the run is kept, the second look was skipped')
+  } catch (err: any) {
+    if (err?.duplicateLeft) throw err
+    logger.warn({ workflowId, runId, err }, 'The second look after a start failed; the run is kept, the tie-break was skipped')
     return undefined
   }
 }
@@ -452,7 +527,7 @@ async function endIfNewer(workflowId: string, mine: { runId: string; startTime: 
       if (err instanceof temporal.RunClosed || err instanceof temporal.WorkflowNotFound) return first
       if (attempt >= 3) {
         logger.error({ workflowId, runId, older: first.workflowId, olderRunId: first.runId }, 'Could not end a duplicate run; two runs of one repository are open')
-        throw err
+        throw Object.assign(err as object, { duplicateLeft: true })
       }
       await new Promise(r => setTimeout(r, 200 * attempt))
     }
@@ -615,7 +690,7 @@ router.post('/investigate/daily', async (req, res) => {
       if (!alreadyStarted(err)) throw err
       return running({ workflowId })
     }
-    const winner = await afterStart(BATCH_KEY, workflowId, runId, () => openBatchRuns(guard))
+    const winner = await afterStart(BATCH_KEY, workflowId, runId, () => openBatchRuns(guard, false))
     if (winner) return running(winner)
     return { status: 202, body: { data: {
       workflowId,

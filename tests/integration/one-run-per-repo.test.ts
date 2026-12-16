@@ -16,6 +16,7 @@ const { AUTH_TOKEN } = vi.hoisted(() => {
   process.env.NODE_ENV = 'development'
   process.env.REPOSWARM_INSTALL_DIR = '/nonexistent/reposwarm-install-dir'
   process.env.TEMPORAL_TIMEOUT_MS = '300' // hang rows give up in 300 ms, not 10 s
+  process.env.START_WAIT_MS = '500' // a start waits 500 ms for another, not 30 s
   return { AUTH_TOKEN: 'fake-api-token-0123456789abcdef' }
 })
 
@@ -56,6 +57,8 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     startGate: undefined as undefined | Promise<void>,
     // Lease writes: 'hang' never answers.
     leaseFault: undefined as undefined | 'hang',
+    // A fault on one lease step: 'hang', or a DynamoDB error kind (see tableError).
+    leaseStepFaults: {} as Partial<Record<'take' | 'renew' | 'record' | 'end', string>>,
   },
 }))
 
@@ -124,7 +127,7 @@ async function fakeFetch(raw: string): Promise<any> {
   const path = decodeURIComponent(url.pathname)
   if (/\/workflows$/.test(path)) {
     const query = url.searchParams.get('query') || ''
-    queries.push(query)
+    if (query) queries.push(query)
     const type = /WorkflowType='([^']+)'/.exec(query)?.[1]
     const status = /ExecutionStatus='(\w+)'/.exec(query)?.[1]?.toUpperCase()
     if (status === 'RUNNING' && temporal.blindLists > 0) { temporal.blindLists--; return json({ executions: [] }) }
@@ -156,9 +159,33 @@ vi.stubGlobal('fetch', vi.fn(fakeFetch))
 
 // The table's start leases, with DynamoDB's conditional-write rules for the
 // three expressions the API sends.
+// DynamoDB errors as the SDK throws them.
+function tableError(kind: string): Error {
+  const e = (name: string, http: number, more: object = {}) => Object.assign(new Error(`${name}: fake detail arn:aws:dynamodb:us-east-1:123456789012:table/x`), { name, $metadata: { httpStatusCode: http }, ...more })
+  switch (kind) {
+    case 'throttle': return e('ThrottlingException', 400, { $fault: 'client', $retryable: { throttling: true } })
+    case 'throughput': return e('ProvisionedThroughputExceededException', 400, { $fault: 'client', $retryable: { throttling: true } })
+    case '5xx': return e('InternalServerError', 500, { $fault: 'server' })
+    case 'network': return Object.assign(new Error('connect ECONNREFUSED 10.0.0.9:443'), { code: 'ECONNREFUSED' })
+    case 'schema': return e('ValidationException', 400, { $fault: 'client' })
+    case 'denied': return e('AccessDeniedException', 400, { $fault: 'client' })
+    case 'notable': return e('ResourceNotFoundException', 400, { $fault: 'client' })
+    default: throw new Error(`no such table error: ${kind}`)
+  }
+}
+function leaseStep(cmd: any): 'take' | 'renew' | 'record' | 'end' {
+  if (String(cmd.ConditionExpression).startsWith('attribute_not_exists')) return 'take'
+  if (String(cmd.UpdateExpression).includes('run_workflow_id')) return 'record'
+  if (String(cmd.UpdateExpression).includes(':zero')) return 'end'
+  return 'renew'
+}
+
 async function leaseUpdate(cmd: any): Promise<any> {
   temporal.leaseCalls++
   if (temporal.leaseFault === 'hang') return new Promise(() => {})
+  const fault = temporal.leaseStepFaults[leaseStep(cmd)]
+  if (fault === 'hang') return new Promise(() => {})
+  if (fault) throw tableError(fault)
   await new Promise(r => setTimeout(r, 1)) // one table call: let other requests interleave
   const id = cmd.Key.repository_name
   const cur = temporal.leases.get(id)
@@ -179,7 +206,8 @@ async function leaseUpdate(cmd: any): Promise<any> {
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { logger } from '../../src/middleware/logger.js'
-import { withKeyLock, StartBusy } from '../../src/routes/investigate.js'
+import { withKeyLock, StartBusy, forgetLeaseRefusal } from '../../src/routes/investigate.js'
+import { forgetPausedRefusal } from '../../src/services/temporal.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -222,10 +250,13 @@ beforeEach(() => {
   registered = Object.fromEntries(['is-odd', 'is-even', 'a', 'b', 'c', 'a/b c', 'ünï-cødé', 'repo-is-odd', 'x-1772959352'].map(n => [n, `https://github.com/o/${n}`]))
   logged = []
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-15T10:00:00Z') })
+  forgetPausedRefusal()
+  forgetLeaseRefusal()
   temporal.staleClosed.clear()
   temporal.leases.clear()
   temporal.leaseCalls = 0
   temporal.leaseFault = undefined
+  temporal.leaseStepFaults = {}
   temporal.startGate = undefined
   mockSend.mockImplementation(async (cmd: any) => {
     if (cmd._type === 'Update' && String(cmd.Key?.repository_name).startsWith('_lease_')) return leaseUpdate(cmd)
@@ -736,7 +767,7 @@ describe('slow, hung or down Temporal: 503, nothing started, no hang', () => {
     const t0 = performance.now()
     const res = await single({ repo_name: 'is-odd' })
     expect(res.status).toBe(503)
-    expect(res.body.error).toBe('The repository table (DynamoDB) did not answer; nothing was started. Try again.')
+    expect(res.body.error).toBe('The repository table (DynamoDB) is not available right now (slow, busy or unreachable); nothing was started. Try again.')
     expect(performance.now() - t0).toBeLessThan(3000)
     expect(temporal.starts).toHaveLength(0)
   })
@@ -778,13 +809,13 @@ describe('slow, hung or down Temporal: 503, nothing started, no hang', () => {
     expect((await daily()).status).toBe(503)
   })
 
-  it('a start of a key waits at most 30 s for an earlier one, then 503 (StartBusy)', async () => {
+  it('a start of a key waits at most START_WAIT_MS for an earlier one, then 503 (StartBusy)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     let free!: () => void
     const held = withKeyLock('k-test', () => new Promise<void>(r => { free = r }))
     const waiting = withKeyLock('k-test', async () => 'ran')
     const check = expect(waiting).rejects.toBeInstanceOf(StartBusy)
-    await vi.advanceTimersByTimeAsync(30_001)
+    await vi.advanceTimersByTimeAsync(501)
     await check
     expect(new StartBusy().status).toBe(503)
     // a third start still waits for the first, not for the one that gave up
@@ -995,7 +1026,7 @@ describe('the start lease', () => {
     const t0 = performance.now()
     const res = await single({ repo_name: 'p', repo_url: 'https://github.com/o/lease-hang' })
     expect(res.status).toBe(503)
-    expect(res.body.error).toBe('The repository table (DynamoDB) did not answer; nothing was started. Try again.')
+    expect(res.body.error).toBe('The repository table (DynamoDB) is not available right now (slow, busy or unreachable); nothing was started. Try again.')
     expect(performance.now() - t0).toBeLessThan(3000)
     expect(temporal.starts).toHaveLength(0)
     temporal.leaseFault = undefined
@@ -1094,5 +1125,181 @@ describe('API-11: memory, closed runs, paused runs, start deadline, 403', () => 
     } finally {
       vi.mocked(fetch).mockImplementation(fakeFetch as any)
     }
+  })
+})
+
+// ── Re-test of #39 (M1, M2, setup fallback) and AWS run 4 (R4-1, R4-2, R4-8) ─
+
+describe('M1: the run could not be recorded in the lease: another copy never starts a second run', () => {
+  const cases: Array<[string, Partial<Record<'take' | 'renew' | 'record' | 'end', string>>]> = [
+    ['record hangs', { record: 'hang' }],
+    ['record throttled', { record: 'throttle' }],
+    ['record and end both fail', { record: '5xx', end: '5xx' }],
+  ]
+  for (const [label, faults] of cases) for (const lag of [1000, 5000]) {
+    it(`${label}, list lag ${lag} ms, other copy 1 s later: 409 or a wait, one run`, async () => {
+      const other = await copyOf()
+      temporal.lagMs = lag
+      temporal.leaseStepFaults = faults
+      const a = await startOn(request, { repo_name: 'is-odd' })
+      expect(a.status).toBe(202) // the run started; the table only failed to record it
+      temporal.leaseStepFaults = {}
+      at('2026-12-15T10:00:01Z')
+      const b = await startOn(other, { repo_name: 'x', repo_url: 'https://github.com/o/is-odd' })
+      expect([409, 503]).toContain(b.status)
+      expect(openRuns()).toHaveLength(1)
+    })
+  }
+
+  it('the lease left to run out ends by itself; then the list (lag 1 s) shows the run: 409', async () => {
+    const other = await copyOf()
+    temporal.lagMs = 1000
+    temporal.leaseStepFaults = { record: 'throttle' }
+    const a = await startOn(request, { repo_name: 'is-odd' })
+    temporal.leaseStepFaults = {}
+    await new Promise(r => setTimeout(r, 1100)) // the list catches up
+    at('2026-12-15T10:01:05Z') // past the lease
+    const b = await startOn(other, { repo_name: 'is-odd' })
+    expect(b.status).toBe(409)
+    expect(b.body.workflowId).toBe(a.body.data.workflowId)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('a record that fails once and works on the retry ends the lease as usual', async () => {
+    let fails = 1
+    const orig = temporal.leaseStepFaults
+    temporal.leaseStepFaults = new Proxy(orig, { get: (t, k) => k === 'record' && fails-- > 0 ? 'throttle' : (t as any)[k] })
+    const a = await single({ repo_name: 'is-odd' })
+    expect(a.status).toBe(202)
+    expect(temporal.leases.get('_lease_github.com/o/is-odd')).toMatchObject({ expires_at: 0, run_id: a.body.data.runId })
+  })
+})
+
+describe('M2: table errors get honest answers', () => {
+  for (const kind of ['throttle', 'throughput', '5xx', 'network']) for (const step of ['take', 'renew'] as const) {
+    it(`${kind} on the lease ${step}: 503, plain message, nothing started, next start 202`, async () => {
+      temporal.leaseStepFaults = { [step]: kind }
+      const repo_url = `https://github.com/o/m2-${kind}-${step}`
+      const res = await single({ repo_name: 'p', repo_url })
+      expect(res.status).toBe(503)
+      expect(res.body.error).toBe('The repository table (DynamoDB) is not available right now (slow, busy or unreachable); nothing was started. Try again.')
+      expect(res.text).not.toMatch(/arn:aws|123456789012|ECONNREFUSED/)
+      expect(temporal.starts).toHaveLength(0)
+      temporal.leaseStepFaults = {}
+      expect((await single({ repo_name: 'p', repo_url })).status).toBe(202)
+    })
+  }
+
+  it.each(['throttle', '5xx', 'network'])('%s on the name lookup (repo table read): 503, nothing started', async (kind) => {
+    mockSend.mockImplementation(async (cmd: any) => {
+      if (cmd._type === 'Get' && !String(cmd.Key?.repository_name).startsWith('_lease_')) throw tableError(kind)
+      if (cmd._type === 'Update') return leaseUpdate(cmd)
+      return {}
+    })
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(503)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('AccessDenied on the name lookup: 502 naming the setup, nothing started', async () => {
+    mockSend.mockImplementation(async (cmd: any) => {
+      if (cmd._type === 'Get') throw tableError('denied')
+      return {}
+    })
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(502)
+    expect(res.body.error).toBe("The repository table (DynamoDB) refused the API's request; nothing was started. Check DYNAMODB_TABLE and the API role.")
+    expect(res.text).not.toMatch(/arn:aws|123456789012/)
+  })
+})
+
+describe('a table that cannot hold the lease: starts fall back to the per-process guard', () => {
+  it.each([['schema', 'ValidationException'], ['denied', 'AccessDeniedException'], ['notable', 'ResourceNotFoundException']])('%s on the take: starts keep working (202, then 409), one warning, shown on /health', async (kind, name) => {
+    temporal.leaseStepFaults = { take: kind }
+    const a = await single({ repo_name: 'is-odd' })
+    expect(a.status).toBe(202)
+    at('2026-12-15T10:00:05Z')
+    expect((await single({ repo_name: 'https://github.com/o/is-odd' })).status).toBe(409) // this process's guard
+    expect((await single({ repo_name: 'p', repo_url: 'https://github.com/o/other' })).status).toBe(202)
+    expect(openRuns()).toHaveLength(2)
+    // one warning, not one per start; the lease is not tried again for a while
+    expect(logged.filter(l => l.includes('cannot hold the start lease'))).toHaveLength(1)
+    expect(temporal.leaseCalls).toBe(1)
+    const health = await request.get('/v1/health')
+    expect(health.body.data.dynamodb.startLease).toMatchObject({ usable: false, reason: `${name}: the table cannot hold the start lease` })
+  })
+
+  it('a transient error never falls back: 503, and the lease is used again next time', async () => {
+    temporal.leaseStepFaults = { take: 'throttle' }
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(503)
+    temporal.leaseStepFaults = {}
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    expect(temporal.leases.get('_lease_github.com/o/is-odd')).toBeDefined()
+    expect((await request.get('/v1/health')).body.data.dynamodb.startLease).toEqual({ usable: true })
+  })
+})
+
+describe('R4-1: Temporal rate limit (HTTP 429), fewer list calls', () => {
+  const fetchMock = () => vi.mocked(fetch)
+  afterEach(() => { fetchMock().mockImplementation(fakeFetch as any) })
+  const limited = { ok: false, status: 429, text: async () => '{"code":8,"message":"namespace rate limit exceeded"}', json: async () => ({}) }
+
+  it('429 on the first look: 503 with Retry-After, nothing started', async () => {
+    fetchMock().mockImplementation((async () => limited) as any)
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(503)
+    expect(res.headers['retry-after']).toBe('2')
+    expect(res.body.error).toBe('The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds.')
+    expect(res.text).not.toMatch(/namespace rate limit/)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('429 on the second look (after the start landed): 202 naming the run, and the next start still gets 409', async () => {
+    let lists = 0
+    fetchMock().mockImplementation((async (raw: string) => {
+      if (/\/workflows\?query=/.test(raw) && ++lists > 2) return limited // the first look (Running + Paused) works
+      return fakeFetch(raw)
+    }) as any)
+    temporal.lagMs = 60_000
+    const a = await single({ repo_name: 'is-odd' })
+    expect(a.status).toBe(202)
+    expect(a.body.data.workflowId).toBe(temporal.runs[0].id)
+    fetchMock().mockImplementation(fakeFetch as any)
+    at('2026-12-15T10:00:05Z')
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(409)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('a daily-list fan-out under the rate limit: entries failed, 503, nothing started', async () => {
+    fetchMock().mockImplementation((async () => limited) as any)
+    const res = await daily({ repos: ['a', 'b'] })
+    expect(res.status).toBe(503)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('the paused list answers 400 once (Temporal 1.29.7): it is not sent again for a while', async () => {
+    temporal.pausedListRefused = true
+    for (const name of ['a', 'b', 'c']) await single({ repo_name: name })
+    expect(queries.filter(q => q.includes("'Paused'"))).toHaveLength(1)
+  })
+
+  it('a start sends 3 list calls (Running + Paused, then Running only in the second look)', async () => {
+    await single({ repo_name: 'is-odd' })
+    expect(queries).toEqual([
+      "WorkflowType='InvestigateSingleRepoWorkflow' AND ExecutionStatus='Running'",
+      "WorkflowType='InvestigateSingleRepoWorkflow' AND ExecutionStatus='Paused'",
+      "WorkflowType='InvestigateSingleRepoWorkflow' AND ExecutionStatus='Running'",
+    ])
+  })
+})
+
+describe('R4-2: page size is sent as pageSize', () => {
+  it('the guard\'s list and GET /v1/workflows?pageSize=N send pageSize, never maximumPageSize', async () => {
+    await single({ repo_name: 'is-odd' })
+    await request.get('/v1/workflows?pageSize=3').set(AUTH)
+    const urls = vi.mocked(fetch).mock.calls.map(c => String(c[0]))
+    expect(urls.some(u => /\/workflows\?pageSize=3$/.test(u))).toBe(true)
+    for (const u of urls.filter(u => /\/workflows\?query=/.test(u))) expect(u).toMatch(/&pageSize=1000/)
+    for (const u of urls) expect(u).not.toMatch(/maximumPageSize/)
   })
 })

@@ -18,7 +18,7 @@ vi.mock('../../src/utils/inference.js', () => ({ readWorkerEnv: vi.fn(() => ({})
 vi.mock('../../src/services/temporal.js', async (importOriginal) => ({ ...(await importOriginal<object>()), startWorkflow: mockStartWorkflow, listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'COMPLETED', startTime: '2026-12-15T10:00:00.000Z' }) }))
 vi.mock('../../src/services/dynamodb.js', () => ({
   // the start lease: always free in these tests
-  takeLease: vi.fn().mockResolvedValue({}), holdLease: vi.fn().mockResolvedValue(true), endLease: vi.fn().mockResolvedValue(undefined),
+  takeLease: vi.fn().mockResolvedValue({}), holdLease: vi.fn().mockResolvedValue(true), endLease: vi.fn().mockResolvedValue(undefined), startLease: { usable: true }, tableErrorKind: () => 'other' as const,
   getRepo: vi.fn().mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' }),
   listRepos: vi.fn().mockResolvedValue([{ name: 'my-repo', url: 'https://github.com/org/my-repo' }]),
 }))

@@ -41,7 +41,7 @@ vi.mock('../../../src/utils/inference.js', () => ({ readWorkerEnv: mockWorkerEnv
 
 vi.mock('../../../src/services/dynamodb.js', () => ({
   // the start lease: always free in these tests
-  takeLease: vi.fn().mockResolvedValue({}), holdLease: vi.fn().mockResolvedValue(true), endLease: vi.fn().mockResolvedValue(undefined),
+  takeLease: vi.fn().mockResolvedValue({}), holdLease: vi.fn().mockResolvedValue(true), endLease: vi.fn().mockResolvedValue(undefined), startLease: { usable: true }, tableErrorKind: () => 'other' as const,
   getRepo: mockGetRepo,
   listRepos: mockListRepos,
   putRepo: vi.fn(),

@@ -8,6 +8,8 @@ export const config = {
   temporalNamespace: process.env.TEMPORAL_NAMESPACE || 'default',
   // Each Temporal call (HTTP or gRPC) that takes longer is given up: 503.
   temporalTimeoutMs: Math.max(1, Number(process.env.TEMPORAL_TIMEOUT_MS) || 10_000),
+  // How long a start waits for another start of the same repo (lock or lease): then 503.
+  startWaitMs: Math.max(1, Number(process.env.START_WAIT_MS) || 30_000),
   temporalTaskQueue: process.env.TEMPORAL_TASK_QUEUE || 'investigate-task-queue',
   cognitoUserPoolId: process.env.COGNITO_USER_POOL_ID || '',
   cognitoRegion: process.env.COGNITO_REGION || 'us-east-1',

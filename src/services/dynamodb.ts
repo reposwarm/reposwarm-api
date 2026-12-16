@@ -529,3 +529,29 @@ export async function leaseRun(key: string): Promise<LeaseRun | undefined> {
   const out = await docClient.send(new GetCommand({ TableName: TABLE, Key: leaseKey(key) }))
   return runOf(out?.Item)
 }
+
+// ── How a table error should be answered ───────────────────────────────────
+
+const SETUP_ERRORS = new Set(['ValidationException', 'AccessDeniedException', 'ResourceNotFoundException'])
+const TRANSIENT_ERRORS = new Set([
+  'ThrottlingException', 'ProvisionedThroughputExceededException', 'RequestLimitExceeded', 'LimitExceededException',
+  'InternalServerError', 'ServiceUnavailable', 'TransactionConflictException', 'TimeoutError', 'RequestTimeout',
+])
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH'])
+
+/**
+ * 'setup': the table or role cannot do this at all (wrong key schema, no
+ * permission, no table); retrying will not help. 'transient': slow, busy,
+ * failing or unreachable; retrying may. 'other': anything else.
+ */
+export function tableErrorKind(err: any): 'setup' | 'transient' | 'other' {
+  const name = String(err?.name ?? '')
+  if (SETUP_ERRORS.has(name)) return 'setup'
+  const http = Number(err?.$metadata?.httpStatusCode)
+  if (TRANSIENT_ERRORS.has(name) || http >= 500 || err?.$fault === 'server' || err?.$retryable) return 'transient'
+  if (NETWORK_CODES.has(String(err?.code ?? err?.cause?.code ?? ''))) return 'transient'
+  return 'other'
+}
+
+/** Whether the start lease can be used on this table, as last seen (shown on /health). */
+export const startLease: { usable: boolean; reason?: string; since?: string } = { usable: true }
