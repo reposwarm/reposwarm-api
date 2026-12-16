@@ -2,6 +2,7 @@ import { Router } from 'express'
 import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
+import type { Repository } from '../types/index.js'
 import { nameRuleError, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
@@ -24,17 +25,26 @@ function shown<T extends Record<string, any>>(repo: T): T {
 // A name is shown in lists, the wiki and logs: it must not hold a credential.
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
 
+/**
+ * hasDocs: whether the wiki lists docs under the repo (the same names GET
+ * /wiki lists), for GET /repos and GET /repos/:name alike. Best effort: if
+ * the doc scan fails, rows are answered without hasDocs (unknown). With no
+ * `registered`, the repo list is read inside that same best effort.
+ */
+async function withHasDocs<T extends { name: string }>(rows: T[], registered?: Repository[]): Promise<(T & { hasDocs?: boolean })[]> {
+  let withDocs: Set<string>
+  try {
+    withDocs = new Set((await dynamodb.listWikiRepos(registered)).map(w => w.name))
+  } catch (err) {
+    logger.warn({ err }, 'Could not read which repos have docs; the repo is sent without hasDocs')
+    return rows
+  }
+  return rows.map(r => ({ ...r, hasDocs: withDocs.has(r.name) }))
+}
+
 router.get('/repos', async (_req, res) => {
   const repos = await dynamodb.listRepos()
-  // hasDocs: whether the wiki shows docs for the repo. Best effort: if the
-  // doc scan fails, the list is still answered, without hasDocs (unknown).
-  let withDocs: Set<string> | undefined
-  try {
-    withDocs = new Set((await dynamodb.listWikiRepos(repos)).map(w => w.name))
-  } catch (err) {
-    logger.warn({ err }, 'Could not read which repos have docs; the repo list is sent without hasDocs')
-  }
-  res.json({ data: (withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos).map(shown) })
+  res.json({ data: (await withHasDocs(repos, repos)).map(shown) })
 })
 
 router.post('/repos', async (req, res) => {
@@ -53,7 +63,10 @@ router.post('/repos', async (req, res) => {
 router.get('/repos/:name', async (req, res) => {
   const repo = await dynamodb.getRepo(req.params.name)
   if (!repo) { res.status(404).json({ error: 'Repository not found' }); return }
-  res.json({ data: shown(repo) })
+  // Which docs show under a row depends on every registered row (rows of one
+  // URL share them), so the whole list is read, as GET /repos does.
+  const [withDocs] = await withHasDocs([repo])
+  res.json({ data: shown(withDocs) })
 })
 
 router.put('/repos/:name', async (req, res) => {

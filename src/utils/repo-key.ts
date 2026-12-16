@@ -56,6 +56,13 @@ const CASE_FREE_HOSTS = GIT_HOSTS
  * repeated or trailing '/', '.git', and the scp form.
  */
 export function docKey(url: string): string {
+  // The scp form (user@host:path, no scheme) is ssh to host:22 with that
+  // path. Read here, so a row's scp URL (the write side: registry) and an scp
+  // name (the read side: nameKey) get one key. git sends an scp path to ssh
+  // as typed, so one holding '?', '#', '%' or a '..' part (or such a host) is
+  // not given URL meaning: it keeps the raw-text key, with no host, as on main.
+  const scp = KNOWN_SCHEME.test(url) ? null : SCP.exec(url)
+  if (scp && !SCP_LITERAL.test(`${scp[1]}:${scp[2]}`)) url = `ssh://${scp[1]}/${scp[2]}` // a leading '/' in path: docKeyOf folds the '//'
   try {
     const u = new URL(url)
     // A non-special scheme (ssh://) leaves the host as typed (%-escaped, no
@@ -68,7 +75,17 @@ export function docKey(url: string): string {
   }
 }
 
-// Dropped from the key whatever the scheme (see docKey).
+// user@host:path with no scheme ('/' before '@' means a scheme URL's userinfo).
+const SCP = /^[^@/\s]+@([^:/\s]+):(.+)$/
+// Text that starts with a known scheme and ':' (https:user@h:8443/t/a) is a
+// URL, never scp. shortcut: so an scp user named http, https, ssh or git with
+// a password (git:pw@h:p) is read as a URL too (no host), as on main.
+const KNOWN_SCHEME = /^(https?|ssh|git):/i
+// host:path text an scp key must not read with URL rules.
+const SCP_LITERAL = /[?#%]|(^|[:/])\.\.(\/|$)/
+
+// Dropped from the key whatever the scheme (see docKey). A '~' name has no
+// scheme, so a scheme-free rule is the only one both sides can share.
 const DEFAULT_PORTS = new Set(['', '22', '80', '443'])
 
 /** docKey from a parsed host name, port (as the URL parser gives it) and raw (still encoded) path. */
@@ -104,8 +121,8 @@ const HOST_LIKE = /\.|^\[[0-9a-f:.]+\]$|:\d+$/i
 /** The repo key a key-shaped name stands for, or undefined for a plain name. */
 export function nameKey(name: string): string | undefined {
   if (/^https?:\/\//i.test(name)) return docKey(name)
-  const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(name)
-  if (scp && name.toLowerCase().startsWith('git@')) return docKey(`ssh://${scp[1]}/${scp[2].replace(/^\/+/, '')}`)
+  // An scp-shaped name is key-shaped only with the git user (a@b:c stays plain).
+  if (SCP.test(name) && name.toLowerCase().startsWith('git@')) return docKey(name)
   if (name.includes('~') && !name.includes('/')) {
     const host = name.slice(0, name.indexOf('~'))
     if (HOST_LIKE.test(host)) {
