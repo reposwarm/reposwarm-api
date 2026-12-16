@@ -43,27 +43,37 @@ const CASE_FREE_HOSTS = GIT_HOSTS
  * THE rule for "same repository" wherever docs are shared across names (the
  * wiki): two URLs or key-shaped names stand for one repository only when
  * their docKey is equal. Unlike repoKey (the run guard, wider on purpose):
- * - a non-default port is part of the repo (git.corp:8443 is not git.corp:9443);
+ * - a port other than 22, 80 and 443 is part of the repo (git.corp:8443 is
+ *   not git.corp:9443 or git.corp). 22, 80 and 443 are the default ports of
+ *   ssh, http and https; they are dropped whatever the scheme, so
+ *   http://h:443, https://h:80 and ssh://h:22 are h (the scheme is not part
+ *   of the key either), and the port a doc name writes reads back the same;
  * - path case is kept, except on hosts known to ignore it (GIT_HOSTS), where
  *   only ASCII is lower-cased;
  * - no Unicode case folding or normalization (U+212A KELVIN SIGN is not 'k').
- * Same-repo spellings still meet: scheme (http/https), userinfo, a default
- * port, host case, a trailing '.', "www." on a known host, '%'-escapes,
+ * Same-repo spellings still meet: scheme (http/https/ssh), userinfo, port
+ * 22/80/443, host case, a trailing '.', "www." on a known host, '%'-escapes,
  * repeated or trailing '/', '.git', and the scp form.
  */
 export function docKey(url: string): string {
   try {
     const u = new URL(url)
-    // ssh:// is not a "special" scheme, so the parser keeps its default port.
-    const port = u.protocol === 'ssh:' && u.port === '22' ? '' : u.port
-    return docKeyOf(u.hostname, port, u.pathname)
+    // A non-special scheme (ssh://) leaves the host as typed (%-escaped, no
+    // IDNA); read it as https does, the way nameKey reads a '~' name's host.
+    let hostname = u.hostname
+    try { hostname = new URL(`https://${u.hostname}/`).hostname } catch { /* keep it */ }
+    return docKeyOf(hostname, u.port, u.pathname)
   } catch {
     return docKeyOf('', '', url)
   }
 }
 
-/** docKey from a parsed host name, port ('' for the default) and raw (still encoded) path. */
-function docKeyOf(hostname: string, port: string, rawPath: string): string {
+// Dropped from the key whatever the scheme (see docKey).
+const DEFAULT_PORTS = new Set(['', '22', '80', '443'])
+
+/** docKey from a parsed host name, port (as the URL parser gives it) and raw (still encoded) path. */
+function docKeyOf(hostname: string, rawPort: string, rawPath: string): string {
+  const port = DEFAULT_PORTS.has(rawPort) ? '' : rawPort
   let host = hostname.toLowerCase().replace(/\.$/, ''), path = rawPath
   if (host.startsWith('www.') && GIT_HOSTS.has(host.slice(4))) host = host.slice(4)
   const vs = /^([^.]+)\.visualstudio\.com$/.exec(host)

@@ -68,7 +68,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evidence.js'
-import { withoutUserinfo, docRepoName, docKey, nameKey } from '../../src/utils/repo-key.js'
+import { withoutUserinfo, docRepoName, docKey, nameKey, nameRuleError } from '../../src/utils/repo-key.js'
 import { askModelError } from '../../src/routes/ask.js'
 
 const request = supertest(createApp())
@@ -529,5 +529,69 @@ describe('round 2: should-fix items', () => {
     const res = await request.get('/v1/wiki').set(AUTH)
     expect(res.body.data.repos.map((r: any) => r.name)).toEqual(['https://github.com/victim/x'])
     noPw(res.text)
+  })
+})
+
+// ─── Round 3: the doc name a start writes reads back to the same key ───
+
+describe('round 3: write key and read key agree for every scheme and port', () => {
+  const ROUND_TRIP = [
+    'http://git.corp:443/team/app', 'https://git.corp:80/team/app', 'http://git.corp:8080/team/app', 'https://git.corp:8443/Team/App',
+    'http://git.corp/team/app', 'https://git.corp:443/team/app', 'http://git.corp:80/team/app',
+    'ssh://git@git.corp/team/app', 'ssh://git@git.corp:22/team/app', 'ssh://git@git.corp:2222/team/app', 'ssh://git@git.corp:443/team/app',
+    'ssh://git@bücher.example:2222/t/a', 'https://bücher.example/t/a', 'https://[::1]:8443/t/a', 'http://localhost:3000/o/r',
+  ]
+  it.each(ROUND_TRIP)('%s: nameKey(docRepoName) is its docKey, and the name rule takes the pair', (url) => {
+    expect(nameKey(docRepoName(url))).toBe(docKey(url))
+    expect(nameRuleError(docRepoName(url), url)).toBeUndefined()
+  })
+
+  it.each([['http://h:443/t/a', 'h/t/a'], ['https://h:80/t/a', 'h/t/a'], ['ssh://h:22/t/a', 'h/t/a'], ['http://h:8080/t/a', 'h:8080/t/a'], ['ssh://h:2222/t/a', 'h:2222/t/a']])('docKey(%s) is %s', (url, key) => {
+    expect(docKey(url)).toBe(key)
+  })
+
+  it.each(ROUND_TRIP.filter(u => /^https?:/.test(u)))('a row at %s opens its own new start docs, and a row registered under that doc name is accepted', async (url) => {
+    repo('r', url)
+    doc(docRepoName(url), 'hl_overview', 'OWN NEW DOCS')
+    expect(await content('r')).toBe('OWN NEW DOCS')
+    expect((await request.post('/v1/repos').set(AUTH).send({ name: docRepoName(url), url })).status).toBe(201)
+  })
+})
+
+describe('round 3: tests for the re-test\'s surviving mutants', () => {
+  it('d9: an scp name off the known hosts keeps path case: git@git.corp:Team/App does not join a row of git.corp/team/app', async () => {
+    repo('app', 'https://git.corp/team/app')
+    doc('git@git.corp:Team/App.git', 'hl_overview', 'OTHER')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).not.toContain('app')
+    expect((await request.get('/v1/repos').set(AUTH)).body.data.find((r: any) => r.name === 'app').hasDocs).toBe(false)
+    expect(nameKey('git@git.corp:Team/App.git')).toBe('git.corp/Team/App')
+  })
+
+  it('d9: a registered scp row of its own mixed-case URL shows its docs under itself, not under the other repo', async () => {
+    repo('app', 'https://git.corp/team/app')
+    repo('git@git.corp:Team/App.git', 'https://git.corp/Team/App')
+    doc('git@git.corp:Team/App.git', 'hl_overview', 'OTHER')
+    expect(await content('git@git.corp:Team/App.git')).toBe('OTHER')
+    expect(await content('app')).toBe(404)
+  })
+
+  it.each([
+    ['d19: old visualstudio.com form', 'https://org.visualstudio.com/DefaultCollection/Proj/_git/Repo'],
+    ['d27: dev.azure.com with mixed case', 'https://dev.azure.com/Org/Proj/_git/Repo'],
+  ])('%s: old Azure start docs (lower-case "~" name) still open under the row', async (_l, url) => {
+    repo('azrepo', url)
+    doc('dev.azure.com~org~proj~_git~repo', 'hl_overview', 'AZURE DOCS')
+    expect(await content('azrepo')).toBe('AZURE DOCS')
+  })
+
+  it('d30: ".GIT" on a known host is ".git" (lower-cased, then stripped)', async () => {
+    repo('r', 'https://github.com/o/r')
+    doc('https://github.com/O/R.GIT', 'hl_overview', 'SAME REPO')
+    expect(await content('r')).toBe('SAME REPO')
+    expect(docKey('https://github.com/O/R.GIT')).toBe('github.com/o/r')
+  })
+
+  it('d30: ".GIT" off the known hosts is part of the name', () => {
+    expect(docKey('https://git.corp/t/a.GIT')).toBe('git.corp/t/a.GIT')
   })
 })
