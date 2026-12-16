@@ -62,7 +62,12 @@ function urlPath(url: string): string {
   try { return new URL(url).pathname } catch { return url }
 }
 
-/** unsafeText for a URL: its text before any raw '?' or '#' (the parser turns a raw '\\' into '/'), and its parsed path. */
-export function unsafeUrl(url: string): boolean {
-  return unsafeText(url.split(/[?#]/)[0]) || unsafeText(urlPath(url))
+/**
+ * unsafeText for a URL's path only, never its userinfo (a password may hold
+ * an encoded '#', '%' or '?'). Both the raw text after the host, before any
+ * raw '?' or '#' (the parser turns a raw '\\' into '/'), and the parsed path.
+ */
+export function unsafeUrlPath(url: string): boolean {
+  const raw = url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/)[0]
+  return unsafeText(raw) || unsafeText(urlPath(url))
 }

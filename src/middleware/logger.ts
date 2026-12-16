@@ -28,8 +28,14 @@ function genReqId(_req: unknown, res: { setHeader(name: string, value: string): 
 // The path can hold a percent-encoded URL with a token in its userinfo (a
 // wiki lookup by URL): it is logged decoded and scrubbed when that changes it.
 function logPath(raw: string): string {
+  // Decoded until it stops changing (at most 3 rounds), so a double-encoded token is caught too.
   let decoded = raw
-  try { decoded = decodeURIComponent(raw) } catch { /* keep the raw path */ }
+  for (let i = 0; i < 3; i++) {
+    let next = decoded
+    try { next = decodeURIComponent(decoded) } catch { break }
+    if (next === decoded) break
+    decoded = next
+  }
   const clean = scrub(decoded)
   return clean === decoded ? raw : clean
 }

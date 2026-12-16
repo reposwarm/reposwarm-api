@@ -1749,8 +1749,6 @@ describe('API-12 round 2: starts that would put docs under the wrong key are ref
     ['URL name, %5c', { repo_name: 'https://github.com/o/r%5C..%5Cx' }], ['URL name, %3f', { repo_name: 'https://github.com/o/r%3Fq' }],
     ['URL name, %23', { repo_name: 'https://github.com/o/r%23x' }], ['URL name, %2525', { repo_name: 'https://github.com/o/r%2525' }],
     ['URL name, raw backslash', { repo_name: 'https://github.com/o/r\\x' }],
-    ['repo_url path, %0a', { repo_name: 'plain', repo_url: 'https://github.com/o/r%0Ax' }],
-    ['repo_url path, %3f', { repo_name: 'plain', repo_url: 'https://github.com/o/r%3Fq' }],
   ])('%s: 400, nothing started', async (_l, body) => {
     for (const n of ['a%0Ab', 'a\nb', 'a%00b', 'a\\b', 'a%5Cb', 'a?b', 'a#b', 'a%b', 'a%25b']) registered[n] = 'https://github.com/o/ok'
     const res = await single(body)
@@ -1761,5 +1759,29 @@ describe('API-12 round 2: starts that would put docs under the wrong key are ref
   it('a URL with a raw "?query" or "#frag" is fine: the parser drops them from the path', async () => {
     expect((await single({ repo_name: 'https://github.com/o/q?x=1' })).status).toBe(202)
     expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~o~q')
+  })
+})
+
+describe('API-12 round 3: the start checks only the path that names the docs', () => {
+  it.each(['p%23ss', 'p%25ss', 'p%3Fss'])('a registered URL whose password holds %s starts by name, as on main', async (pw) => {
+    registered['cred'] = `https://user:${pw}@github.com/o/cred`
+    expect((await single({ repo_name: 'cred' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('cred')
+  })
+
+  it('a URL name whose password holds %23 starts; the doc name has no userinfo', async () => {
+    expect((await single({ repo_name: 'https://user:p%23ss@github.com/o/cred2' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~o~cred2')
+  })
+
+  it('a plain name with its own repo_url whose path holds %23 starts: the docs go under the plain name', async () => {
+    expect((await single({ repo_name: 'mine', repo_url: 'https://github.com/o/r%23x' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('mine')
+  })
+
+  it('the 400 names the part that was refused', async () => {
+    expect((await single({ repo_name: 'https://github.com/o/r%3Fq' })).body.error).toMatch(/^the path of the repo_name URL holds/)
+    registered['a?b'] = 'https://github.com/o/ok'
+    expect((await single({ repo_name: 'a?b' })).body.error).toMatch(/^repo_name holds/)
   })
 })

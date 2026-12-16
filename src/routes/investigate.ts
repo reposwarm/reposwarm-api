@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrl } from '../utils/repo-key.js'
+import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -488,11 +488,10 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
 
   // After decoding, a name (or a URL name's path) the worker, the wiki and
   // the CLI can carry: no control character, NUL, '\\', '?', '#' or '%'.
-  if (looksLikeUrl(repo) ? unsafeUrl(repo) : unsafeText(repo)) {
-    return { repo: shown(repo), status: 'rejected', error: 'repo_name holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)' }
-  }
-  if (unsafeUrl(url)) {
-    return { repo: shown(repo), status: 'rejected', error: 'repo_url path holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)' }
+  // The URL's userinfo is not checked, and a plain name's repo_url is not:
+  // the docs go under the plain name.
+  if (looksLikeUrl(repo) ? unsafeUrlPath(repo) : unsafeText(repo)) {
+    return { repo: shown(repo), status: 'rejected', error: `${looksLikeUrl(repo) ? 'the path of the repo_name URL' : 'repo_name'} holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)` }
   }
   // A run started with a URL as its name saves its docs under the URL's repo
   // key ('~' for '/'), not the URL as typed, so the wiki finds them (R5-3).

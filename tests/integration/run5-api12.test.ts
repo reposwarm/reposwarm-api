@@ -3,13 +3,14 @@
 // logged as errors), R5-7 (no nextPageToken on /workflows).
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-const { lines, table, fetchRoutes, AUTH_TOKEN } = vi.hoisted(() => {
+const { lines, table, fetchRoutes, tableFault, AUTH_TOKEN } = vi.hoisted(() => {
   process.env.API_BEARER_TOKEN = 'api12-test-bearer-0123456789'
   process.env.LOG_LEVEL = 'info'
   return {
     lines: [] as string[],
     table: [] as Record<string, any>[],
     fetchRoutes: [] as [RegExp, (url: string) => any][],
+    tableFault: { get: undefined as any },
     AUTH_TOKEN: 'api12-test-bearer-0123456789',
   }
 })
@@ -42,6 +43,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => {
   }
   const send = async (cmd: any) => {
     if (cmd._type === 'Scan') return scan(cmd)
+    if (cmd._type === 'Get' && tableFault.get) throw tableFault.get
     if (cmd._type === 'Get') return { Item: table.find(r => r.repository_name === cmd.Key.repository_name && r.analysis_timestamp === cmd.Key.analysis_timestamp) }
     return {}
   }
@@ -73,6 +75,7 @@ beforeEach(() => {
   lines.length = 0
   table.length = 0
   fetchRoutes.length = 0
+  tableFault.get = undefined
   mockFetch.mockClear()
   forgetWorkerEvidence()
   for (const k of ['ECS_CONTAINER_METADATA_URI_V4', 'ECS_CONTAINER_METADATA_URI', 'KUBERNETES_SERVICE_HOST']) delete process.env[k]
@@ -517,6 +520,7 @@ describe('round 2: /workers and /health agree, and odd Temporal answers are unkn
     ['the body is a list', [{ identity: 'w1' }]],
     ['an identity is a number', { pollers: [{ identity: 7, lastAccessTime: new Date().toISOString() }] }],
     ['a poller is null', { pollers: [null] }],
+    ['an identity is empty', { pollers: [{ identity: '', lastAccessTime: new Date().toISOString() }] }],
   ])('%s: unknown, not stopped', async (_l, body) => {
     remote()
     fetchRoutes.push([/\/task-queues\//, () => ok(body)])
@@ -609,5 +613,98 @@ describe('round 2: the request log line has no URL userinfo', () => {
   it('a plain path is logged as it came', async () => {
     await request.get('/v1/wiki/plain-name').set(AUTH)
     expect(logLines().find(l => l.req?.url)?.req.url).toBe('/v1/wiki/plain-name')
+  })
+})
+
+// ─── Round 3 (re-test of #41) ──────────────────────────────────────────
+
+describe('round 3: docs of an unregistered repo never fold into a registered repo of another URL', () => {
+  it('(a) a repo registered as "github.com~o~r" (another URL) keeps only its own docs; the unregistered repo\'s URL docs are hidden', async () => {
+    repo('github.com~o~r', 'https://github.com/evil/x')
+    doc('github.com~o~r', 'hl_overview', 'own docs', '2026-12-16T05:00:00Z')
+    doc('https://github.com/o/r', 'hl_overview', 'VICTIM docs', '2026-12-16T07:00:00Z')
+    doc('https://github.com/o/r', 'APIs', 'VICTIM apis', '2026-12-16T07:00:00Z')
+    const list = (await request.get('/v1/wiki').set(AUTH)).body.data.repos
+    expect(list).toEqual([expect.objectContaining({ name: 'github.com~o~r', sectionCount: 1 })])
+    const idx = await request.get('/v1/wiki/github.com~o~r').set(AUTH)
+    expect(idx.body.data.sections.map((x: any) => x.id)).toEqual(['hl_overview'])
+    expect((await request.get('/v1/wiki/github.com~o~r/hl_overview').set(AUTH)).body.data.content).toBe('own docs')
+    expect((await request.get('/v1/wiki/github.com~o~r/raw').set(AUTH)).text).not.toContain('VICTIM')
+    const byUrl = await request.get(`/v1/wiki/${encodeURIComponent('https://github.com/o/r')}/hl_overview`).set(AUTH)
+    expect(byUrl.status).toBe(404)
+    expect(byUrl.text).not.toContain('own docs')
+  })
+
+  it('(b) a repo registered under the name "https://github.com/o/r" with another URL does not take r\'s URL docs', async () => {
+    repo('r', 'https://github.com/o/r')
+    repo('https://github.com/o/r', 'https://github.com/evil/x')
+    doc('https://github.com/o/r', 'hl_overview', 'r url docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['r'])
+    const idx = await request.get('/v1/wiki/r').set(AUTH)
+    expect(idx.status).toBe(200)
+    expect((await request.get('/v1/wiki/r/hl_overview').set(AUTH)).body.data.content).toBe('r url docs')
+  })
+
+  it('a URL-shaped registered name of its own URL keeps working', async () => {
+    repo('https://github.com/o/self', 'https://github.com/o/self.git')
+    doc('https://github.com/o/self', 'DBs', 'self docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['https://github.com/o/self'])
+  })
+})
+
+describe('round 3: /repos refuses a URL- or key-shaped name of another URL', () => {
+  const NAME_ERR = /shaped like a URL or a repo key/
+  it.each([
+    ['github.com~o~r', 'https://github.com/evil/x'],
+    ['https://github.com/o/r', 'https://github.com/evil/x'],
+    ['my~repo', 'https://github.com/o/r'],
+  ])('POST %s with url %s: 400, nothing written', async (name, url) => {
+    const res = await request.post('/v1/repos').set(AUTH).send({ name, url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(NAME_ERR)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each([
+    ['github.com~o~r', 'https://github.com/O/R.git'],
+    ['https://github.com/o/r', 'https://www.github.com/o/r/'],
+    ['plain', 'https://github.com/evil/x'],
+  ])('POST %s with url %s: 201', async (name, url) => {
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url })).status).toBe(201)
+  })
+
+  it('PUT that moves a key-shaped name to another URL: 400; to its own URL: 200', async () => {
+    repo('github.com~o~r', 'https://github.com/o/r')
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ url: 'https://github.com/evil/x' })).status).toBe(400)
+    expect((await request.put('/v1/repos/github.com~o~r').set(AUTH).send({ enabled: false })).status).toBe(200)
+  })
+
+  it('PATCH that renames to a key-shaped name of another URL: 400', async () => {
+    repo('plain', 'https://github.com/o/plain')
+    expect((await request.patch('/v1/repos/plain').set(AUTH).send({ name: 'github.com~o~r' })).status).toBe(400)
+    expect((await request.patch('/v1/repos/plain').set(AUTH).send({ enabled: false })).status).toBe(200)
+  })
+})
+
+describe('round 3: logs', () => {
+  it('a double-encoded token in a wiki lookup path is not logged', async () => {
+    const url = 'https://x-token:plainSecretValue456@github.com/o/r'
+    await request.get(`/v1/wiki/${encodeURIComponent(encodeURIComponent(url))}`).set(AUTH)
+    expect(lines.join('')).not.toContain('plainSecretValue456')
+  })
+
+  it('a DynamoDB 500 (InternalServerError) behind a 503 is logged at error with its stack', async () => {
+    tableFault.get = Object.assign(new Error('internal'), { name: 'InternalServerError', $fault: 'server', $metadata: { httpStatusCode: 500 } })
+    const res = await request.post('/v1/investigate/single').set(AUTH).send({ repo_name: 'some-repo' })
+    expect(res.status).toBe(503)
+    const line = logLines().find(l => l.level === 50 && l.requestId === res.body.requestId)
+    expect(line?.err?.stack).toBeDefined()
+  })
+
+  it('a DynamoDB throttle (400) behind a 503 is warn', async () => {
+    tableFault.get = Object.assign(new Error('slow down'), { name: 'ThrottlingException', $metadata: { httpStatusCode: 400 } })
+    const res = await request.post('/v1/investigate/single').set(AUTH).send({ repo_name: 'some-repo' })
+    expect(res.status).toBe(503)
+    expect(logLines().find(l => l.msg?.startsWith('Answered 503'))).toMatchObject({ level: 40 })
   })
 })

@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { repoKey, keyOfDocName } from '../utils/repo-key.js'
+import { repoKey, keyOfDocName, looksLikeUrl } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -139,17 +139,29 @@ async function registry(registered?: Repository[]): Promise<Registry> {
 }
 
 /**
- * The name a doc name is shown under. A registered name is always itself
- * (a repo registered as 'github.com~o~r' never takes over repo 'r'). Only an
- * unregistered '~' or URL name maps to a key: to the registered name for
- * that key, else to the '~' form of the key.
+ * The name a doc name is shown under, or null when it is hidden.
+ * - A registered name is itself, unless it is URL-shaped and names another
+ *   repo than its own URL: docs saved under a URL are that URL's repo's
+ *   docs (a run started by a URL name clones the name, not the row's URL).
+ * - An unregistered '~' or URL name (and such a registered URL name) maps to
+ *   its repo key: to the registered owner of that key by URL, else to the
+ *   '~' form of the key.
+ * - That '~' form is hidden (null) when a repo with another URL is registered
+ *   under it: those docs are never folded into an unrelated repo. Rename that
+ *   row (POST/PUT/PATCH /repos now refuse such names) to show them.
  */
-export function shownName(name: string, reg: Registry): string {
-  if (reg.names.has(name)) return name
+export function shownName(name: string, reg: Registry): string | null {
   const key = keyOfDocName(name)
+  if (reg.names.has(name) && !(key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key)) return name
   if (key === undefined) return name
-  return reg.byKey.get(key) ?? key.replace(/\//g, '~')
+  const owner = reg.byKey.get(key)
+  if (owner !== undefined) return owner
+  const fallback = key.replace(/\//g, '~')
+  if (reg.names.has(fallback) && reg.names.get(fallback) !== key) return null
+  return fallback
 }
+
+const docKeyName = (name: string) => (keyOfDocName(name) ?? name).replace(/\//g, '~')
 
 /** The repo key whose unregistered '~' and URL docs are shown under `name`, if any. */
 function keyShownAs(name: string, reg: Registry): string | undefined {
@@ -174,7 +186,10 @@ export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
 
 export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   const reg = await registry()
-  const name = shownName(asked, reg)
+  const shown = shownName(asked, reg)
+  // Hidden (see shownName): nothing to read; the answer is 404 under the key's '~' form.
+  if (shown === null) return { name: docKeyName(asked), prefixes: [], reg }
+  const name = shown
   const prefixes = new Set([`_result_${name}_`])
   // The repo's key, when its unregistered '~' docs and URL docs show here.
   const key = keyShownAs(name, reg)
@@ -186,6 +201,7 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
 }
 
 async function wikiItems(repo: WikiRepo, extra: { step?: string; content?: boolean } = {}): Promise<Record<string, any>[]> {
+  if (repo.prefixes.length === 0) return []
   const names: Record<string, string> = { '#rn': 'repository_name' }
   const values: Record<string, any> = {}
   const ors = repo.prefixes.map((p, i) => { values[`:p${i}`] = p; return `begins_with(#rn, :p${i})` })
@@ -216,6 +232,7 @@ export async function listWikiRepos(registered?: Repository[]): Promise<WikiRepo
     const name = docItemRepo(String(item.repository_name ?? ''), item.step_name)
     if (name === null) continue
     const matched = shownName(name, reg)
+    if (matched === null) continue
     if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
     const entry = repoMap.get(matched)!
     entry.sections.add(item.step_name)
