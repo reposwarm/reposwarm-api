@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express'
 import { logger } from '../middleware/logger.js'
-import { logError } from '../middleware/error-handler.js'
+import { logError, requestIdOf, scrub } from '../middleware/error-handler.js'
 import { infer } from '../utils/inference.js'
 import { readFileSync, existsSync } from 'fs'
 import { join, dirname } from 'path'
@@ -199,11 +199,14 @@ router.post('/ask/arch', async (req: Request, res: Response) => {
 
     if (!response.ok) {
       const detail = await response.text().catch(() => '')
-      const requestId = logError(req, new Error(`askbox returned ${response.status}`, { cause: detail }), 'Arch ask rejected')
-      // The askbox answers 400 only for a model it does not run: the caller's to fix.
+      // The askbox answers 400 only for a model it does not run: the caller's
+      // to fix, so one warn line (no stack), not a server error.
       if (response.status === 400 && body.model !== undefined) {
+        const requestId = requestIdOf(req)
+        logger.warn({ requestId, status: 400, askboxStatus: response.status, cause: scrub(detail, req).slice(0, 300) }, 'Arch ask refused: the askbox does not run the model asked for')
         return res.status(400).json({ data: { success: false, error: 'the askbox does not run this model; use a model alias (sonnet, opus, haiku, ...) or an ID it allows', requestId } })
       }
+      const requestId = logError(req, new Error(`askbox returned ${response.status}`, { cause: detail }), 'Arch ask rejected')
       return res.json({ data: { success: false, error: `askbox returned ${response.status}`, requestId } })
     }
 
