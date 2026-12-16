@@ -535,18 +535,26 @@ export async function leaseRun(key: string): Promise<LeaseRun | undefined> {
 const SETUP_ERRORS = new Set(['ValidationException', 'AccessDeniedException', 'ResourceNotFoundException'])
 const TRANSIENT_ERRORS = new Set([
   'ThrottlingException', 'ProvisionedThroughputExceededException', 'RequestLimitExceeded', 'LimitExceededException',
-  'InternalServerError', 'ServiceUnavailable', 'TransactionConflictException', 'TimeoutError', 'RequestTimeout',
+  'InternalServerError', 'ServiceUnavailable', 'ServiceUnavailableException', 'TransactionConflictException',
+  'TimeoutError', 'RequestTimeout', 'RequestTimeoutException',
+  // Short-lived credentials that ran out before the SDK refreshed them.
+  'ExpiredTokenException', 'ExpiredToken',
 ])
+// Credentials the table does not accept at all: a setup problem, but not one
+// the lease fallback is for (every other table use fails too): 502.
+const REFUSED_ERRORS = new Set(['UnrecognizedClientException', 'InvalidSignatureException', 'MissingAuthenticationTokenException', 'IncompleteSignatureException'])
 const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH'])
 
 /**
  * 'setup': the table or role cannot do this at all (wrong key schema, no
- * permission, no table); retrying will not help. 'transient': slow, busy,
+ * permission, no table); retrying will not help. 'refused': the credentials
+ * are not accepted at all. 'transient': slow, busy,
  * failing or unreachable; retrying may. 'other': anything else.
  */
-export function tableErrorKind(err: any): 'setup' | 'transient' | 'other' {
+export function tableErrorKind(err: any): 'setup' | 'refused' | 'transient' | 'other' {
   const name = String(err?.name ?? '')
   if (SETUP_ERRORS.has(name)) return 'setup'
+  if (REFUSED_ERRORS.has(name)) return 'refused'
   const http = Number(err?.$metadata?.httpStatusCode)
   if (TRANSIENT_ERRORS.has(name) || http >= 500 || err?.$fault === 'server' || err?.$retryable) return 'transient'
   if (NETWORK_CODES.has(String(err?.code ?? err?.cause?.code ?? ''))) return 'transient'

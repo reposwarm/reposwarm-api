@@ -62,7 +62,7 @@ npm start       # Production
 
 ## One run per repository
 
-`POST /investigate/single` (and `/investigate/daily` with `repos`) starts at most one open run per repository, also with several API processes. Every run keeps its own workflow id, `investigate-single-<name>-<unix seconds>`, as before.
+`POST /investigate/single` (and `/investigate/daily` with `repos`) starts at most one open run per repository, also with several API processes (see **Limits** below). Every run keeps its own workflow id, `investigate-single-<name>-<unix seconds>`, as before.
 
 - The repository is keyed by its URL: lower-case host and path, with no scheme, user, port, query, `.git`, or repeated or trailing `/`, and no leading `www.` on known git hosts. `<org>.visualstudio.com[/DefaultCollection]/<project>` keys as `dev.azure.com/<org>/<project>`. So `is-odd`, `https://github.com/o/is-odd.git` and `https://www.github.com/O/Is-Odd/` are one repository.
 - If an open run of the repository exists (started by any name, by an older API, or as a daily batch child), the answer is `409 { error, workflowId, runId }`, naming the oldest open run. `workflowId` is the field the CLI reads.
@@ -72,17 +72,28 @@ npm start       # Production
 
 How it holds, with one API process or several (tasks or pods sharing one table and one Temporal):
 
-- **One start of a repository at a time.** In each process, starts of one repository wait behind a lock. Across processes they wait behind a short **lease**: one item per repository in the DynamoDB table the API already uses (`repository_name = _lease_<repo key>`, `analysis_timestamp = -1`, so repo, wiki and prompt reads never see it), taken with a conditional write. A lease ends when its start is done, or by itself after 60 s if its holder died. A start that waits more than 30 s answers `503` ("Another start of this repository is still in progress; nothing was started").
+- **One start of a repository at a time.** In each process, starts of one repository wait behind a lock. Across processes they wait behind a short **lease**: one item per repository in the DynamoDB table the API already uses (`repository_name = _lease_<repo key>`, `analysis_timestamp = -1`, so repo, wiki and prompt reads never see it), taken with a conditional write. A lease ends when its start is done, or by itself after 60 s if its holder died. A start that waits more than `START_WAIT_MS` (default 30000) answers `503` ("Another start of this repository is still in progress; nothing was started").
 - **The last run is remembered until it closes.** The process, and the lease item, keep the run each start made. The next start asks Temporal (describe, no lag) whether it is still open. It is dropped only when Temporal says the run is closed or gone, never by age, so any list lag is covered. The process keeps at most 10,000 repositories (oldest dropped first).
 - **The look.** The API lists open runs (visibility query `WorkflowType='…' AND ExecutionStatus='Running'`, plus `'Paused'` where the server has it) and reads each run's start input from its history, 20 at a time, cached per run. Before a 409 it asks Temporal about the matched run, so a run that just closed but is still in the list does not block the start.
-- **The second look.** After a start it looks again. If an older run of the repository is open (one the worker or another client started), it ends its own new run and answers 409 naming the older one.
-- **The table is slow or down.** Each lease call is bounded like the other table reads: a start answers `503` "The repository table (DynamoDB) did not answer; nothing was started". A lease taken by a call that timed out ends by itself after 60 s.
+- **The second look.** After a start it looks again (running runs only). If an older run of the repository is open (one the worker or another client started), it ends its own new run and answers 409 naming the older one. Runs are ordered by Temporal's start time, not a copy's clock. If the second look fails (Temporal down or rate limited, the table), the run has started: the answer is `202` naming it.
+- **A run that could not be recorded.** If the lease write that records the run fails twice (hung, throttled, failing), the lease is not ended early. It runs out by itself after 60 s, and meanwhile another copy waits (then 503) instead of starting.
+- **A start that outlived its lease.** If another copy took the lease while this start was in flight, the start reads the run that copy recorded and the second look keeps the older run. If that read fails, the start ends its own run and answers `503` ("…this run was stopped to avoid a duplicate. Try again.").
+- **A lease take that timed out** but lands later is ended at once, so it does not hold the repository for 60 s.
+- **The table is slow, busy or down.** Each table call in a start is bounded by `TEMPORAL_TIMEOUT_MS`. A hang, throttling, a 5xx, a network error or expired short-lived credentials answer `503` "The repository table (DynamoDB) is not available right now (slow, busy or unreachable); nothing was started. Try again." A lease taken by a call that timed out ends by itself after 60 s.
+- **A table that cannot hold the lease.** If the table refuses the lease for a setup reason (`ValidationException`, e.g. a table keyed on `pk`; `AccessDeniedException`, a role without `dynamodb:UpdateItem`; `ResourceNotFoundException`), starts fall back to this process's guard only (the lock and the memory), so they keep working. One run per repository then holds per API copy only. The API logs one warning (at most once per 10 minutes), shows `"startLease": { "usable": false, "reason": "…" }` under `dynamodb` on `GET /health`, and tries the lease again after 10 minutes. A transient error never falls back. Credentials the table does not accept at all (`UnrecognizedClientException`), and other table reads in a start that are refused (e.g. the repo lookup by name), answer `502` "The repository table (DynamoDB) refused the API's request; nothing was started. Check DYNAMODB_TABLE and the API role."
 
-The lease needs the API to have `dynamodb:UpdateItem` on its table. The reposwarm-deploy-templates (`aws-ecs`, `aws-eks`, `docker-compose-prod`) already grant it. With helm, the API uses the credentials you give it.
+Which deploy templates allow the lease (reposwarm-deploy-templates main): `terraform/aws-ecs` and `terraform/docker-compose-prod` (a table keyed on `repository_name` + `analysis_timestamp`, and `dynamodb:UpdateItem` for the API role). Not `terraform/aws-eks`, `cloudformation/ecs-stack.yaml` or `sam/template.yaml`: their table is keyed on `pk`, so those installs use the fallback. With helm, it depends on the table and credentials you give it. The local table the API creates itself (`DYNAMODB_ENDPOINT`) has the right keys.
+
+**Limits.** One run per repository is not guaranteed in these cases:
+
+- A run started outside this API (the worker's batch children, an old API, the Temporal CLI) is seen only through Temporal's visibility list, so it can race a start within the list lag.
+- A start that outlives its 60 s lease (a stall of about 50 s or more, or API copies whose clocks differ by more than that) can race another copy's start. One order of that race is caught; the other can leave two runs. Keep copies' clocks in sync (NTP).
+- After a run could not be recorded in its lease, another copy is held off for up to 60 s. If Temporal's list lags longer than that, a later start can miss the run.
+- An install whose table cannot hold the lease (see above) is guarded per API copy only.
 
 ### When Temporal is slow or down
 
-Every Temporal call (HTTP and gRPC), and every repository-table read a start makes, is given up after `TEMPORAL_TIMEOUT_MS` (default 10000). A start therefore always answers. A refused, hung, timed-out or 5xx Temporal before the start answers `503` with a plain message and starts nothing (a hung table read answers 503 "The repository table (DynamoDB) did not answer; nothing was started"):
+Every Temporal call (HTTP and gRPC), and every repository-table read a start makes, is given up after `TEMPORAL_TIMEOUT_MS` (default 10000). A start therefore always answers. A refused, hung, timed-out or 5xx Temporal before the start answers `503` with a plain message and starts nothing (a hung, throttled or failing table read answers 503 "The repository table (DynamoDB) is not available right now…; nothing was started"):
 
 ```json
 { "error": "The workflow service (Temporal) did not answer; nothing was started. Try again.", "requestId": "…" }
@@ -91,6 +102,12 @@ Every Temporal call (HTTP and gRPC), and every repository-table read a start mak
 If the start call itself fails with a deadline or a dropped connection, the run may still have landed, and the answer says so: `503` "…did not answer in time; the run may have started. Check the workflow list before you try again." After any failed start call (except "already started") the process remembers the id, so its next start of the repository asks Temporal about it, finds the run if it landed, and forgets it if not.
 
 If Temporal fails after a start went through (in the second look), the answer is still `202` naming the run: it did start, and the process remembers it. Only the second look is skipped.
+
+Temporal's rate limit (HTTP `429`, e.g. `namespace rate limit exceeded`) answers `503` with `Retry-After: 2`: "The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds." On read routes the 503 texts say only that Temporal did not answer or is busy.
+
+A start makes 3 list calls: running and paused runs before the start, running runs only after it. A server without workflow pause (Temporal 1.29.7) answers `400` to the paused list; after that the API skips it for 10 minutes. Lists send `pageSize` (the name Temporal's HTTP API takes), so `GET /workflows?pageSize=N` asks Temporal for N rows.
+
+`POST /workflows/:id/terminate` of a closed workflow answers `409` with or without `runId`.
 
 The gRPC start carries a deadline of `TEMPORAL_TIMEOUT_MS`, so Temporal drops a start it has not taken in by then, rather than letting it land after the next start looked.
 

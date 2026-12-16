@@ -58,7 +58,7 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     // Lease writes: 'hang' never answers.
     leaseFault: undefined as undefined | 'hang',
     // A fault on one lease step: 'hang', or a DynamoDB error kind (see tableError).
-    leaseStepFaults: {} as Partial<Record<'take' | 'renew' | 'record' | 'end', string>>,
+    leaseStepFaults: {} as Partial<Record<'take' | 'renew' | 'record' | 'end' | 'read', string>>,
   },
 }))
 
@@ -170,6 +170,10 @@ function tableError(kind: string): Error {
     case 'schema': return e('ValidationException', 400, { $fault: 'client' })
     case 'denied': return e('AccessDeniedException', 400, { $fault: 'client' })
     case 'notable': return e('ResourceNotFoundException', 400, { $fault: 'client' })
+    case 'expired': return e('ExpiredTokenException', 400, { $fault: 'client' })
+    case 'reqtimeout': return e('RequestTimeoutException', 400, { $fault: 'client' })
+    case 'svc503': return e('ServiceUnavailableException', 503, { $fault: 'server' })
+    case 'badkeys': return e('UnrecognizedClientException', 400, { $fault: 'client' })
     default: throw new Error(`no such table error: ${kind}`)
   }
 }
@@ -185,7 +189,8 @@ async function leaseUpdate(cmd: any): Promise<any> {
   if (temporal.leaseFault === 'hang') return new Promise(() => {})
   const fault = temporal.leaseStepFaults[leaseStep(cmd)]
   if (fault === 'hang') return new Promise(() => {})
-  if (fault) throw tableError(fault)
+  if (fault === 'slow') await new Promise(r => setTimeout(r, 400)) // past TEMPORAL_TIMEOUT_MS, then it lands
+  else if (fault) throw tableError(fault)
   await new Promise(r => setTimeout(r, 1)) // one table call: let other requests interleave
   const id = cmd.Key.repository_name
   const cur = temporal.leases.get(id)
@@ -260,7 +265,12 @@ beforeEach(() => {
   temporal.startGate = undefined
   mockSend.mockImplementation(async (cmd: any) => {
     if (cmd._type === 'Update' && String(cmd.Key?.repository_name).startsWith('_lease_')) return leaseUpdate(cmd)
-    if (cmd._type === 'Get' && String(cmd.Key?.repository_name).startsWith('_lease_')) return { Item: temporal.leases.get(cmd.Key.repository_name) }
+    if (cmd._type === 'Get' && String(cmd.Key?.repository_name).startsWith('_lease_')) {
+      const f = temporal.leaseStepFaults.read
+      if (f === 'hang') return new Promise(() => {})
+      if (f) throw tableError(f)
+      return { Item: temporal.leases.get(cmd.Key.repository_name) }
+    }
     if (cmd._type === 'Get') { const n = cmd.Key.repository_name; return registered[n] ? { Item: { repository_name: n, analysis_timestamp: 0, url: registered[n] } } : {} }
     if (cmd._type === 'Scan') return { Items: Object.entries(registered).map(([n, url]) => ({ repository_name: n, analysis_timestamp: 0, url })) }
     return {}
@@ -1301,5 +1311,47 @@ describe('R4-2: page size is sent as pageSize', () => {
     expect(urls.some(u => /\/workflows\?pageSize=3$/.test(u))).toBe(true)
     for (const u of urls.filter(u => /\/workflows\?query=/.test(u))) expect(u).toMatch(/&pageSize=1000/)
     for (const u of urls) expect(u).not.toMatch(/maximumPageSize/)
+  })
+})
+
+describe('second blind pass of #39 (lease read fails after a takeover, slow take, more table errors)', () => {
+  it.each(['throttle', 'hang'])('a start outlives its lease, the other copy starts, and reading its run fails (%s): ours is ended, 503, one run', async (fault) => {
+    const other = await copyOf()
+    temporal.lagMs = 600_000
+    let open!: () => void
+    temporal.startGate = new Promise<void>(r => { open = r })
+    const a = startOn(request, { repo_name: 'is-odd' }).then(r => r)
+    while (temporal.leaseCalls < 2) await new Promise(r => setTimeout(r, 5))
+    await new Promise(r => setTimeout(r, 20))
+    at('2026-12-15T10:01:01Z')
+    const b = await startOn(other, { repo_name: 'x', repo_url: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(202)
+    temporal.leaseStepFaults = { read: fault }
+    open()
+    const ra = await a
+    expect(ra.status).toBe(503)
+    expect(ra.body.error).toBe('Another start of this repository took over while this one was in flight, and the repository table (DynamoDB) did not answer; this run was stopped to avoid a duplicate. Try again.')
+    expect(openRuns()).toHaveLength(1)
+    expect(openRuns()[0].id).toBe(b.body.data.workflowId)
+  })
+
+  it('a take that lands after its timeout is ended: the repo is not blocked for 60 s', async () => {
+    temporal.leaseStepFaults = { take: 'slow' }
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(503)
+    temporal.leaseStepFaults = {}
+    await new Promise(r => setTimeout(r, 200)) // the late take lands, then is ended
+    expect(temporal.leases.get('_lease_github.com/o/is-odd')?.expires_at).toBe(0)
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+  })
+
+  it.each([['expired', 503], ['reqtimeout', 503], ['svc503', 503], ['badkeys', 502]])('%s on the take: %i, nothing started, no fallback', async (kind, status) => {
+    temporal.leaseStepFaults = { take: kind }
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(status)
+    expect(res.text).not.toMatch(/arn:aws|123456789012/)
+    expect(temporal.starts).toHaveLength(0)
+    temporal.leaseStepFaults = {}
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    expect(temporal.leases.get('_lease_github.com/o/is-odd')).toBeDefined() // the lease is still used
   })
 })

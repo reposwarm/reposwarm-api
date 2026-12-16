@@ -157,6 +157,7 @@ async function table<T>(call: Promise<T>, onSetup?: (err: unknown) => T): Promis
     const kind = dynamodb.tableErrorKind(err)
     if (kind === 'transient') throw new TableUnavailable(err)
     if (kind === 'setup') { if (onSetup) return onSetup(err); throw new TableRefused(err) }
+    if (kind === 'refused') throw new TableRefused(err)
     throw err
   }
 }
@@ -281,6 +282,8 @@ interface Guard {
   hold(run?: dynamodb.LeaseRun): Promise<boolean>
   /** Set when our run could not be recorded: the lease is then left to run out, not ended. */
   keep?: boolean
+  /** Set when another copy took our lease during our start and its run could not be read. */
+  blind?: boolean
 }
 
 // A table that cannot hold the lease at all (keyed differently, a role
@@ -319,7 +322,15 @@ async function withLease<T>(key: string, fn: (guard: Guard) => Promise<T>): Prom
   // time, which every copy shares.
   const until = performance.now() + LOCK_WAIT_MS
   let took: { run?: dynamodb.LeaseRun } | false | 'refused'
-  while (!(took = await table<{ run?: dynamodb.LeaseRun } | false | 'refused'>(dynamodb.takeLease(key, holder, LEASE_MS), err => (leaseRefused(err), 'refused')))) {
+  const take = () => {
+    const call = dynamodb.takeLease(key, holder, LEASE_MS)
+    return table<{ run?: dynamodb.LeaseRun } | false | 'refused'>(call, err => (leaseRefused(err), 'refused')).catch(err => {
+      // Timed out: the write may still land and hold the repo for LEASE_MS. End it if it does.
+      if (err instanceof TableUnavailable) void call.then(async got => { if (got) await dynamodb.endLease(key, holder) }).catch(() => {})
+      throw err
+    })
+  }
+  while (!(took = await take())) {
     if (performance.now() >= until) throw new StartBusy()
     await new Promise(r => setTimeout(r, 50 + Math.random() * 150))
   }
@@ -372,7 +383,13 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
         // whose clock is far ahead) and another copy took it: its run, if it
         // made one, is in the item now. The second look weighs it against ours.
         logger.warn({ workflowId, key }, 'A start outlived its lease; checking the run another copy recorded')
-        guard.run = await table(dynamodb.leaseRun(key)).catch(() => undefined)
+        try {
+          guard.run = await table(dynamodb.leaseRun(key))
+        } catch (err) {
+          // We cannot see whether that copy started a run: our run must not stay (see afterStart).
+          logger.warn({ err, workflowId, key }, 'Could not read the run of the copy that took over the lease')
+          guard.blind = true
+        }
         return
       } catch (err) {
         logger.warn({ err, workflowId, attempt }, 'Could not record a run in its start lease')
@@ -488,7 +505,7 @@ async function guardedStart(repo: string, key: string, guard: Guard, workflowInp
   // from this API; the second look is for a run the worker or another
   // client started.
   // The second look skips the paused list: a run paused now was open, and listed, at the first look.
-  const winner = await afterStart(key, workflowId, runId, () => openSingleRuns(key, guard, false))
+  const winner = await afterStart(key, guard, workflowId, runId, () => openSingleRuns(key, guard, false))
   if (winner) return runningAnswer(repo, winner)
   return { repo: shown(repo), status: 'started', workflowId, runId }
 }
@@ -499,7 +516,14 @@ async function guardedStart(repo: string, key: string, guard: Guard, workflowInp
  * the answer is still "started", naming it; only the tie-break is skipped.
  * The one error kept: a duplicate we could not end (two runs open).
  */
-async function afterStart(key: string, workflowId: string, runId: string, look: () => Promise<temporal.OpenRun[]>): Promise<temporal.OpenRun | undefined> {
+async function afterStart(key: string, guard: Guard, workflowId: string, runId: string, look: () => Promise<temporal.OpenRun[]>): Promise<temporal.OpenRun | undefined> {
+  // Another copy took our lease while our start was in flight, and the table
+  // will not say what it started: ours could be a second run. End it, and say
+  // so; no run is better than two (the caller tries again).
+  if (guard.blind) {
+    await endOurs(workflowId, runId, 'Duplicate risk: another API copy took over the start lease and its run could not be read')
+    throw new StartAbandoned()
+  }
   try {
     const mine = await temporal.describeRun(workflowId, runId)
     remember(key, { workflowId, runId, startTime: mine.startTime })
@@ -508,6 +532,29 @@ async function afterStart(key: string, workflowId: string, runId: string, look: 
     if (err?.duplicateLeft) throw err
     logger.warn({ workflowId, runId, err }, 'The second look after a start failed; the run is kept, the tie-break was skipped')
     return undefined
+  }
+}
+
+/** Our start ended itself because it could not rule out a duplicate: 503, try again. */
+export class StartAbandoned extends PublicError {
+  status = 503
+  constructor() { super('Another start of this repository took over while this one was in flight, and the repository table (DynamoDB) did not answer; this run was stopped to avoid a duplicate. Try again.') }
+}
+
+/** Terminate our own new run (three tries); if that fails, two runs may be open: the error says so. */
+async function endOurs(workflowId: string, runId: string, reason: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await temporal.terminateWorkflow(workflowId, reason, runId)
+      return
+    } catch (err) {
+      if (err instanceof temporal.RunClosed || err instanceof temporal.WorkflowNotFound) return
+      if (attempt >= 3) {
+        logger.error({ workflowId, runId }, 'Could not end a possible duplicate run')
+        throw Object.assign(err as object, { duplicateLeft: true })
+      }
+      await new Promise(r => setTimeout(r, 200 * attempt))
+    }
   }
 }
 
@@ -690,7 +737,7 @@ router.post('/investigate/daily', async (req, res) => {
       if (!alreadyStarted(err)) throw err
       return running({ workflowId })
     }
-    const winner = await afterStart(BATCH_KEY, workflowId, runId, () => openBatchRuns(guard, false))
+    const winner = await afterStart(BATCH_KEY, guard, workflowId, runId, () => openBatchRuns(guard, false))
     if (winner) return running(winner)
     return { status: 202, body: { data: {
       workflowId,
