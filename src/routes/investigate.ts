@@ -8,6 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
+import { repoKey, looksLikeUrl, docRepoName } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -80,38 +81,7 @@ function modelOverride(asked: unknown, warnings: string[]): string | undefined {
 
 interface RunOptions { model?: string; maxTokens?: number; force: boolean }
 
-// Hosts where a leading "www." names the same repository.
-const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'dev.azure.com'])
-
-/**
- * One key per repository, whatever it was called: host and path, lower case,
- * NFC, with no scheme, user, port, query, repeated or trailing '/', '.git', or
- * a leading "www." on a known git host. Lower-casing the path and dropping the
- * port can join two repos that differ only that way; that costs a wrong 409,
- * never a second run.
- */
-export function repoKey(url: string): string {
-  let host = '', path = url
-  try {
-    const u = new URL(url)
-    host = u.hostname.toLowerCase().replace(/\.$/, '')
-    path = u.pathname
-  } catch { /* keep the raw text */ }
-  if (host.startsWith('www.') && GIT_HOSTS.has(host.slice(4))) host = host.slice(4)
-  // Azure DevOps' old host form: <org>.visualstudio.com[/DefaultCollection]/<path>
-  // is dev.azure.com/<org>/<path>.
-  const vs = /^([^.]+)\.visualstudio\.com$/.exec(host)
-  if (vs) { host = 'dev.azure.com'; path = `/${vs[1]}${path.replace(/^\/+defaultcollection(?=\/|$)/i, '')}` }
-  path = decodeURIComponentSafe(path).normalize('NFC').toLowerCase()
-    .replace(/\/+/g, '/').replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/+$/, '')
-  return `${host}${path}`
-}
-
-function decodeURIComponentSafe(s: string): string {
-  try { return decodeURIComponent(s) } catch { return s }
-}
-
-const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
+export { repoKey }
 
 // The repo a run belongs to, from the repo_url it was started with. Runs
 // without one (none we start) fall back to the name in their input or id:
@@ -520,7 +490,9 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // config_overrides { claude_model, max_tokens, temperature, sleep_hours,
   // chunk_size, force_section }. No override: the worker uses its own
   // configured model (ANTHROPIC_MODEL) and max tokens.
-  const workflowInput: Record<string, unknown> = { repo_name: repo, repo_url: url, force: opts.force }
+  // A run started with a URL as its name saves its docs under the URL's repo
+  // key ('~' for '/'), not the URL as typed, so the wiki finds them (R5-3).
+  const workflowInput: Record<string, unknown> = { repo_name: looksLikeUrl(repo) ? docRepoName(repo) : repo, repo_url: url, force: opts.force }
   const overrides: Record<string, unknown> = {}
   if (opts.model) overrides.claude_model = opts.model
   if (opts.maxTokens !== undefined) overrides.max_tokens = opts.maxTokens

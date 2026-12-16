@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
+import { repoKey, keyOfDocName } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -105,31 +106,95 @@ function mapRepo(item: Record<string, any>): Repository {
 }
 
 // === Wiki ===
+// Docs are items `_result_<repo>_<step>_<commit>_v<n>` (or `..._<step>_result_<id>`)
+// with a step_name. <repo> is the name the run was started with: a registered
+// name, a '~' doc name (a URL-started run, see docRepoName), or a full URL
+// (URL-started runs before that). Each item is shown under one repo: its
+// registered name when a registered repo has the same repo key, else its own.
 
-export async function listWikiRepos(knownRepos?: string[]): Promise<WikiRepoSummary[]> {
+/** The repo name inside a doc key, or null when it cannot be read or is internal ('_' first). */
+export function docItemRepo(fullKey: string, step: unknown): string | null {
+  if (typeof step !== 'string' || !step || !fullKey.startsWith('_result_')) return null
+  const at = fullKey.lastIndexOf(`_${step}_`)
+  if (at <= '_result_'.length) return null
+  const name = fullKey.slice('_result_'.length, at)
+  return name.startsWith('_') ? null : name
+}
+
+/** Registered repo key -> registered name (the first name, in name order, when two share a key). */
+async function registeredByKey(registered?: Repository[]): Promise<Map<string, string>> {
+  const byKey = new Map<string, string>()
+  for (const r of [...(registered ?? await listRepos())].sort((x, y) => x.name.localeCompare(y.name))) {
+    if (r.url && !byKey.has(repoKey(r.url))) byKey.set(repoKey(r.url), r.name)
+  }
+  return byKey
+}
+
+function shownName(name: string, byKey: Map<string, string>): string {
+  const key = keyOfDocName(name)
+  if (key === undefined) return name
+  return byKey.get(key) ?? key.replace(/\//g, '~')
+}
+
+// A repo name the wiki takes: not internal ('_' first), no control characters, not too long.
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const BAD_WIKI_NAME = /[\u0000-\u001f\u007f]/
+export function wikiNameOk(name: string): boolean {
+  return !!name && !name.startsWith('_') && name !== '.' && name !== '..' &&
+    Buffer.byteLength(name, 'utf8') <= 1100 && !BAD_WIKI_NAME.test(name)
+}
+
+/** What one wiki request reads: the name its docs are shown under, and the key prefixes to scan. */
+export interface WikiRepo { name: string; prefixes: string[]; byKey: Map<string, string> }
+
+export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
+  const byKey = await registeredByKey()
+  const name = shownName(asked, byKey)
+  const prefixes = new Set([`_result_${asked}_`, `_result_${name}_`])
+  // The repo's key, when it has one: its '~' docs, and docs saved under a URL.
+  let key = keyOfDocName(name)
+  if (key === undefined) for (const [k, n] of byKey) if (n === name) { key = k; break }
+  if (key !== undefined) {
+    prefixes.add(`_result_${key.replace(/\//g, '~')}_`)
+    prefixes.add('_result_http') // docs saved under the URL (http://, https://), before R5-3
+  }
+  return { name, prefixes: [...prefixes], byKey }
+}
+
+async function wikiItems(repo: WikiRepo, extra: { step?: string; content?: boolean } = {}): Promise<Record<string, any>[]> {
+  const names: Record<string, string> = { '#rn': 'repository_name' }
+  const values: Record<string, any> = {}
+  const ors = repo.prefixes.map((p, i) => { values[`:p${i}`] = p; return `begins_with(#rn, :p${i})` })
+  let filter = `(${ors.join(' OR ')})`
+  if (extra.step !== undefined) { filter += ' AND step_name = :step'; values[':step'] = extra.step }
+  const items = await paginatedScan({
+    TableName: TABLE, FilterExpression: filter, ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+    ...(extra.content ? {} : { ProjectionExpression: '#rn, analysis_timestamp, step_name, created_at' }),
+  })
+  return items.filter(i => {
+    const name = docItemRepo(String(i.repository_name ?? ''), i.step_name)
+    return name !== null && shownName(name, repo.byKey) === repo.name
+  })
+}
+
+/** Every repo with docs, under the name its docs are shown under. `registered`: the repo list, when the caller has it. */
+export async function listWikiRepos(registered?: Repository[]): Promise<WikiRepoSummary[]> {
   const items = await paginatedScan({
     TableName: TABLE,
     FilterExpression: 'begins_with(repository_name, :prefix)',
     ExpressionAttributeValues: { ':prefix': '_result_' },
     ProjectionExpression: 'repository_name, analysis_timestamp, created_at, step_name'
   })
-
-  if (!knownRepos) {
-    const repos = await listRepos()
-    knownRepos = repos.map(r => r.name)
-  }
+  const byKey = await registeredByKey(registered)
 
   const repoMap = new Map<string, { sections: Set<string>; lastUpdated: string }>()
   for (const item of items) {
-    const fullKey = item.repository_name as string
-    let matched: string | null = null
-    for (const name of knownRepos) {
-      if (fullKey.startsWith(`_result_${name}_`)) { matched = name; break }
-    }
-    if (!matched) continue
+    const name = docItemRepo(String(item.repository_name ?? ''), item.step_name)
+    if (name === null) continue
+    const matched = shownName(name, byKey)
     if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
     const entry = repoMap.get(matched)!
-    entry.sections.add(item.step_name || '')
+    entry.sections.add(item.step_name)
     const createdAt = item.created_at as string || ''
     if (createdAt > entry.lastUpdated) entry.lastUpdated = createdAt
   }
@@ -158,14 +223,15 @@ const SECTION_LABELS: Record<string, string> = {
   ml_services: 'ML Services'
 }
 
-export async function listWikiSections(repo: string): Promise<WikiSection[]> {
-  const items = await paginatedScan({
-    TableName: TABLE,
-    FilterExpression: 'begins_with(repository_name, :prefix)',
-    ExpressionAttributeValues: { ':prefix': `_result_${repo}_` },
-    ProjectionExpression: 'repository_name, analysis_timestamp, step_name, created_at'
-  })
-  return items.map(i => {
+export async function listWikiSections(repo: WikiRepo): Promise<WikiSection[]> {
+  // One row per section: the newest doc of each step (a repo with docs under
+  // two names, or several runs, has several).
+  const newest = new Map<string, Record<string, any>>()
+  for (const i of await wikiItems(repo)) {
+    const old = newest.get(i.step_name)
+    if (!old || (i.created_at || '') > (old.created_at || '')) newest.set(i.step_name, i)
+  }
+  return [...newest.values()].map(i => {
     const stepName = i.step_name || ''
     return {
       id: stepName,
@@ -177,12 +243,8 @@ export async function listWikiSections(repo: string): Promise<WikiSection[]> {
   })
 }
 
-export async function getWikiSection(repo: string, section: string): Promise<string | null> {
-  const items = await paginatedScan({
-    TableName: TABLE,
-    FilterExpression: 'begins_with(repository_name, :prefix) AND step_name = :step',
-    ExpressionAttributeValues: { ':prefix': `_result_${repo}_`, ':step': section }
-  })
+export async function getWikiSection(repo: WikiRepo, section: string): Promise<string | null> {
+  const items = await wikiItems(repo, { step: section, content: true })
   if (items.length === 0) return null
   const sorted = items.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
   return sorted[0].result_content || null

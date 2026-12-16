@@ -139,6 +139,8 @@ export interface WorkerInfo {
   model?: string
   /** The worker runs off the API host (ECS, Kubernetes): status is from Temporal's pollers, env is not visible. */
   remote?: boolean
+  /** Remote only: the Temporal queues this worker was seen polling. */
+  queues?: string[]
 }
 
 export interface ServiceInfo {

@@ -2,14 +2,21 @@ import { Router } from 'express'
 import * as dynamodb from '../services/dynamodb.js'
 import * as temporal from '../services/temporal.js'
 import { config } from '../config.js'
+import { workerEvidence } from '../services/worker-evidence.js'
 
 const router = Router()
 
 router.get('/health', async (_req, res) => {
-  const [dynHealth, tempHealth] = await Promise.all([
+  const [dynHealth, tempHealth, seen] = await Promise.all([
     dynamodb.healthCheck(),
-    temporal.healthCheck()
+    temporal.healthCheck(),
+    workerEvidence(),
   ])
+  // Workers: only those Temporal saw poll lately (R3-8). Unread: unknown, no count.
+  const alive = seen.workers.filter(w => w.status === 'healthy').length
+  const worker = !seen.read
+    ? { connected: false, count: null, status: 'unknown' }
+    : { connected: alive > 0, count: alive, status: alive > 0 ? 'healthy' : 'stopped', ...(seen.complete ? {} : { complete: false }) }
   res.json({
     data: {
       status: dynHealth && tempHealth ? 'healthy' : 'degraded',
@@ -23,10 +30,7 @@ router.get('/health', async (_req, res) => {
       // startLease: whether starts can use the shared lease (one run per
       // repo across API copies); false means each copy guards only itself.
       dynamodb: { connected: dynHealth, startLease: { ...dynamodb.startLease } },
-      worker: {
-        connected: tempHealth,
-        count: tempHealth ? 1 : 0
-      }
+      worker
     }
   })
 })

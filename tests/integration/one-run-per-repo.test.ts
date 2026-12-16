@@ -1692,3 +1692,25 @@ describe('API-11 round 3, blind helper findings', () => {
     expect((await request.get('/v1/health')).body.data.dynamodb.startLease).toMatchObject({ usable: false })
   })
 })
+
+describe('R5-3: a run started with a URL saves its docs under its repo key, not the URL as typed', () => {
+  it.each([
+    ['https://github.com/Chalk/Strip-Ansi.git', 'github.com~chalk~strip-ansi'],
+    ['https://www.github.com/chalk/strip-ansi/', 'github.com~chalk~strip-ansi'],
+    ['https://x-token:ghp_FAKEFAKEFAKEFAKE1234@github.com/o/tok', 'github.com~o~tok'],
+    ['https://git-codecommit.us-east-1.amazonaws.com/v1/repos/My-Repo', 'git-codecommit.us-east-1.amazonaws.com~v1~repos~my-repo'],
+    ['https://dev.azure.com/org/proj/_git/repo', 'dev.azure.com~org~proj~_git~repo'],
+  ])('%s -> repo_name %s', async (url, name) => {
+    expect((await single({ repo_name: url })).status).toBe(202)
+    const input = temporal.starts.at(-1).options.args[0]
+    expect(input.repo_name).toBe(name)
+    expect(input.repo_url).toBe(url) // the worker still clones the URL as given
+  })
+
+  it('a registered name, and a name with its own repo_url, are sent as given', async () => {
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('is-odd')
+    expect((await single({ repo_name: 'mine', repo_url: 'https://github.com/o/mine' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('mine')
+  })
+})

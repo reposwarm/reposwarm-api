@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
+import { logger } from '../middleware/logger.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -11,7 +12,15 @@ const router = Router()
 
 router.get('/repos', async (_req, res) => {
   const repos = await dynamodb.listRepos()
-  res.json({ data: repos })
+  // hasDocs: whether the wiki shows docs for the repo. Best effort: if the
+  // doc scan fails, the list is still answered, without hasDocs (unknown).
+  let withDocs: Set<string> | undefined
+  try {
+    withDocs = new Set((await dynamodb.listWikiRepos(repos)).map(w => w.name))
+  } catch (err) {
+    logger.warn({ err }, 'Could not read which repos have docs; the repo list is sent without hasDocs')
+  }
+  res.json({ data: withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos })
 })
 
 router.post('/repos', async (req, res) => {

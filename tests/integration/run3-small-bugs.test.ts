@@ -42,6 +42,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { WorkflowNotFoundError } from '@temporalio/client'
 import { createApp } from '../../src/app.js'
+import { forgetWorkerEvidence } from '../../src/services/worker-evidence.js'
 import { logger } from '../../src/middleware/logger.js'
 
 const request = supertest(createApp())
@@ -169,7 +170,8 @@ describe('R3-6: PUT /config takes only known keys', () => {
 })
 
 describe('R3-8: /workers on a remote worker (ECS, Kubernetes)', () => {
-  const pollers = (n: number) => ({ ok: true, json: async () => ({ pollers: Array.from({ length: n }, (_, i) => ({ identity: `w${i}@ip-10-0-1-2`, lastAccessTime: '2026-12-15T10:00:00Z' })) }) })
+  beforeEach(() => forgetWorkerEvidence())
+  const pollers = (n: number, at = new Date().toISOString()) => ({ ok: true, json: async () => ({ pollers: Array.from({ length: n }, (_, i) => ({ identity: `w${i}@ip-10-0-1-2`, lastAccessTime: at })) }) })
 
   it.each([
     ['ECS_CONTAINER_METADATA_URI_V4', 'http://169.254.170.2/v4/abc'],
@@ -183,10 +185,10 @@ describe('R3-8: /workers on a remote worker (ECS, Kubernetes)', () => {
     const res = await request.get('/v1/workers').set(AUTH)
     expect(res.status).toBe(200)
     expect(res.body.data).toEqual({
-      total: 1, healthy: 1,
-      workers: [{ name: 'worker-1', identity: 'investigate-worker-1', status: 'healthy', taskQueue: expect.any(String), envStatus: 'not visible (remote worker)', envErrors: [], remote: true }],
+      total: 1, healthy: 1, remote: true, complete: true,
+      workers: [{ name: 'worker-1', identity: 'w0@ip-10-0-1-2', status: 'healthy', taskQueue: expect.any(String), envStatus: 'not visible (remote worker)', envErrors: [], remote: true, lastActivity: expect.any(String), queues: expect.any(Array) }],
     })
-    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/task-queues\/.*taskQueueType=WORKFLOW/)
+    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/task-queues\/.*taskQueueType=1$/)
   })
 
   it('no poller on the queue: stopped, still no env errors', async () => {
@@ -195,6 +197,7 @@ describe('R3-8: /workers on a remote worker (ECS, Kubernetes)', () => {
     const res = await request.get('/v1/workers').set(AUTH)
     expect(res.body.data.workers[0]).toMatchObject({ status: 'stopped', envErrors: [], remote: true })
     expect(res.body.data.healthy).toBe(0)
+    expect(res.body.data.total).toBe(0)
   })
 
   it('GET /workers/worker-1 answers the same remote worker', async () => {

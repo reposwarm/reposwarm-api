@@ -32,8 +32,21 @@ function serializeRes(res: any) {
   return { statusCode: res.statusCode }
 }
 
+// For a 5xx answer with no thrown error, pino-http makes one ('failed with
+// status code 503') with a stack into its own code. The route already logged
+// why (sendError), so the request line keeps only the status (R5-6).
+function requestErrorObject(_req: any, res: any, err: any, val: Record<string, unknown>) {
+  if (err?.message === `failed with status code ${res.statusCode}` && !res.err) {
+    const rest = { ...val }
+    delete rest.err
+    return rest
+  }
+  return val
+}
+
 const httpLoggerOptions = {
   genReqId,
+  customErrorObject: requestErrorObject,
   serializers: { req: serializeReq, res: serializeRes },
   autoLogging: { ignore: (req: any) => req.url === '/health' },
 }
