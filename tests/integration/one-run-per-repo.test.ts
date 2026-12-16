@@ -453,6 +453,33 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect(temporal.starts).toHaveLength(0)
   })
 
+  // reposwarm-cli v1.3.191 investigate --wait (internal/commands/investigate_wait.go
+  // alreadyRunning): on 409 it follows the run named by top-level `workflowId`,
+  // else `data.workflowId`. Every single-start 409 path must fill top-level `workflowId`.
+  it('every 409 path names the running run in top-level `workflowId` (the field the CLI reads)', async () => {
+    const cliReads = (body: any) => (typeof body.workflowId === 'string' && body.workflowId) || body.data?.workflowId || ''
+    const first = await single({ repo_name: 'is-odd' })
+    // 1. the look before the start
+    at('2026-12-15T10:00:30Z')
+    const looked = await single({ repo_name: 'https://github.com/o/is-odd' })
+    expect(looked.status).toBe(409)
+    expect(looked.body.workflowId).toBe(first.body.data.workflowId)
+    expect(cliReads(looked.body)).toBe(first.body.data.workflowId)
+    // 2. same-second id clash (both looks blind)
+    temporal.blindLists = 4
+    const [x, y] = await Promise.all([single({ repo_name: 'is-even' }), single({ repo_name: 'is-even' })])
+    const clash = [x, y].find(r => r.status === 409)!
+    const won = [x, y].find(r => r.status === 202)!
+    expect(clash.body.workflowId).toBe(won.body.data.workflowId)
+    // 3. the look after the start (the newer run ended itself)
+    external('investigate-single-repo-c', { repo_name: 'c', repo_url: 'https://github.com/o/c' })
+    temporal.blindLists = 1
+    const after = await single({ repo_name: 'c' })
+    expect(after.status).toBe(409)
+    expect(after.body.workflowId).toBe('investigate-single-repo-c')
+    expect(cliReads(after.body)).toBe('investigate-single-repo-c')
+  })
+
   it('a token in the repo text is not echoed in a 409', async () => {
     await single({ repo_name: 'https://github.com/x/tok-repo' })
     at('2026-12-15T10:00:09Z')
