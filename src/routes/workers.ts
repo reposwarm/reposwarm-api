@@ -260,7 +260,9 @@ async function remoteWorkers(): Promise<RemoteWorkers> {
     ...(w.lastPoll ? { lastActivity: w.lastPoll } : {}),
     queues: w.queues,
   }))
-  return { workers, total: workers.length, healthy: workers.filter(w => w.status === 'healthy').length, complete: seen.complete }
+  // Listed but none polled lately: healthy is unknown (null), as /health says.
+  const healthy = workers.filter(w => w.status === 'healthy').length
+  return { workers, total: workers.length, healthy: healthy > 0 ? healthy : null, complete: seen.complete }
 }
 
 async function gatherWorkers(): Promise<WorkerInfo[]> {

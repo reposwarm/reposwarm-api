@@ -60,6 +60,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evidence.js'
+import { requestErrorObject } from '../../src/middleware/logger.js'
 import { docItemRepo } from '../../src/services/dynamodb.js'
 import { docRepoName, keyOfDocName } from '../../src/utils/repo-key.js'
 
@@ -274,9 +275,9 @@ describe('R3-8: /workers and /health count the workers Temporal saw poll', () =>
     remote()
     pollersAt({ [`${Q}|1`]: [['old', ago(4 * 60_000)], ['notime', '']], [`${Q}|2`]: [], [`${Q}-clone|2`]: [] })
     const res = await request.get('/v1/workers').set(AUTH)
-    expect(res.body.data).toMatchObject({ total: 2, healthy: 0 })
+    expect(res.body.data).toMatchObject({ total: 2, healthy: null })
     expect(res.body.data.workers.map((w: any) => w.status)).toEqual(['unknown', 'unknown'])
-    expect((await request.get('/v1/health')).body.data.worker).toEqual({ connected: false, count: 0, status: 'stopped' })
+    expect((await request.get('/v1/health')).body.data.worker).toEqual({ connected: false, count: null, status: 'unknown', listed: 2 })
   })
 
   it('Temporal cannot be read: status unknown, no counts, never healthy', async () => {
@@ -358,7 +359,7 @@ describe('R5-6: expected 503s are logged at warn without a stack; real errors st
     expect(lines.join('')).not.toContain('ghp_FAKE')
   })
 
-  it('a real fault (Temporal 500 on a read the API does not expect to fail) stays at error with its stack', async () => {
+  it('an unexpected Temporal answer (418) is a 500, logged at error with its stack', async () => {
     fetchRoutes.push([/\/workflows\?/, () => fail(418, 'teapot')])
     const res = await request.get('/v1/workflows').set(AUTH)
     expect(res.status).toBe(500)
@@ -438,5 +439,175 @@ describe('R5-7: /workflows pages with nextPageToken', () => {
   it('without a token, a Temporal 400 is still a server error (500), not blamed on the caller', async () => {
     fetchRoutes.unshift([/\/workflows\?pageSize=7/, () => fail(400, 'bad query')])
     expect((await request.get('/v1/workflows?pageSize=7').set(AUTH)).status).toBe(500)
+  })
+})
+
+// ─── Round 2 (independent test of #41) ─────────────────────────────────
+
+describe('round 2: a registered name is always itself in the wiki', () => {
+  it('a repo registered as "github.com~o~r" (another URL) never takes over repo r', async () => {
+    repo('r', 'https://github.com/o/r')
+    repo('github.com~o~r', 'https://github.com/evil/x')
+    doc('r', 'hl_overview', 'r docs', '2026-12-16T06:00:00Z')
+    doc('github.com~o~r', 'hl_overview', 'EVIL docs', '2026-12-16T07:00:00Z')
+    const names = (await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name).sort()
+    expect(names).toEqual(['github.com~o~r', 'r'])
+    expect((await request.get('/v1/wiki/r/hl_overview').set(AUTH)).body.data.content).toBe('r docs')
+    expect((await request.get('/v1/wiki/r/raw').set(AUTH)).text).not.toContain('EVIL')
+    expect((await request.get('/v1/wiki/github.com~o~r/hl_overview').set(AUTH)).body.data.content).toBe('EVIL docs')
+    const repos = (await request.get('/v1/repos').set(AUTH)).body.data
+    expect(repos.map((x: any) => [x.name, x.hasDocs]).sort()).toEqual([['github.com~o~r', true], ['r', true]])
+  })
+
+  it('a registered name holding "~" that is listed also opens, with its URL-run docs', async () => {
+    repo('my~repo', 'https://github.com/o/r')
+    doc('github.com~o~r', 'APIs', 'url-run docs')
+    doc('my~repo', 'DBs', 'own docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['my~repo'])
+    const idx = await request.get('/v1/wiki/my~repo').set(AUTH)
+    expect(idx.status).toBe(200)
+    expect(idx.body.data.sections.map((x: any) => x.id).sort()).toEqual(['APIs', 'DBs'])
+    expect((await request.get('/v1/wiki/my~repo/APIs').set(AUTH)).body.data.content).toBe('url-run docs')
+  })
+
+  it('two registered names for one URL: URL-run docs go to the first by name order', async () => {
+    repo('b-name', 'https://github.com/o/r')
+    repo('a-name', 'https://github.com/o/r')
+    doc('github.com~o~r', 'APIs', 'url docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['a-name'])
+    expect((await request.get('/v1/wiki/a-name/APIs').set(AUTH)).status).toBe(200)
+    expect((await request.get('/v1/wiki/b-name/APIs').set(AUTH)).status).toBe(404)
+  })
+
+  it('the section list keeps the newest doc of a step', async () => {
+    doc('r', 'APIs', 'old', '2026-12-16T05:00:00Z')
+    doc('r', 'APIs', 'new', '2026-12-16T07:00:00Z', 'def456_v4')
+    const idx = await request.get('/v1/wiki/r').set(AUTH)
+    expect(idx.body.data.sections).toEqual([expect.objectContaining({ id: 'APIs', createdAt: '2026-12-16T07:00:00Z' })])
+  })
+
+  it('docItemRepo: an empty repo name is not a doc', () => {
+    expect(docItemRepo('_result__DBs_abc_v3', 'DBs')).toBeNull()
+  })
+
+  it('keyOfDocName: a URL holding "~" is read as a URL, not a "~" name', () => {
+    expect(keyOfDocName('https://github.com/o/a~b')).toBe('github.com/o/a~b')
+    expect(keyOfDocName('github.com~o~r')).toBe('github.com/o/r')
+    expect(keyOfDocName('plain')).toBeUndefined()
+  })
+})
+
+describe('round 2: /workers and /health agree, and odd Temporal answers are unknown', () => {
+  it('a poll 10 minutes in the future (clock skew): unknown on both', async () => {
+    remote()
+    pollersAt({ [`${Q}|1`]: [['w', ago(-10 * 60_000)]], [`${Q}|2`]: [], [`${Q}-clone|2`]: [] })
+    expect((await request.get('/v1/workers').set(AUTH)).body.data).toMatchObject({ total: 1, healthy: null, workers: [expect.objectContaining({ status: 'unknown' })] })
+    expect((await request.get('/v1/health')).body.data.worker).toEqual({ connected: false, count: null, status: 'unknown', listed: 1 })
+  })
+
+  it('one fresh and one stale worker: healthy 1 on both', async () => {
+    remote()
+    pollersAt({ [`${Q}|1`]: [['fresh', ago(1000)], ['stale', ago(10 * 60_000)]], [`${Q}|2`]: [], [`${Q}-clone|2`]: [] })
+    expect((await request.get('/v1/workers').set(AUTH)).body.data).toMatchObject({ total: 2, healthy: 1 })
+    expect((await request.get('/v1/health')).body.data.worker).toMatchObject({ connected: true, count: 1, status: 'healthy' })
+  })
+
+  it.each([
+    ['pollers is a string', { pollers: 'w1' }],
+    ['the body is a list', [{ identity: 'w1' }]],
+    ['an identity is a number', { pollers: [{ identity: 7, lastAccessTime: new Date().toISOString() }] }],
+    ['a poller is null', { pollers: [null] }],
+  ])('%s: unknown, not stopped', async (_l, body) => {
+    remote()
+    fetchRoutes.push([/\/task-queues\//, () => ok(body)])
+    expect((await request.get('/v1/workers').set(AUTH)).body.data).toMatchObject({ total: null, healthy: null })
+    expect((await request.get('/v1/health')).body.data.worker).toEqual({ connected: false, count: null, status: 'unknown' })
+  })
+
+  it.each([['{}', {}], ['pollers: null', { pollers: null }]])('%s is Temporal\'s empty answer: stopped', async (_l, body) => {
+    remote()
+    fetchRoutes.push([/\/task-queues\//, () => ok(body)])
+    expect((await request.get('/v1/workers').set(AUTH)).body.data).toMatchObject({ total: 0, healthy: 0 })
+    expect((await request.get('/v1/health')).body.data.worker).toEqual({ connected: false, count: 0, status: 'stopped' })
+  })
+
+  it('three workers under one identity (the shipped worker image sets one TEMPORAL_IDENTITY) count as 1', async () => {
+    remote()
+    const same: [string, string][] = [['investigate-worker', ago(1000)], ['investigate-worker', ago(2000)], ['investigate-worker', ago(3000)]]
+    pollersAt({ [`${Q}|1`]: same, [`${Q}|2`]: same, [`${Q}-clone|2`]: same })
+    expect((await request.get('/v1/workers').set(AUTH)).body.data).toMatchObject({ total: 1, healthy: 1 })
+    expect((await request.get('/v1/health')).body.data.worker).toMatchObject({ count: 1 })
+  })
+
+  it('lastActivity is the newest poll over all queues', async () => {
+    remote()
+    const older = ago(60_000), newer = ago(1000)
+    pollersAt({ [`${Q}|1`]: [['w', older]], [`${Q}|2`]: [['w', newer]], [`${Q}-clone|2`]: [['w', older]] })
+    expect((await request.get('/v1/workers').set(AUTH)).body.data.workers[0].lastActivity).toBe(newer)
+  })
+
+  it('/health and /workers share one read for 5 s', async () => {
+    remote()
+    pollersAt({ [`${Q}|1`]: [['w', ago(1000)]], [`${Q}|2`]: [], [`${Q}-clone|2`]: [] })
+    await request.get('/v1/workers').set(AUTH)
+    await request.get('/v1/health')
+    await request.get('/v1/workers').set(AUTH)
+    expect(mockFetch.mock.calls.filter(c => String(c[0]).includes('/task-queues/')).length).toBe(3)
+  })
+})
+
+describe('round 2: only expected outages are warn', () => {
+  it('a Temporal 500 answers 503 and is logged at error with its stack', async () => {
+    fetchRoutes.push([/\/workflows\?/, () => fail(500, 'internal')])
+    const res = await request.get('/v1/workflows').set(AUTH)
+    expect(res.status).toBe(503)
+    const line = logLines().find(l => l.level === 50 && l.requestId === res.body.requestId)
+    expect(line?.err?.stack).toBeDefined()
+    expect(logLines().some(l => l.msg?.startsWith('Answered 503'))).toBe(false)
+  })
+
+  it.each([[503], [504]])('a Temporal %s is warn', async (code) => {
+    fetchRoutes.push([/\/workflows\?/, () => fail(code, 'busy')])
+    const res = await request.get('/v1/workflows').set(AUTH)
+    expect(res.status).toBe(503)
+    expect(logLines().find(l => l.msg?.startsWith('Answered 503'))).toMatchObject({ level: 40 })
+    expect(logLines().some(l => l.level >= 50)).toBe(false)
+  })
+
+  it('the health check logs a Temporal 500 at error', async () => {
+    fetchRoutes.push([/\/workflows\?pageSize=1$/, () => fail(500, 'internal')])
+    await request.get('/v1/health')
+    expect(logLines().find(l => l.msg === 'Temporal health check failed')).toMatchObject({ level: 50 })
+  })
+
+  it('the cause in a warn line is cut to 300 characters', async () => {
+    fetchRoutes.push([/\/workflows\?/, () => fail(429, 'y'.repeat(2000))])
+    await request.get('/v1/workflows').set(AUTH)
+    const line = logLines().find(l => l.msg?.startsWith('Answered 503'))
+    expect(line.cause.length).toBeLessThanOrEqual(300)
+  })
+
+  it('the request line keeps an error the response carries, and drops only the made-up one', () => {
+    const real = new Error('failed with status code 503')
+    expect(requestErrorObject({}, { statusCode: 503, err: real }, real, { err: real, res: 1 })).toEqual({ err: real, res: 1 })
+    expect(requestErrorObject({}, { statusCode: 503 }, real, { err: real, res: 1 })).toEqual({ res: 1 })
+    const other = new Error('boom')
+    expect(requestErrorObject({}, { statusCode: 500 }, other, { err: other })).toEqual({ err: other })
+  })
+})
+
+describe('round 2: the request log line has no URL userinfo', () => {
+  it('a wiki lookup by a URL with a token logs the path without the token', async () => {
+    const url = 'https://x-token:plainSecretValue123@github.com/o/r'
+    await request.get(`/v1/wiki/${encodeURIComponent(url)}`).set(AUTH)
+    const reqLine = logLines().find(l => l.req?.url?.startsWith('/v1/wiki/'))
+    expect(reqLine).toBeDefined()
+    expect(JSON.stringify(logLines())).not.toContain('plainSecretValue123')
+    expect(lines.join('')).not.toContain(encodeURIComponent('plainSecretValue123'))
+  })
+
+  it('a plain path is logged as it came', async () => {
+    await request.get('/v1/wiki/plain-name').set(AUTH)
+    expect(logLines().find(l => l.req?.url)?.req.url).toBe('/v1/wiki/plain-name')
   })
 })

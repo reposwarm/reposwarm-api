@@ -47,3 +47,22 @@ export function keyOfDocName(name: string): string | undefined {
   if (looksLikeUrl(name)) return repoKey(name)
   return undefined
 }
+
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const UNSAFE = /[\u0000-\u001f\u007f\\?#%]/
+/** True when `text`, percent-decoded, holds a control character, NUL, '\\', '?', '#' or '%'. Undecodable text counts as unsafe. */
+export function unsafeText(text: string): boolean {
+  let decoded: string
+  try { decoded = decodeURIComponent(text) } catch { return true }
+  return UNSAFE.test(decoded)
+}
+
+/** The raw (still encoded) path of a URL, or the text itself when it is not one. */
+function urlPath(url: string): string {
+  try { return new URL(url).pathname } catch { return url }
+}
+
+/** unsafeText for a URL: its text before any raw '?' or '#' (the parser turns a raw '\\' into '/'), and its parsed path. */
+export function unsafeUrl(url: string): boolean {
+  return unsafeText(url.split(/[?#]/)[0]) || unsafeText(urlPath(url))
+}

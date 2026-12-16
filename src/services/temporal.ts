@@ -1,7 +1,7 @@
 import { Connection, Client } from '@temporalio/client'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
-import { PublicError } from '../middleware/error-handler.js'
+import { PublicError, expectedOutage } from '../middleware/error-handler.js'
 import { WorkflowExecution, WorkflowHistory } from '../types/index.js'
 import { formatStartedAgo, isWorkflowStale } from '../utils/helpers.js'
 import { within } from '../utils/timeout.js'
@@ -488,7 +488,7 @@ export async function healthCheck(): Promise<boolean> {
     return true
   } catch (e) {
     // Busy or not answering is expected now and then: warn, no stack (R5-6).
-    if (e instanceof TemporalUnavailable) logger.warn({ error: e.message, detail: String((e.cause as any)?.message ?? '').slice(0, 300) }, 'Temporal health check failed')
+    if (e instanceof TemporalUnavailable && expectedOutage(e.cause)) logger.warn({ error: e.message, detail: String((e.cause as any)?.message ?? '').slice(0, 300) }, 'Temporal health check failed')
     else logger.error({ err: e }, 'Temporal health check failed')
     return false
   }
@@ -504,10 +504,15 @@ const QUEUE_TYPE = { workflow: 1, activity: 2 } as const
 /** The pollers Temporal lists on one task queue (it drops a poller about 5 minutes after its last poll). Throws if it cannot tell. */
 export async function queuePollers(taskQueue: string, type: keyof typeof QUEUE_TYPE): Promise<Poller[]> {
   const data = await temporalGet(`/task-queues/${encodeURIComponent(taskQueue)}?taskQueueType=${QUEUE_TYPE[type]}`)
-  if (!data || typeof data !== 'object') throw new Error('Temporal sent no task queue description')
-  return (Array.isArray(data.pollers) ? data.pollers : [])
-    .filter((p: any) => p && typeof p.identity === 'string' && p.identity)
-    .map((p: any) => ({ identity: p.identity, lastAccessTime: typeof p.lastAccessTime === 'string' ? p.lastAccessTime : '' }))
+  // An answer of another shape is not "no pollers": it says nothing (unknown).
+  // `{}` and `pollers: null` are Temporal's own empty answer (protojson leaves out an empty list).
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Temporal sent a task queue description of an unknown shape')
+  if (data.pollers === undefined || data.pollers === null) return []
+  if (!Array.isArray(data.pollers)) throw new Error('Temporal sent pollers that are not a list')
+  return data.pollers.map((p: any) => {
+    if (!p || typeof p.identity !== 'string' || !p.identity) throw new Error('Temporal sent a poller without an identity')
+    return { identity: p.identity, lastAccessTime: typeof p.lastAccessTime === 'string' ? p.lastAccessTime : '' }
+  })
 }
 
 /** Workflow pollers on one queue, or [] when they cannot be read (logged). */

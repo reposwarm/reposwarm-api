@@ -13,9 +13,10 @@ router.get('/health', async (_req, res) => {
     workerEvidence(),
   ])
   // Workers: only those Temporal saw poll lately (R3-8). Unread: unknown, no count.
+  // Workers listed but none with a recent poll (an old poll, clock skew) is unknown, as on /workers, not stopped.
   const alive = seen.workers.filter(w => w.status === 'healthy').length
-  const worker = !seen.read
-    ? { connected: false, count: null, status: 'unknown' }
+  const worker = !seen.read || (alive === 0 && seen.workers.length > 0)
+    ? { connected: false, count: null, status: 'unknown', ...(seen.read ? { listed: seen.workers.length } : {}) }
     : { connected: alive > 0, count: alive, status: alive > 0 ? 'healthy' : 'stopped', ...(seen.complete ? {} : { complete: false }) }
   res.json({
     data: {

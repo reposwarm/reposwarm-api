@@ -633,10 +633,11 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect((await single({ repo_name: 'https://org.visualstudio.com/DefaultCollection/proj/_git/r' })).status).toBe(409)
   })
 
-  it('"?" and "#" do not reach the id', async () => {
+  it('"?" and "#" in a name: refused before any start (API-12 round 2; they used to be cut from the id)', async () => {
     registered['a?b#c'] = 'https://github.com/o/abc'
     const res = await single({ repo_name: 'a?b#c' })
-    expect(res.body.data.workflowId).toBe('investigate-single-a_b_c-1797328800')
+    expect(res.status).toBe(400)
+    expect(temporal.starts).toHaveLength(0)
   })
 
   it('more open runs than the list reads: the start fails (500) rather than guessing', async () => {
@@ -1712,5 +1713,53 @@ describe('R5-3: a run started with a URL saves its docs under its repo key, not 
     expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('is-odd')
     expect((await single({ repo_name: 'mine', repo_url: 'https://github.com/o/mine' })).status).toBe(202)
     expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('mine')
+  })
+})
+
+describe('API-12 round 2: starts that would put docs under the wrong key are refused', () => {
+  it('a URL name of another repository than repo_url: 400, nothing started', async () => {
+    const res = await single({ repo_name: 'https://github.com/victim/x', repo_url: 'https://github.com/evil/y' })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('repo_name is a URL of another repository than repo_url')
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a URL name and repo_url of one repository (other spelling): started, docs under that key', async () => {
+    expect((await single({ repo_name: 'https://github.com/O/X.git', repo_url: 'https://github.com/o/x' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~o~x')
+  })
+
+  it('a repo registered under the doc name with another URL owns it: 400', async () => {
+    registered['github.com~o~r'] = 'https://github.com/evil/x'
+    const res = await single({ repo_name: 'https://github.com/o/r' })
+    expect(res.status).toBe(400)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a repo registered under the doc name with the same URL: started', async () => {
+    registered['github.com~o~r'] = 'https://github.com/o/r.git'
+    expect((await single({ repo_name: 'https://github.com/o/r' })).status).toBe(202)
+  })
+
+  it.each([
+    ['name, newline', { repo_name: 'a%0Ab' }], ['name, raw newline', { repo_name: 'a\nb' }], ['name, NUL', { repo_name: 'a%00b' }],
+    ['name, backslash', { repo_name: 'a\\b' }], ['name, encoded backslash', { repo_name: 'a%5Cb' }], ['name, ?', { repo_name: 'a?b' }],
+    ['name, #', { repo_name: 'a#b' }], ['name, %', { repo_name: 'a%b' }], ['name, %25', { repo_name: 'a%25b' }],
+    ['URL name, %0a', { repo_name: 'https://github.com/o/r%0Ainject' }], ['URL name, %00', { repo_name: 'https://github.com/o/r%00' }],
+    ['URL name, %5c', { repo_name: 'https://github.com/o/r%5C..%5Cx' }], ['URL name, %3f', { repo_name: 'https://github.com/o/r%3Fq' }],
+    ['URL name, %23', { repo_name: 'https://github.com/o/r%23x' }], ['URL name, %2525', { repo_name: 'https://github.com/o/r%2525' }],
+    ['URL name, raw backslash', { repo_name: 'https://github.com/o/r\\x' }],
+    ['repo_url path, %0a', { repo_name: 'plain', repo_url: 'https://github.com/o/r%0Ax' }],
+    ['repo_url path, %3f', { repo_name: 'plain', repo_url: 'https://github.com/o/r%3Fq' }],
+  ])('%s: 400, nothing started', async (_l, body) => {
+    for (const n of ['a%0Ab', 'a\nb', 'a%00b', 'a\\b', 'a%5Cb', 'a?b', 'a#b', 'a%b', 'a%25b']) registered[n] = 'https://github.com/o/ok'
+    const res = await single(body)
+    expect(res.status).toBe(400)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a URL with a raw "?query" or "#frag" is fine: the parser drops them from the path', async () => {
+    expect((await single({ repo_name: 'https://github.com/o/q?x=1' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~o~q')
   })
 })

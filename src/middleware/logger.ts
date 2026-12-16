@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import pino from 'pino'
 import pinoHttp from 'pino-http'
 import { config } from '../config.js'
-import { scrubError } from './scrub.js'
+import { scrub, scrubError } from './scrub.js'
 
 // Every logged error goes through the scrubber here, once, whoever logs it.
 const scrubbed = (value: unknown) => scrubError(value)
@@ -25,8 +25,16 @@ function genReqId(_req: unknown, res: { setHeader(name: string, value: string): 
 // Request log: a fixed, small set of fields. No headers (Authorization, Cookie,
 // Set-Cookie, x-api-key, ... can all carry credentials) and no query string.
 // pino-http adds `responseTime` (ms) and the message; the id is our requestId.
+// The path can hold a percent-encoded URL with a token in its userinfo (a
+// wiki lookup by URL): it is logged decoded and scrubbed when that changes it.
+function logPath(raw: string): string {
+  let decoded = raw
+  try { decoded = decodeURIComponent(raw) } catch { /* keep the raw path */ }
+  const clean = scrub(decoded)
+  return clean === decoded ? raw : clean
+}
 function serializeReq(req: any) {
-  return { id: req.id, method: req.method, url: String(req.url ?? '').split('?')[0] }
+  return { id: req.id, method: req.method, url: logPath(String(req.url ?? '').split('?')[0]) }
 }
 function serializeRes(res: any) {
   return { statusCode: res.statusCode }
@@ -35,7 +43,7 @@ function serializeRes(res: any) {
 // For a 5xx answer with no thrown error, pino-http makes one ('failed with
 // status code 503') with a stack into its own code. The route already logged
 // why (sendError), so the request line keeps only the status (R5-6).
-function requestErrorObject(_req: any, res: any, err: any, val: Record<string, unknown>) {
+export function requestErrorObject(_req: any, res: any, err: any, val: Record<string, unknown>) {
   if (err?.message === `failed with status code ${res.statusCode}` && !res.err) {
     const rest = { ...val }
     delete rest.err

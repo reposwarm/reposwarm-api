@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, looksLikeUrl, docRepoName } from '../utils/repo-key.js'
+import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrl } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -486,13 +486,35 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     return { repo: shown(repo), status: 'rejected', error: `repo_url must be at most ${MAX_REPO_URL_BYTES} bytes` }
   }
 
+  // After decoding, a name (or a URL name's path) the worker, the wiki and
+  // the CLI can carry: no control character, NUL, '\\', '?', '#' or '%'.
+  if (looksLikeUrl(repo) ? unsafeUrl(repo) : unsafeText(repo)) {
+    return { repo: shown(repo), status: 'rejected', error: 'repo_name holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)' }
+  }
+  if (unsafeUrl(url)) {
+    return { repo: shown(repo), status: 'rejected', error: 'repo_url path holds a character docs cannot be saved under (a control character, \\, ?, # or %, also percent-encoded)' }
+  }
+  // A run started with a URL as its name saves its docs under the URL's repo
+  // key ('~' for '/'), not the URL as typed, so the wiki finds them (R5-3).
+  let docName = repo
+  if (looksLikeUrl(repo)) {
+    // Docs go under one repo's key only: a URL name must name repo_url's repo.
+    if (repoKey(repo) !== repoKey(url)) {
+      return { repo: shown(repo), status: 'rejected', error: 'repo_name is a URL of another repository than repo_url' }
+    }
+    docName = docRepoName(url)
+    // A repo registered under that very name (another URL) owns those docs.
+    const owner = await tableGetRepo(docName)
+    if (owner && (!owner.url || repoKey(owner.url) !== repoKey(url))) {
+      return { repo: shown(repo), status: 'rejected', error: `a different repository is registered as '${shown(docName)}'; start this URL by a registered name` }
+    }
+  }
+
   // InvestigateSingleRepoRequest: repo_name, repo_url, repo_type, force,
   // config_overrides { claude_model, max_tokens, temperature, sleep_hours,
   // chunk_size, force_section }. No override: the worker uses its own
   // configured model (ANTHROPIC_MODEL) and max tokens.
-  // A run started with a URL as its name saves its docs under the URL's repo
-  // key ('~' for '/'), not the URL as typed, so the wiki finds them (R5-3).
-  const workflowInput: Record<string, unknown> = { repo_name: looksLikeUrl(repo) ? docRepoName(repo) : repo, repo_url: url, force: opts.force }
+  const workflowInput: Record<string, unknown> = { repo_name: docName, repo_url: url, force: opts.force }
   const overrides: Record<string, unknown> = {}
   if (opts.model) overrides.claude_model = opts.model
   if (opts.maxTokens !== undefined) overrides.max_tokens = opts.maxTokens
