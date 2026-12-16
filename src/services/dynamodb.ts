@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { repoKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -133,7 +133,7 @@ async function registry(registered?: Repository[]): Promise<Registry> {
   const names = new Map<string, string | undefined>()
   const byKey = new Map<string, string[]>()
   for (const r of [...(registered ?? await listRepos())].sort((x, y) => x.name.localeCompare(y.name))) {
-    const key = r.url ? repoKey(r.url) : undefined
+    const key = r.url ? docKey(r.url) : undefined
     names.set(r.name, key)
     if (key !== undefined) byKey.set(key, [...(byKey.get(key) ?? []), r.name])
   }
@@ -142,8 +142,8 @@ async function registry(registered?: Repository[]): Promise<Registry> {
 
 /**
  * The names a doc name is shown under, or none when it is hidden.
- * - A registered name is itself, unless it is URL-shaped and names another
- *   repo than its own URL: then its docs are hidden (see below).
+ * - A registered name is itself, unless it is key-shaped: of its own URL,
+ *   every registered row of that URL; URL-shaped of another URL, hidden.
  * - An unregistered key-shaped name ('~' key or URL) maps to
  *   its repo key: to every registered row of that key by URL, else to the
  *   '~' form of the key.
@@ -154,10 +154,16 @@ async function registry(registered?: Repository[]): Promise<Registry> {
 export function shownNames(name: string, reg: Registry): string[] {
   const key = nameKey(name)
   if (reg.names.has(name)) {
+    if (key === undefined) return [name]
     // A URL-shaped row whose own URL is another repo: its docs may come from a
     // real start of that URL or from the row's own daily run (the worker sends
     // the row name as given). Ambiguous, so hidden until the row is renamed.
-    return key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key ? [] : [name]
+    if (reg.names.get(name) !== key) return looksLikeUrl(name) ? [] : [name]
+    // A key-shaped row of its own URL: its docs are that repo's whichever way
+    // they were made (its daily run, a start by URL or '~' name), so they
+    // show under every row of that URL, as unregistered key-shaped docs do.
+    // Registering the URL string as a name cannot take them from the others (R5-S1).
+    return reg.byKey.get(key) ?? [name]
   }
   if (key === undefined) return [name]
   const owners = reg.byKey.get(key)
@@ -203,6 +209,9 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   if (key !== undefined) {
     prefixes.add(`_result_${keyDocName(key)}_`)
     prefixes.add('_result_http') // docs saved under the URL (http://, https://), before R5-3
+    // Docs under the other rows of this URL that show here (a key-shaped row
+    // of its own URL, any spelling); wikiItems keeps only those shownNames gives here.
+    for (const other of reg.byKey.get(key) ?? []) prefixes.add(`_result_${other}_`)
   }
   return { name, prefixes: [...prefixes], reg }
 }

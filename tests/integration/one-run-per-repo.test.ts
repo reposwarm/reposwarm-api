@@ -1699,7 +1699,7 @@ describe('R5-3: a run started with a URL saves its docs under its repo key, not 
     ['https://github.com/Chalk/Strip-Ansi.git', 'github.com~chalk~strip-ansi'],
     ['https://www.github.com/chalk/strip-ansi/', 'github.com~chalk~strip-ansi'],
     ['https://x-token:ghp_FAKEFAKEFAKEFAKE1234@github.com/o/tok', 'github.com~o~tok'],
-    ['https://git-codecommit.us-east-1.amazonaws.com/v1/repos/My-Repo', 'git-codecommit.us-east-1.amazonaws.com~v1~repos~my-repo'],
+    ['https://git-codecommit.us-east-1.amazonaws.com/v1/repos/My-Repo', 'git-codecommit.us-east-1.amazonaws.com~v1~repos~My-Repo'], // path case kept off the known hosts
     ['https://dev.azure.com/org/proj/_git/repo', 'dev.azure.com~org~proj~_git~repo'],
   ])('%s -> repo_name %s', async (url, name) => {
     expect((await single({ repo_name: url })).status).toBe(202)

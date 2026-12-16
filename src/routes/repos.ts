@@ -2,7 +2,7 @@ import { Router } from 'express'
 import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
-import { nameRuleError } from '../utils/repo-key.js'
+import { nameRuleError, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -10,6 +10,19 @@ import * as azure from '../services/azure.js'
 import * as bitbucket from '../services/bitbucket.js'
 
 const router = Router()
+
+// Every repo these routes answer with goes through shown(): a URL (or a URL
+// name) can hold a password or token in its userinfo; the table keeps it as
+// given (the worker clones with it), answers never carry it.
+function shown<T extends Record<string, any>>(repo: T): T {
+  return {
+    ...repo,
+    ...(typeof repo.name === 'string' ? { name: withoutUserinfo(repo.name) } : {}),
+    ...(typeof repo.url === 'string' ? { url: withoutUserinfo(repo.url) } : {}),
+  }
+}
+// A name is shown in lists, the wiki and logs: it must not hold a credential.
+const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
 
 router.get('/repos', async (_req, res) => {
   const repos = await dynamodb.listRepos()
@@ -21,7 +34,7 @@ router.get('/repos', async (_req, res) => {
   } catch (err) {
     logger.warn({ err }, 'Could not read which repos have docs; the repo list is sent without hasDocs')
   }
-  res.json({ data: withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos })
+  res.json({ data: (withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos).map(shown) })
 })
 
 router.post('/repos', async (req, res) => {
@@ -31,16 +44,16 @@ router.post('/repos', async (req, res) => {
     return
   }
   // The one rule (nameRuleError in utils/repo-key.ts).
-  const ruleError = typeof name === 'string' ? nameRuleError(name, url) : undefined
+  const ruleError = typeof name === 'string' ? (hasUserinfo(name) ? NAME_USERINFO : nameRuleError(name, url)) : undefined
   if (ruleError) { res.status(400).json({ error: ruleError }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
-  res.status(201).json({ data: { name, url, source: source || 'GitHub', enabled: enabled !== false } })
+  res.status(201).json({ data: shown({ name, url, source: source || 'GitHub', enabled: enabled !== false }) })
 })
 
 router.get('/repos/:name', async (req, res) => {
   const repo = await dynamodb.getRepo(req.params.name)
   if (!repo) { res.status(404).json({ error: 'Repository not found' }); return }
-  res.json({ data: repo })
+  res.json({ data: shown(repo) })
 })
 
 router.put('/repos/:name', async (req, res) => {
@@ -53,21 +66,22 @@ router.put('/repos/:name', async (req, res) => {
     if (ruleError) { res.status(400).json({ error: ruleError }); return }
   }
   await dynamodb.updateRepo(req.params.name, req.body)
-  res.json({ data: { ...repo, ...req.body } })
+  res.json({ data: shown({ ...repo, ...req.body }) })
 })
 
 router.patch('/repos/:name', async (req, res) => {
   const { name } = req.params
   const existing = await dynamodb.getRepo(name)
-  if (!existing) return res.status(404).json({ error: `Repo '${name}' not found` })
+  if (!existing) return res.status(404).json({ error: `Repo '${withoutUserinfo(name)}' not found` })
   const updated = { ...existing, ...req.body }
   // The rule applies when the name or the URL changes (see PUT).
   if (updated.name !== existing.name || updated.url !== existing.url) {
-    const ruleError = typeof updated.name === 'string' ? nameRuleError(updated.name, updated.url) : 'name must be a string'
+    const ruleError = typeof updated.name !== 'string' ? 'name must be a string'
+      : updated.name !== existing.name && hasUserinfo(updated.name) ? NAME_USERINFO : nameRuleError(updated.name, updated.url)
     if (ruleError) return res.status(400).json({ error: ruleError })
   }
   await dynamodb.putRepo(updated)
-  res.json({ data: updated })
+  res.json({ data: shown(updated) })
 })
 
 router.delete('/repos/:name', async (req, res) => {

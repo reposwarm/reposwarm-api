@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import request from 'supertest'
 import express from 'express'
 import workersRouter from '../../../src/routes/workers.js'
+import { logger } from '../../../src/middleware/logger.js'
 import { readFileSync, existsSync } from 'fs'
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
 
@@ -307,7 +308,7 @@ vi.mock('child_process', async () => {
 
 // Mock temporal service so we can control poller responses
 vi.mock('../../../src/services/temporal.js', () => ({
-  getTaskQueuePollers: vi.fn(),
+  queuePollers: vi.fn(),
   listWorkflows: vi.fn(),
   getWorkflow: vi.fn(),
   startWorkflow: vi.fn(),
@@ -343,8 +344,8 @@ describe('Docker worker health detection', () => {
     )
     // pgrep throws (mocked globally above) → pid = 0
     // Temporal says workers are polling
-    const { getTaskQueuePollers } = await import('../../../src/services/temporal.js')
-    vi.mocked(getTaskQueuePollers).mockResolvedValue([{ identity: 'worker-1', lastAccessTime: new Date().toISOString() }])
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockResolvedValue([{ identity: 'worker-1', lastAccessTime: new Date().toISOString() }])
 
     const res = await request(app)
       .get('/api/workers')
@@ -364,14 +365,40 @@ describe('Docker worker health detection', () => {
     vi.mocked(readFileSync).mockReturnValue(
       'CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1\nANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-5'
     )
-    const { getTaskQueuePollers } = await import('../../../src/services/temporal.js')
-    vi.mocked(getTaskQueuePollers).mockResolvedValue([]) // no pollers
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockResolvedValue([]) // no pollers
 
     const res = await request(app)
       .get('/api/workers')
       .expect(200)
 
     expect(res.body.data.workers[0].status).toBe('stopped')
+  })
+
+  it.each([
+    ['last poll 2 min ago (a stopped container Temporal still lists)', () => Promise.resolve([{ identity: 'worker-1', lastAccessTime: new Date(Date.now() - 120_000).toISOString() }])],
+    ['a poller with no time', () => Promise.resolve([{ identity: 'worker-1', lastAccessTime: '' }])],
+    ['Temporal cannot be read', () => Promise.reject(new Error('Temporal not answering'))],
+  ])('R6-3: Docker, %s -> unknown, not healthy', async (_l, answer) => {
+    vi.mocked(existsSync).mockImplementation((path: any) => String(path) === '/.dockerenv' || String(path).includes('.env'))
+    vi.mocked(readFileSync).mockReturnValue('CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1\nANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-5')
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockImplementation(answer as any)
+    const res = await request(app).get('/api/workers').expect(200)
+    expect(res.body.data.workers[0].status).toBe('unknown')
+    expect(res.body.data.healthy).toBe(0)
+  })
+
+  it('R6-3: Docker, Temporal cannot be read -> one warn line with the message, no secret', async () => {
+    vi.mocked(existsSync).mockImplementation((path: any) => String(path) === '/.dockerenv' || String(path).includes('.env'))
+    vi.mocked(readFileSync).mockReturnValue('CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1')
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockRejectedValue(new Error('Temporal not answering'))
+    const warn = vi.spyOn(logger, 'warn')
+    await request(app).get('/api/workers').expect(200)
+    const calls = warn.mock.calls.filter(c => c[1] === 'Failed to get task queue pollers')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][0]).toMatchObject({ err: 'Temporal not answering' })
   })
 
   it('RED: non-Docker environment preserves existing pid-based behaviour (stopped when pid=0)', async () => {
@@ -403,8 +430,8 @@ describe('Docker worker health detection', () => {
     vi.mocked(readFileSync).mockReturnValue(
       'CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1\nANTHROPIC_MODEL=us.anthropic.claude-sonnet-4-5'
     )
-    const { getTaskQueuePollers } = await import('../../../src/services/temporal.js')
-    vi.mocked(getTaskQueuePollers).mockResolvedValue([{ identity: 'worker-1', lastAccessTime: new Date().toISOString() }])
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockResolvedValue([{ identity: 'worker-1', lastAccessTime: new Date().toISOString() }])
 
     const res = await request(app)
       .get('/api/workers')

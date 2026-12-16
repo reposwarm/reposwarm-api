@@ -159,17 +159,37 @@ router.post('/ask', async (req: Request, res: Response) => {
 // ---------------------------------------------------------------------------
 const ASKBOX_URL = process.env['ASKBOX_URL'] || 'http://localhost:8082'
 
+// The askbox decides which models it runs (its table and ASKBOX_ALLOWED_MODELS,
+// which this API cannot see); the API only refuses what no model ID can be,
+// and passes the rest on unchanged. 200: the askbox's own limit.
+const MAX_MODEL_CHARS = 200
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const BAD_MODEL_CHAR = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/
+
+/** Why `model` cannot be sent to the askbox, or undefined when it can (or is absent). */
+export function askModelError(model: unknown): string | undefined {
+  if (model === undefined || model === null) return undefined
+  if (typeof model !== 'string') return 'model must be a string (a model ID or alias)'
+  if (model.length > MAX_MODEL_CHARS) return `model must be at most ${MAX_MODEL_CHARS} characters`
+  if (BAD_MODEL_CHAR.test(model)) return 'model must not hold control characters or line breaks'
+  return undefined
+}
+
 // POST /ask/arch — submit architecture question
 router.post('/ask/arch', async (req: Request, res: Response) => {
-  const { question, repos, adapter } = req.body
+  const { question, repos, adapter, model } = req.body
   if (!question || typeof question !== 'string') {
     return res.status(400).json({ data: { success: false, error: 'question is required' } })
   }
+  const modelError = askModelError(model)
+  if (modelError) return res.status(400).json({ data: { success: false, error: modelError } })
 
   try {
     const body: Record<string, any> = { question }
     if (repos) body.repos = typeof repos === 'string' ? repos.split(',') : repos
     if (adapter) body.adapter = adapter
+    // Empty or blank: no model, as the askbox reads it (its default runs).
+    if (typeof model === 'string' && model.trim()) body.model = model
 
     const response = await fetch(`${ASKBOX_URL}/ask`, {
       method: 'POST',
@@ -180,6 +200,10 @@ router.post('/ask/arch', async (req: Request, res: Response) => {
     if (!response.ok) {
       const detail = await response.text().catch(() => '')
       const requestId = logError(req, new Error(`askbox returned ${response.status}`, { cause: detail }), 'Arch ask rejected')
+      // The askbox answers 400 only for a model it does not run: the caller's to fix.
+      if (response.status === 400 && body.model !== undefined) {
+        return res.status(400).json({ data: { success: false, error: 'the askbox does not run this model; use a model alias (sonnet, opus, haiku, ...) or an ID it allows', requestId } })
+      }
       return res.json({ data: { success: false, error: `askbox returned ${response.status}`, requestId } })
     }
 
@@ -213,6 +237,8 @@ router.get('/ask/arch/:id', async (req: Request, res: Response) => {
         success: true,
         askId: job.id,
         status: job.status,
+        // The model asked for (or the askbox default); once answered, the one it really used.
+        model: typeof job.model === 'string' ? job.model : undefined,
         detail: job.status === 'running' ? `Tool calls: ${job.tool_calls}` : undefined,
         answer: job.answer || undefined,
         error: job.error ? 'Ask failed' : undefined,
@@ -236,7 +262,7 @@ router.get('/ask/arch', async (_req: Request, res: Response) => {
     const raw = await response.json() as any[]
     // Known fields only; a failed job's error text stays out (see GET /ask/arch/:id).
     const jobs = (Array.isArray(raw) ? raw : []).map(j => ({
-      id: j.id, question: j.question, status: j.status, adapter: j.adapter, answer: j.answer ?? null,
+      id: j.id, question: j.question, status: j.status, adapter: j.adapter, model: typeof j.model === 'string' ? j.model : null, answer: j.answer ?? null,
       error: j.error ? 'Ask failed' : null, created_at: j.created_at, started_at: j.started_at ?? null,
       completed_at: j.completed_at ?? null, tool_calls: j.tool_calls ?? 0,
     }))
