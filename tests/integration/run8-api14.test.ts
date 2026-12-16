@@ -183,6 +183,8 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
   const OTHER_SPELLINGS = OTHERS.flatMap(o => [o, o.replace('https://', 'ssh://git@'), o.replace('https://', 'http://')])
   it.each(LITERAL_SCP)('%s: write key (row URL) equals read key (URL as name), and joins no https/ssh key', (url) => {
     expect(nameKey(url)).toBe(docKey(url))
+    // The raw-text key, as on main: no host, so no https/ssh row of git.corp (with or without a path).
+    expect(docKey(url).startsWith('git@')).toBe(true)
     for (const o of OTHER_SPELLINGS) {
       expect(docKey(url), o).not.toBe(docKey(o))
       // No start writes under an scp doc name (starts take http(s) only); its key joins none either.
@@ -198,15 +200,24 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
 
   it.each([
     ['https:user@git.corp:8443/t/a', 'git.corp:8443/t/a'], ['http:user@git.corp:8443/t/a', 'git.corp:8443/t/a'],
-    ['HTTPS:user@git.corp/t/a', 'git.corp/t/a'], ['ssh:user@git.corp:t/a', ''], ['git:user@git.corp:t/a', ''],
+    ['HTTPS:user@git.corp/t/a', 'git.corp/t/a'], ['HTTPS:user@git.corp:8443/t/a', 'git.corp:8443/t/a'], ['ssh:user@git.corp:t/a', ''], ['git:user@git.corp:t/a', ''],
   ])('%s: a known scheme and a colon is never read as scp (key as on main)', (url, mainKey) => {
     // main read these with the URL parser; where it found no host the key is the raw text.
     expect(docKey(url)).toBe(mainKey || url.replace(/^[a-z]+:/i, ''))
     expect(docKey(url)).not.toBe(docKey('https://git.corp/8443/t/a'))
   })
 
-  it.each(['u:pw@git.corp:team/app', 'bob@git.corp:team/app.git', 'httpx:pw@git.corp:team/app'])('%s stays scp', (url) => {
-    expect(docKey(url)).toBe('git.corp/team/app')
+  it.each([
+    ['git+ssh://git@git.corp:2222/t/a', 'git.corp:2222/t/a'], ['ftp://u@git.corp:2121/t/a', 'git.corp:2121/t/a'],
+  ])('%s: another scheme URL (a "/" before "@") is not scp either', (url, key) => {
+    expect(docKey(url)).toBe(key)
+  })
+
+  it.each([
+    ['u:pw@git.corp:team/app', 'git.corp/team/app'], ['bob@git.corp:team/app.git', 'git.corp/team/app'],
+    ['httpx:pw@git.corp:team/app', 'git.corp/team/app'], ['git@git.corp:team..x/a...b', 'git.corp/team..x/a...b'],
+  ])('%s stays scp', (url, key) => {
+    expect(docKey(url)).toBe(key)
   })
 
   it('an scp row named by its own URL is accepted by POST /repos', async () => {
