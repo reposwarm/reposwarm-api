@@ -155,7 +155,7 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
 
   it.each([
     ['github.com scp, mixed case', 'git@github.com:Chalk/Strip-Ansi.git', 'https://github.com/chalk/strip-ansi'],
-    ['scp with a password', 'git:fake-pw@git.corp:team/app.git', 'https://git.corp/team/app'],
+    ['scp with a password', 'bob:fake-pw@git.corp:team/app.git', 'https://git.corp/team/app'],
     ['scp with a leading /', 'git@git.corp:/team/app.git', 'https://git.corp/team/app'],
   ])('%s: an scp row and an https start of the same repo share docs', async (_l, mine, other) => {
     repo('a', mine)
@@ -171,6 +171,42 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
     repo('r', url)
     doc(docRepoName(url), 'hl_overview', 'OWN DOCS')
     expect(await content('r')).toBe('OWN DOCS')
+  })
+
+  // Round 2. git sends an scp path to ssh as typed: '?', '#', '%' and '..'
+  // keep no URL meaning there, so such a row joins no https:// or ssh:// row.
+  const LITERAL_SCP = [
+    'git@git.corp:team/app?x', 'git@git.corp:team/app#x', 'git@git.corp:team/%41pp',
+    'git@git.corp:team/%2e%2e/x', 'git@git.corp:../other/x', 'git@git.corp#x:team/b',
+  ]
+  const OTHERS = ['https://git.corp/team/app', 'https://git.corp/team/App', 'https://git.corp/x', 'https://git.corp/other/x']
+  const OTHER_SPELLINGS = OTHERS.flatMap(o => [o, o.replace('https://', 'ssh://git@'), o.replace('https://', 'http://')])
+  it.each(LITERAL_SCP)('%s: write key (row URL) equals read key (URL as name), and joins no https/ssh key', (url) => {
+    expect(nameKey(url)).toBe(docKey(url))
+    for (const o of OTHER_SPELLINGS) {
+      expect(docKey(url), o).not.toBe(docKey(o))
+      // No start writes under an scp doc name (starts take http(s) only); its key joins none either.
+      expect(nameKey(docRepoName(url)), o).not.toBe(docKey(o))
+    }
+  })
+  it.each(LITERAL_SCP.flatMap(u => OTHERS.map(o => [u, o])))('%s row never shows the docs a start of %s wrote, and is not taken under its doc name', async (url, other) => {
+    repo('a', url)
+    doc(docRepoName(other), 'hl_overview', 'OTHER REPO')
+    expect(await content('a')).toBe(404)
+    expect((await request.post('/v1/repos').set(AUTH).send({ name: docRepoName(other), url })).status).toBe(400)
+  })
+
+  it.each([
+    ['https:user@git.corp:8443/t/a', 'git.corp:8443/t/a'], ['http:user@git.corp:8443/t/a', 'git.corp:8443/t/a'],
+    ['HTTPS:user@git.corp/t/a', 'git.corp/t/a'], ['ssh:user@git.corp:t/a', ''], ['git:user@git.corp:t/a', ''],
+  ])('%s: a known scheme and a colon is never read as scp (key as on main)', (url, mainKey) => {
+    // main read these with the URL parser; where it found no host the key is the raw text.
+    expect(docKey(url)).toBe(mainKey || url.replace(/^[a-z]+:/i, ''))
+    expect(docKey(url)).not.toBe(docKey('https://git.corp/8443/t/a'))
+  })
+
+  it.each(['u:pw@git.corp:team/app', 'bob@git.corp:team/app.git', 'httpx:pw@git.corp:team/app'])('%s stays scp', (url) => {
+    expect(docKey(url)).toBe('git.corp/team/app')
   })
 
   it('an scp row named by its own URL is accepted by POST /repos', async () => {
@@ -254,6 +290,15 @@ describe('R8-5: POST /ask/arch with a model the askbox refuses', () => {
     expect(JSON.stringify(logged[0])).not.toMatch(/stack|"err"/)
     expect(lines.some(l => JSON.parse(l).level >= 50)).toBe(false)
     expect(lines.join('\n')).not.toContain('fake-secret-tok')
+  })
+
+  it('a long askbox text: the warn line keeps its first 300 characters only', async () => {
+    fetchRoutes.push([/:8082\/ask$/, () => fail(400, 'A'.repeat(300) + 'TAIL-PAST-300')])
+    const res = await request.post('/v1/ask/arch').set(AUTH).send({ question: 'q', model: 'claude-nonsense-9' })
+    expect(res.status).toBe(400)
+    const [line] = askLines()
+    expect(line.cause).toBe('A'.repeat(300))
+    expect(lines.join('\n')).not.toContain('TAIL-PAST-300')
   })
 
   it.each([500, 502, 503])('askbox %i: still a server error (level 50)', async (status) => {
