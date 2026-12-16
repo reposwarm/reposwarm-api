@@ -50,6 +50,8 @@ TEMPORAL_NAMESPACE=default
 TEMPORAL_TASK_QUEUE=investigate-task-queue
 COGNITO_USER_POOL_ID=us-east-1_XgaUUc0TG
 COGNITO_REGION=us-east-1
+COGNITO_CLIENT_ID=<app client id; required when COGNITO_USER_POOL_ID is set>
+CORS_ORIGINS=<optional, comma-separated browser origins; default none>
 API_BEARER_TOKEN=<from Secrets Manager>
 LOG_LEVEL=info
 ```
@@ -59,7 +61,7 @@ LOG_LEVEL=info
 Accept EITHER of these in the `Authorization` header:
 
 1. **Cognito JWT** — validate against JWKS for pool `us-east-1_XgaUUc0TG` using `aws-jwt-verify`
-2. **Static Bearer Token** — compare against `API_BEARER_TOKEN` env var (for CLI/M2M)
+2. **Static Bearer Token** — constant-time compare (SHA-256 + `timingSafeEqual`) against `API_BEARER_TOKEN` env var (for CLI/M2M)
 
 **Logic flow:**
 ```

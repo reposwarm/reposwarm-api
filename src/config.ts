@@ -15,6 +15,9 @@ export const config = {
   cognitoRegion: process.env.COGNITO_REGION || 'us-east-1',
   cognitoClientId: process.env.COGNITO_CLIENT_ID || '',
   apiBearerToken: process.env.API_BEARER_TOKEN || '',
+  // Comma-separated browser origins allowed to call the API cross-origin
+  // (e.g. https://ui.example.com). Empty: no cross-origin browser calls.
+  corsOrigins: process.env.CORS_ORIGINS || '',
   ecsClusterName: process.env.ECS_CLUSTER_NAME || '',
   logLevel: process.env.LOG_LEVEL || 'info',
   version: process.env.npm_package_version || '1.0.0'
