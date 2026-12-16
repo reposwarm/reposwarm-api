@@ -523,3 +523,9 @@ export async function endLease(key: string, holder: string): Promise<void> {
     if (!conditionFailed(err)) throw err
   }
 }
+
+/** The run last recorded in a key's lease item, if any. */
+export async function leaseRun(key: string): Promise<LeaseRun | undefined> {
+  const out = await docClient.send(new GetCommand({ TableName: TABLE, Key: leaseKey(key) }))
+  return runOf(out?.Item)
+}

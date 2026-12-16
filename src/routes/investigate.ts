@@ -295,8 +295,17 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
   if (!(await guard.hold())) throw new StartBusy()
   const record = async (run: temporal.OpenRun) => {
     remember(key, run)
-    // Best effort: if the table fails here the other copies still have the second look.
-    await guard.hold(run).catch(err => logger.warn({ err, workflowId }, 'Could not record a run in its start lease'))
+    try {
+      if (await guard.hold(run)) return
+      // Our lease ended while the start was in flight (a stall, or a copy
+      // whose clock is far ahead) and another copy took it: its run, if it
+      // made one, is in the item now. The second look weighs it against ours.
+      logger.warn({ workflowId, key }, 'A start outlived its lease; checking the run another copy recorded')
+      guard.run = await table(dynamodb.leaseRun(key))
+    } catch (err) {
+      // Best effort: if the table fails here the second look still runs.
+      logger.warn({ err, workflowId }, 'Could not record a run in its start lease')
+    }
   }
   try {
     const runId = await temporal.startWorkflow(workflowType, workflowId, [input])

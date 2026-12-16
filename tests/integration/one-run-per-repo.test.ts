@@ -52,6 +52,8 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     staleClosed: new Set<string>(),
     // The start lease items of the DynamoDB table, by key; lease calls made.
     leases: new Map<string, Record<string, any>>(), leaseCalls: 0,
+    // The next start waits on this before it lands (a start in flight a long time).
+    startGate: undefined as undefined | Promise<void>,
     // Lease writes: 'hang' never answers.
     leaseFault: undefined as undefined | 'hang',
   },
@@ -77,6 +79,7 @@ vi.mock('@temporalio/client', async (importOriginal) => {
     async start(type: string, options: any) {
       await new Promise(r => setTimeout(r, 1)) // one server call: let other requests interleave
       temporal.onStart?.()
+      if (temporal.startGate) { const g = temporal.startGate; temporal.startGate = undefined; await g }
       temporal.starts.push({ type, options })
       const id = options.workflowId
       if (temporal.runs.some(r => r.id === id && isOpen(r))) throw new real.WorkflowExecutionAlreadyStartedError('Workflow execution already started', id, type)
@@ -223,8 +226,10 @@ beforeEach(() => {
   temporal.leases.clear()
   temporal.leaseCalls = 0
   temporal.leaseFault = undefined
+  temporal.startGate = undefined
   mockSend.mockImplementation(async (cmd: any) => {
     if (cmd._type === 'Update' && String(cmd.Key?.repository_name).startsWith('_lease_')) return leaseUpdate(cmd)
+    if (cmd._type === 'Get' && String(cmd.Key?.repository_name).startsWith('_lease_')) return { Item: temporal.leases.get(cmd.Key.repository_name) }
     if (cmd._type === 'Get') { const n = cmd.Key.repository_name; return registered[n] ? { Item: { repository_name: n, analysis_timestamp: 0, url: registered[n] } } : {} }
     if (cmd._type === 'Scan') return { Items: Object.entries(registered).map(([n, url]) => ({ repository_name: n, analysis_timestamp: 0, url })) }
     return {}
@@ -995,6 +1000,24 @@ describe('the start lease', () => {
     expect(temporal.starts).toHaveLength(0)
     temporal.leaseFault = undefined
     expect((await single({ repo_name: 'p', repo_url: 'https://github.com/o/lease-hang' })).status).toBe(202)
+  })
+
+  it('a start that outlives its lease (stall, or a copy clock 61 s ahead) while another copy starts: still one run', async () => {
+    const other = await copyOf()
+    temporal.lagMs = 600_000
+    let open!: () => void
+    temporal.startGate = new Promise<void>(r => { open = r })
+    const a = startOn(request, { repo_name: 'is-odd' }).then(r => r) // send it now
+    while (temporal.leaseCalls < 2) await new Promise(r => setTimeout(r, 5)) // A took and renewed its lease
+    await new Promise(r => setTimeout(r, 20))
+    at('2026-12-15T10:01:01Z') // A's lease has run out
+    const b = await startOn(other, { repo_name: 'x', repo_url: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(202)
+    open()
+    const ra = await a
+    expect(ra.status).toBe(409)
+    expect(ra.body.workflowId).toBe(b.body.data.workflowId)
+    expect(openRuns()).toHaveLength(1)
   })
 
   it('lease items are never repo rows (sort key -1, not 0)', async () => {
