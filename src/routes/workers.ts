@@ -10,7 +10,7 @@ import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
 import * as temporalService from '../services/temporal.js'
-import { workerEvidence } from '../services/worker-evidence.js'
+import { workerEvidence, freshPoll } from '../services/worker-evidence.js'
 import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, hostControlEnabled, keepEnv, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
 
 const router = Router()
@@ -286,17 +286,21 @@ async function gatherWorkers(): Promise<WorkerInfo[]> {
     status = envErrors.length > 0 ? 'failed' : 'healthy'
   }
 
-  // Docker-aware health check: when pid=0 in Docker, use Temporal pollers instead
+  // Docker-aware health check: when pid=0 in Docker, use Temporal pollers instead.
+  // Healthy only with a recent poll (freshPoll): Temporal keeps a stopped
+  // worker listed ~5 min. Listed without a recent poll, or Temporal not read: unknown.
   if (pid === 0) {
     const isDocker = existsSync('/.dockerenv') || process.env.DOCKER_COMPOSE === '1'
     if (isDocker) {
       try {
-        const pollers = await temporalService.getTaskQueuePollers(config.temporalTaskQueue)
-        if (pollers && pollers.length > 0) {
+        const pollers = await temporalService.queuePollers(config.temporalTaskQueue, 'workflow')
+        if (pollers.some(p => freshPoll(p.lastAccessTime))) {
           status = envErrors.length > 0 ? 'failed' : 'healthy'
+        } else if (pollers.length > 0) {
+          status = 'unknown'
         }
       } catch {
-        // Fall back to stopped
+        status = 'unknown'
       }
     }
   }

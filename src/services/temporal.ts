@@ -515,14 +515,4 @@ export async function queuePollers(taskQueue: string, type: keyof typeof QUEUE_T
   })
 }
 
-/** Workflow pollers on one queue, or [] when they cannot be read (logged). */
-export async function getTaskQueuePollers(taskQueue: string): Promise<Poller[]> {
-  try {
-    return await queuePollers(taskQueue, 'workflow')
-  } catch (e) {
-    logger.warn({ err: e instanceof TemporalUnavailable ? e.message : e, taskQueue }, 'Failed to get task queue pollers')
-    return []
-  }
-}
-
 export function resetClient() { grpcClient = null }

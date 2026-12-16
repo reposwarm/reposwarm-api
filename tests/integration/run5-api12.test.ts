@@ -319,7 +319,7 @@ describe('R3-8: /workers and /health count the workers Temporal saw poll', () =>
   })
 
   it.each([
-    ['just now', 0, true], ['2 min ago', 2 * 60_000, true], ['4 min ago', 4 * 60_000, false], ['30 s in the future (skew)', -30_000, true], ['5 min in the future', -5 * 60_000, false],
+    ['just now', 0, true], ['80 s ago', 80_000, true], ['2 min ago (R6-3: a stopped worker)', 2 * 60_000, false], ['4 min ago', 4 * 60_000, false], ['30 s in the future (skew)', -30_000, true], ['5 min in the future', -5 * 60_000, false],
   ])('freshPoll: %s -> %s', (_l, age, fresh) => {
     const now = Date.parse('2026-12-16T07:00:00Z')
     expect(freshPoll(new Date(now - (age as number)).toISOString(), now)).toBe(fresh)

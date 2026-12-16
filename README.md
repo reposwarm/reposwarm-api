@@ -24,7 +24,7 @@ npm start       # Production
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/health` | No | Health check |
-| GET/POST | `/repos` | Yes | List/create repos |
+| GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given |
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
 | GET | `/workflows` | Yes | List workflows |
@@ -46,7 +46,7 @@ npm start       # Production
 | GET/PUT | `/config` | Yes | Configuration |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
-| GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible |
+| GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible. A worker is `healthy` only with a poll in the last 90 s; one Temporal still lists without that is `unknown` |
 | GET | `/workers/:id` | Yes | Worker detail |
 | GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on. For a remote worker every entry is `set: false`, `source: "remote worker"` (the API's own env is not shown) |
 | PUT | `/workers/:id/env/:key` | Yes | Set worker env var (RepoSwarm worker settings only, one-line value) |
@@ -254,8 +254,8 @@ The API serves as the gateway for architecture queries powered by the [askbox](h
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | POST | `/ask` | Yes | Quick Q&A about RepoSwarm usage |
-| POST | `/ask/arch` | Yes | Submit architecture question to askbox |
-| GET | `/ask/arch/:id` | Yes | Poll askbox result |
+| POST | `/ask/arch` | Yes | Submit architecture question to askbox. Optional `model` (a model alias or ID, at most 200 characters, one line) is passed to askbox unchanged; a model askbox does not run answers `400` |
+| GET | `/ask/arch/:id` | Yes | Poll askbox result; `model` is the model asked for, then the one that answered |
 
 The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub, using the Claude Agent SDK to reason across `.arch.md` files.
 

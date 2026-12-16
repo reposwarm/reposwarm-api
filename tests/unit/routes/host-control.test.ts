@@ -35,7 +35,7 @@ vi.mock('child_process', async () => {
 })
 
 vi.mock('../../../src/services/temporal.js', () => ({
-  getTaskQueuePollers: vi.fn().mockResolvedValue([]),
+  queuePollers: vi.fn().mockResolvedValue([]),
 }))
 
 const UNRELATED = 4242

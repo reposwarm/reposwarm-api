@@ -7,8 +7,20 @@ import * as temporal from './temporal.js'
 // `<queue>-clone`. Its own `<queue>-worker-<uuid>` queue has a random name
 // Temporal cannot list, so it is not read.
 
-/** A poller counts as alive when it polled this recently. Workers poll again at least every ~70 s while idle. */
-export const FRESH_MS = 3 * 60_000
+/**
+ * A poller counts as alive when it polled this recently. A live worker keeps a
+ * long poll open on each queue it serves; Temporal ends an idle one after
+ * about 60 s and the worker polls again at once, so a live worker's newest
+ * poll is at most ~60 s old. A stopped worker stays in Temporal's poller list
+ * (with its last poll time) for about 5 minutes. So: healthy for at most one
+ * poll window plus 30 s of slack after it stops, then 'unknown' (listed, no
+ * recent poll) until Temporal drops it. 3 minutes here (before) showed a
+ * stopped worker healthy for 3 minutes (AWS e2e run 6).
+ * shortcut: the API has no stop signal from a worker; a just-stopped worker
+ * looks the same as a live one until it misses a poll. Worker heartbeats
+ * (newer Temporal) would close that gap.
+ */
+export const FRESH_MS = 90_000
 // A poll time this far ahead of our clock is clock skew, not evidence.
 const SKEW_MS = 60_000
 

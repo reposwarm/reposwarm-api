@@ -133,3 +133,32 @@ export function unsafeUrlPath(url: string): boolean {
   const raw = url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/)[0]
   return unsafeText(raw) || unsafeText(urlPath(url))
 }
+
+/**
+ * `text` (a repo URL or a name) with any URL userinfo taken out, for answers
+ * and logs: `https://user:pw@host/p`, `https://token@host/p`,
+ * `ssh://git@host/p` -> `//host/p`, any scheme or case, the userinfo up to
+ * the last '@' before the path (a password may hold '@' or %-escapes). A URL
+ * with a raw '/', '?' or '#' in its password does not parse; there everything
+ * from the first '//' to the last '@' goes. The scp form keeps
+ * its user (git@host:path) and drops a password (user:pw@host:path -> user@host:path).
+ * The stored value is never changed: the worker clones with it.
+ * shortcut: a token used as the scp user name (tok@host:path) is kept; no git host takes that form.
+ */
+export function withoutUserinfo(text: string): string {
+  if (typeof text !== 'string') return text
+  let out = text.replace(/\/\/[^/?#]*@/g, '//')
+  const from = out.indexOf('//'), at = out.lastIndexOf('@')
+  if (from >= 0 && at > from && !parses(out)) out = out.slice(0, from + 2) + out.slice(at + 1)
+  return out.replace(/^([^@/\s:]+):[^@/\s]*@(?=[^:/\s]+:)/, '$1@')
+}
+
+function parses(url: string): boolean {
+  try { new URL(url); return true } catch { return false }
+}
+
+/** True when `text` holds URL userinfo that withoutUserinfo would take out. */
+export function hasUserinfo(text: string): boolean {
+  return withoutUserinfo(text) !== text
+}
+
