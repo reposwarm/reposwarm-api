@@ -20,7 +20,9 @@ router.get('/health', async (_req, res) => {
         namespace: config.temporalNamespace,
         taskQueue: config.temporalTaskQueue
       },
-      dynamodb: { connected: dynHealth },
+      // startLease: whether starts can use the shared lease (one run per
+      // repo across API copies); false means each copy guards only itself.
+      dynamodb: { connected: dynHealth, startLease: { ...dynamodb.startLease } },
       worker: {
         connected: tempHealth,
         count: tempHealth ? 1 : 0

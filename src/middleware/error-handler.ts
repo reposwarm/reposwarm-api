@@ -69,6 +69,8 @@ export function errorHandler(err: any, req: Request, res: Response, _next: NextF
     // Not next(err): Express's default handler prints the raw stack to stderr.
     return res.end()
   }
+  // A retryable answer may say when (seconds), e.g. Temporal's rate limit.
+  if (err instanceof PublicError && Number.isInteger((err as any).retryAfter)) res.set('Retry-After', String((err as any).retryAfter))
   sendError(req, res, status, publicMessage(err, status), err)
 }
 

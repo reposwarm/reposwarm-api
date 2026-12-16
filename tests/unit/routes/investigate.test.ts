@@ -40,6 +40,8 @@ const { mockWorkerEnv } = vi.hoisted(() => ({ mockWorkerEnv: vi.fn(() => ({}) as
 vi.mock('../../../src/utils/inference.js', () => ({ readWorkerEnv: mockWorkerEnv }))
 
 vi.mock('../../../src/services/dynamodb.js', () => ({
+  // the start lease: always free in these tests
+  takeLease: vi.fn().mockResolvedValue({}), holdLease: vi.fn().mockResolvedValue(true), endLease: vi.fn().mockResolvedValue(undefined), startLease: { usable: true }, tableErrorKind: () => 'other' as const,
   getRepo: mockGetRepo,
   listRepos: mockListRepos,
   putRepo: vi.fn(),
@@ -70,7 +72,7 @@ vi.mock('@aws-sdk/client-codecommit', () => ({
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return {
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(),
     workflow: {
       start: vi.fn().mockResolvedValue({ workflowId: 'wf-1' }),
       getHandle: vi.fn().mockReturnValue({ terminate: vi.fn() }),

@@ -459,3 +459,120 @@ export async function deleteApiToken(id: string): Promise<void> {
     Key: { repository_name: `_api_token_${id}`, analysis_timestamp: 0 }
   }))
 }
+
+// ── Start leases (one start of a repo at a time across API copies) ─────────
+// One item per repo key: `_lease_<key>`, sort key -1 (never 0, so repo, wiki
+// and prompt scans skip it). `expires_at` (ms) ends a lease by itself; `run_*`
+// is the last run a holder started, kept after the lease ends, so the next
+// holder can ask Temporal about it even while the visibility list lags.
+
+export interface LeaseRun { workflowId: string; runId: string; startTime: string }
+
+const leaseKey = (key: string) => ({ repository_name: `_lease_${key}`, analysis_timestamp: -1 })
+const conditionFailed = (err: any) => err?.name === 'ConditionalCheckFailedException'
+function runOf(item: Record<string, any> | undefined): LeaseRun | undefined {
+  return item && typeof item.run_workflow_id === 'string'
+    ? { workflowId: item.run_workflow_id, runId: String(item.run_id ?? ''), startTime: String(item.run_start ?? '') }
+    : undefined
+}
+
+/** Take the lease if nobody holds it (or theirs expired). Returns the last recorded run, or false if held. */
+export async function takeLease(key: string, holder: string, ms: number): Promise<{ run?: LeaseRun } | false> {
+  const now = Date.now()
+  try {
+    const out = await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: 'SET holder = :h, expires_at = :e',
+      ConditionExpression: 'attribute_not_exists(expires_at) OR expires_at < :now',
+      ExpressionAttributeValues: { ':h': holder, ':e': now + ms, ':now': now },
+      ReturnValues: 'ALL_NEW',
+    }))
+    return { run: runOf(out?.Attributes) }
+  } catch (err) {
+    if (conditionFailed(err)) return false
+    throw err
+  }
+}
+
+/** Extend our lease, and record our run when given. False if it is no longer ours. */
+export async function holdLease(key: string, holder: string, ms: number, run?: LeaseRun): Promise<boolean> {
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: run ? 'SET expires_at = :e, run_workflow_id = :w, run_id = :r, run_start = :s' : 'SET expires_at = :e',
+      ConditionExpression: 'holder = :h',
+      ExpressionAttributeValues: { ':h': holder, ':e': Date.now() + ms, ...(run ? { ':w': run.workflowId, ':r': run.runId, ':s': run.startTime } : {}) },
+    }))
+    return true
+  } catch (err) {
+    if (conditionFailed(err)) return false
+    throw err
+  }
+}
+
+/** End our lease now (the recorded run stays). A lease already taken over is left alone. */
+export async function endLease(key: string, holder: string): Promise<void> {
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: 'SET expires_at = :zero',
+      ConditionExpression: 'holder = :h',
+      ExpressionAttributeValues: { ':h': holder, ':zero': 0 },
+    }))
+  } catch (err) {
+    if (!conditionFailed(err)) throw err
+  }
+}
+
+/** The run last recorded in a key's lease item, if any. */
+export async function leaseRun(key: string): Promise<LeaseRun | undefined> {
+  const out = await docClient.send(new GetCommand({ TableName: TABLE, Key: leaseKey(key) }))
+  return runOf(out?.Item)
+}
+
+// ── How a table error should be answered ───────────────────────────────────
+
+const SETUP_ERRORS = new Set(['AccessDeniedException', 'ResourceNotFoundException'])
+// A ValidationException is setup only when it is about the table's key
+// schema (a table keyed differently), which no key value can cause. Any
+// other (a key or item too large, a bad value) is about this one request.
+const KEY_SCHEMA = /key element does not match the schema|required keys? (was|were) not given a value|type mismatch for key/i
+const TRANSIENT_ERRORS = new Set([
+  'ThrottlingException', 'ProvisionedThroughputExceededException', 'RequestLimitExceeded', 'LimitExceededException',
+  'InternalServerError', 'ServiceUnavailable', 'ServiceUnavailableException', 'TransactionConflictException',
+  'TimeoutError', 'RequestTimeout', 'RequestTimeoutException',
+  // Short-lived credentials that ran out before the SDK refreshed them.
+  'ExpiredTokenException', 'ExpiredToken',
+  // The SDK could not load credentials (a metadata endpoint slow or down).
+  'CredentialsProviderError', 'ProviderError', 'TokenProviderError',
+  // STS and the identity provider behind the credentials, busy or down.
+  'Throttling', 'IDPCommunicationError',
+])
+// Credentials the table does not accept at all: a setup problem, but not one
+// the lease fallback is for (every other table use fails too): 502.
+const REFUSED_ERRORS = new Set(['UnrecognizedClientException', 'InvalidSignatureException', 'MissingAuthenticationTokenException', 'IncompleteSignatureException'])
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'ERR_HTTP2_STREAM_ERROR', 'ERR_HTTP2_SESSION_ERROR'])
+
+/**
+ * 'setup': the table or role cannot do this at all (wrong key schema, no
+ * permission, no table); retrying will not help. 'invalid': the table
+ * refused this one request (a ValidationException not about the key schema). 'refused': the credentials
+ * are not accepted at all. 'transient': slow, busy,
+ * failing or unreachable; retrying may. 'other': anything else.
+ */
+export function tableErrorKind(err: any): 'setup' | 'refused' | 'transient' | 'invalid' | 'other' {
+  const name = String(err?.name ?? '')
+  const http = Number(err?.$metadata?.httpStatusCode)
+  // A server-side fault is transient whatever its name.
+  if (http >= 500 || err?.$fault === 'server') return 'transient'
+  if (name === 'ValidationException') return KEY_SCHEMA.test(String(err?.message ?? '')) ? 'setup' : 'invalid'
+  if (SETUP_ERRORS.has(name)) return 'setup'
+  if (REFUSED_ERRORS.has(name)) return 'refused'
+  if (TRANSIENT_ERRORS.has(name) || TRANSIENT_ERRORS.has(String(err?.cause?.name ?? '')) || err?.$retryable) return 'transient'
+  if (NETWORK_CODES.has(String(err?.code ?? '')) || NETWORK_CODES.has(String(err?.cause?.code ?? ''))) return 'transient'
+  return 'other'
+}
+
+/** Whether the start lease can be used on this table, as last seen (shown on /health). */
+export const startLease: { usable: boolean; reason?: string; since?: string } = { usable: true }

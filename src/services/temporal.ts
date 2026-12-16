@@ -33,16 +33,32 @@ function normalizeStatus(raw: string): string {
 // A Temporal call (HTTP or gRPC) that takes longer than this is given up (503).
 const HTTP_TIMEOUT_MS = config.temporalTimeoutMs
 
-/** Temporal is down, slow or failing: 503, nothing was started. */
+/** Temporal is down, slow, busy or failing: 503. A start route says nothing was started. */
 export class TemporalUnavailable extends PublicError {
   status = 503
-  constructor(cause?: unknown, message = 'The workflow service (Temporal) did not answer; nothing was started. Try again.') { super(message, { cause }) }
+  constructor(cause?: unknown, message = 'The workflow service (Temporal) did not answer. Try again.') { super(message, { cause }) }
+}
+
+/** Temporal's rate limit (HTTP 429, e.g. "namespace rate limit exceeded"): 503 with Retry-After. */
+export class TemporalBusy extends TemporalUnavailable {
+  retryAfter = 2
+  constructor(cause?: unknown, message = 'The workflow service (Temporal) is busy (rate limit). Try again in a few seconds.') { super(cause, message) }
 }
 
 /** A start Temporal did not answer in time: it may still land. */
 export class StartUnknown extends TemporalUnavailable {
   constructor(cause: unknown, readonly workflowId: string) {
     super(cause, 'The workflow service (Temporal) did not answer in time; the run may have started. Check the workflow list before you try again.')
+  }
+}
+
+const START_MARGIN_MS = 1000
+
+/** Temporal's HTTP API refused the API itself (401/403): a setup problem, not a missing workflow. */
+export class TemporalForbidden extends PublicError {
+  status = 502
+  constructor(httpStatus: number) {
+    super(`The workflow service (Temporal) refused the API's request (HTTP ${httpStatus}); nothing was started. Check TEMPORAL_HTTP_URL and any access rule in front of it.`)
   }
 }
 
@@ -68,6 +84,11 @@ async function temporalGet(path: string): Promise<any> {
     // httpStatus, not status: the error handler answers with `status`, and
     // only the workflow reads below turn Temporal's 404 into ours.
     if (res.status >= 500) throw new TemporalUnavailable(err)
+    if (res.status === 429) throw new TemporalBusy(err)
+    if (res.status === 401 || res.status === 403) {
+      logger.warn({ err }, 'Temporal HTTP API refused the request')
+      throw new TemporalForbidden(res.status)
+    }
     throw err
   }
   try {
@@ -82,6 +103,12 @@ async function temporalGet(path: string): Promise<any> {
 function grpcUnavailable(err: any): boolean {
   const code = err?.code ?? err?.cause?.code
   return err instanceof TimedOut || code === 14 || code === 4 || err?.name === 'TransportError'
+}
+
+// gRPC RESOURCE_EXHAUSTED (8), on the error or its cause: Temporal's rate
+// limit. The server refuses before it acts, so a start was not created.
+function grpcBusy(err: any): boolean {
+  return (err?.code ?? err?.cause?.code) === 8
 }
 
 /** Temporal has no workflow (or run) with this id: the route answers 404. */
@@ -102,7 +129,8 @@ function runQuery(runId?: string): string {
 }
 
 export async function listWorkflows(limit = 50, enrichFailed = false): Promise<{ executions: WorkflowExecution[] }> {
-  const data = await temporalGet(`/workflows?maximumPageSize=${limit}`)
+  // pageSize: the name Temporal's HTTP API takes (maximumPageSize is ignored).
+  const data = await temporalGet(`/workflows?pageSize=${limit}`)
   const executions: WorkflowExecution[] = (data.executions || []).map((exec: any) => {
     const startTime = exec.startTime || ''
     const status = normalizeStatus(exec.status || 'Running')
@@ -285,17 +313,21 @@ export async function getWorkflowHistory(workflowId: string, runId?: string): Pr
 export async function startWorkflow(workflowType: string, workflowId: string, args: any[]): Promise<string> {
   try {
     const client = await getGrpcClient()
-    const handle = await bounded(client.workflow.start(workflowType, {
+    // The server gets a deadline too, so a start it has not taken in by
+    // then fails there instead of landing later, after the next start looked.
+    // Our own timer fires a little after it.
+    const handle = await within(client.withDeadline(Date.now() + HTTP_TIMEOUT_MS, () => client.workflow.start(workflowType, {
       taskQueue: config.temporalTaskQueue,
       workflowId,
       args,
       workflowIdConflictPolicy: 'FAIL',
       workflowIdReusePolicy: 'ALLOW_DUPLICATE',
-    }))
+    })), HTTP_TIMEOUT_MS + START_MARGIN_MS, () => new TimedOut())
     return handle.firstExecutionRunId
   } catch (e) {
     // Sent but not answered, or the connection dropped: the start may still
     // have landed (UNAVAILABLE can come after the server created the run).
+    if (grpcBusy(e)) throw new TemporalBusy(e)
     if (grpcUnavailable(e)) throw new StartUnknown(e, workflowId)
     throw e
   }
@@ -310,14 +342,32 @@ export interface OpenRun { workflowId: string; runId: string; startTime: string 
  * both take (Temporal 1.29, the version the deploy templates pin). The list
  * lags a start by the visibility delay (usually well under a second).
  */
-export async function listOpenRuns(workflowType: string): Promise<OpenRun[]> {
+// A server without workflow pause (Temporal 1.29.7 on AWS) answers 400 to
+// ExecutionStatus='Paused'. After that, the paused list is skipped for this long.
+const PAUSED_SKIP_MS = 10 * 60_000
+let pausedRefusedAt = -Infinity
+/** Tests only: forget a refused paused list. */
+export function forgetPausedRefusal() { pausedRefusedAt = -Infinity }
+
+/**
+ * withPaused: false skips the paused list (the second look after a start: a
+ * run cannot be paused before the first look and unseen there).
+ */
+export async function listOpenRuns(workflowType: string, withPaused = true): Promise<OpenRun[]> {
   const running = await listRuns(workflowType, 'Running')
-  // A paused run is open too. Servers without workflow pause may refuse the
-  // value; then there are no paused runs to find.
-  const paused = await listRuns(workflowType, 'Paused').catch(err => {
-    logger.debug({ err }, 'Paused-run list refused; treating as none')
-    return []
-  })
+  // A paused run is open too. Servers without workflow pause refuse the
+  // value (400); then there are no paused runs to find. Any other failure
+  // (429, 5xx, timeout) fails the look, as the running list does.
+  if (!withPaused || performance.now() - pausedRefusedAt < PAUSED_SKIP_MS) return running
+  let paused: OpenRun[]
+  try {
+    paused = await listRuns(workflowType, 'Paused')
+  } catch (err: any) {
+    if (err?.httpStatus !== 400) throw err
+    pausedRefusedAt = performance.now()
+    logger.info('Temporal refused the paused-run list (no workflow pause on this server); skipping it for 10 minutes')
+    return running
+  }
   return [...running, ...paused.filter(p => !running.some(r => r.runId === p.runId))]
 }
 
@@ -330,7 +380,7 @@ async function listRuns(workflowType: string, status: string): Promise<OpenRun[]
   for (let page = 0; ; page++) {
     // More open runs than we read means a run we did not see: fail the start, do not guess.
     if (page >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES * 1000} ${status} ${workflowType} runs`)
-    const data = await temporalGet(`/workflows?query=${query}&maximumPageSize=1000${token ? `&nextPageToken=${encodeURIComponent(token)}` : ''}`)
+    const data = await temporalGet(`/workflows?query=${query}&pageSize=1000${token ? `&nextPageToken=${encodeURIComponent(token)}` : ''}`)
     for (const e of data.executions || []) {
       // Check each row against the query: a server or proxy that ignored
       // `query` would list closed runs and other types too.
@@ -383,6 +433,7 @@ export async function describeRun(workflowId: string, runId?: string): Promise<{
     return { status: info.status?.name || 'UNKNOWN', startTime: new Date(info.startTime).toISOString(), runId: info.runId ?? runId ?? '' }
   } catch (e) {
     if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcBusy(e)) throw new TemporalBusy(e)
     if (grpcUnavailable(e)) throw new TemporalUnavailable(e)
     throw e
   }
@@ -401,15 +452,16 @@ export class RunClosed extends PublicError {
  */
 export async function terminateWorkflow(workflowId: string, reason?: string, runId?: string): Promise<void> {
   const client = await getGrpcClient()
-  if (runId) {
-    const { status } = await describeRun(workflowId, runId)
-    if (status !== 'RUNNING' && status !== 'PAUSED') throw new RunClosed(status)
-  }
+  // With or without runId: a closed run is 409, an unknown one 404 (describe
+  // without runId asks about the id's latest run, the one terminate would end).
+  const { status } = await describeRun(workflowId, runId)
+  if (status !== 'RUNNING' && status !== 'PAUSED') throw new RunClosed(status)
   const handle = client.workflow.getHandle(workflowId, runId)
   try {
     await bounded(handle.terminate(reason || 'Terminated via API'))
   } catch (e) {
     if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcBusy(e)) throw new TemporalBusy(e, 'The workflow service (Temporal) is busy (rate limit); the run was not ended. Try again in a few seconds.')
     if (grpcUnavailable(e)) throw new TemporalUnavailable(e, 'The workflow service (Temporal) did not answer; the run may not have ended. Try again.')
     throw e
   }
@@ -417,7 +469,7 @@ export async function terminateWorkflow(workflowId: string, reason?: string, run
 
 export async function healthCheck(): Promise<boolean> {
   try {
-    await temporalGet('/workflows?maximumPageSize=1')
+    await temporalGet('/workflows?pageSize=1')
     return true
   } catch (e) {
     logger.error({ err: e }, 'Temporal health check failed')

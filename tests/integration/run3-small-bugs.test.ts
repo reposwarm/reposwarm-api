@@ -12,7 +12,7 @@ const { AUTH_TOKEN } = vi.hoisted(() => {
   return { AUTH_TOKEN: 'fake-api-token-0123456789abcdef' }
 })
 
-const { mockSend, mockFetch, mockTerminate } = vi.hoisted(() => ({ mockSend: vi.fn(), mockFetch: vi.fn(), mockTerminate: vi.fn() }))
+const { mockSend, mockFetch, mockTerminate, mockDescribe } = vi.hoisted(() => ({ mockSend: vi.fn(), mockFetch: vi.fn(), mockTerminate: vi.fn(), mockDescribe: vi.fn() }))
 
 vi.mock('aws-jwt-verify', () => ({
   CognitoJwtVerifier: { create: vi.fn().mockReturnValue({ verify: vi.fn().mockRejectedValue(new Error('Invalid')) }) }
@@ -30,7 +30,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: { getHandle: () => ({ terminate: mockTerminate }) } } })
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: { getHandle: () => ({ terminate: mockTerminate, describe: mockDescribe }) } } })
 }))
 vi.mock('child_process', () => ({
   execSync: vi.fn(() => { throw new Error('execSync is stubbed in tests') }),
@@ -62,6 +62,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   mockFetch.mockReset()
   mockSend.mockReset()
+  mockDescribe.mockReset().mockResolvedValue({ runId: 'r1', status: { name: 'RUNNING' }, startTime: new Date('2026-12-15T10:00:00Z') })
   logged = []
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
@@ -90,18 +91,29 @@ describe('R3-4: a workflow Temporal does not know answers 404', () => {
   })
 
   it('POST /v1/workflows/nope/terminate -> 404 (WorkflowNotFoundError)', async () => {
-    mockTerminate.mockRejectedValue(new WorkflowNotFoundError('workflow execution already completed', 'nope', undefined))
+    mockDescribe.mockRejectedValue(new WorkflowNotFoundError('workflow not found', 'nope', undefined))
     const res = await request.post('/v1/workflows/nope/terminate').set(AUTH).send({})
     expect(res.status).toBe(404)
     expect(res.body).toEqual({ error: 'Workflow not found', requestId: expect.any(String) })
     expectNoInternals(res)
   })
 
+  it('R4-8: terminate of a closed workflow with no runId answers 409, as with a runId', async () => {
+    mockDescribe.mockResolvedValue({ runId: 'r9', status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') })
+    for (const body of [{}, { runId: 'r9' }]) {
+      const res = await request.post('/v1/workflows/done-1/terminate').set(AUTH).send(body)
+      expect(res.status).toBe(409)
+      expect(res.body.error).toBe('Workflow run is not running (completed); nothing to terminate')
+    }
+    expect(mockTerminate).not.toHaveBeenCalled()
+  })
+
   it.each(['/v1/workflows/x/history', '/v1/workflows/x'])('a Temporal server error on GET %s answers 503, not 404', async (path) => {
     mockFetch.mockResolvedValue(temporal500())
     const res = await request.get(path).set(AUTH)
     expect(res.status).toBe(503)
-    expect(res.body).toEqual({ error: 'The workflow service (Temporal) did not answer; nothing was started. Try again.', requestId: expect.any(String) })
+    // A read route does not talk about starts (R4-8).
+    expect(res.body).toEqual({ error: 'The workflow service (Temporal) did not answer. Try again.', requestId: expect.any(String) })
     expectNoInternals(res)
   })
 

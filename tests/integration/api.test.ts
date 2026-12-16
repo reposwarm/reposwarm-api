@@ -40,10 +40,10 @@ vi.mock('@aws-sdk/client-codecommit', () => ({
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return {
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(),
     workflow: {
       start: mockWorkflowStart,
-      getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate, describe: async () => ({ status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) })
+      getHandle: vi.fn().mockImplementation((id: string) => ({ terminate: mockTerminate, describe: async () => ({ status: { name: id === 'wf-1' ? 'RUNNING' : 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) })) // wf-1: the run the terminate rows end
     }
   } })
 }))

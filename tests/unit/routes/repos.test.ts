@@ -78,7 +78,7 @@ vi.mock('@aws-sdk/client-codecommit', () => ({
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return {
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(),
     workflow: {
       start:     vi.fn().mockResolvedValue({ workflowId: 'wf-1' }),
       getHandle: vi.fn().mockReturnValue({ terminate: vi.fn() })
