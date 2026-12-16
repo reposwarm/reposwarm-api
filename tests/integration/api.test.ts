@@ -43,7 +43,7 @@ vi.mock('@temporalio/client', () => ({
   Client: vi.fn().mockImplementation(function () { return {
     workflow: {
       start: mockWorkflowStart,
-      getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate })
+      getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate, describe: async () => ({ status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) })
     }
   } })
 }))
@@ -324,7 +324,8 @@ describe('GET /workflows/status', () => {
     expect(res.body.data.status).toBe('Running')
     // Verify that the fetch was called with URL-encoded workflow ID
     expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining(encodeURIComponent(workflowId))
+      expect.stringContaining(encodeURIComponent(workflowId)),
+      expect.anything()
     )
   })
 
@@ -372,6 +373,7 @@ describe('POST /workflows/:id/terminate', () => {
 describe('POST /investigate/single', () => {
   it('starts a single investigation', async () => {
     mockSend.mockResolvedValueOnce({ Item: { repository_name: 'test', url: 'https://example.com' } })
+    mockFetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ executions: [] }) }) // nothing open
     const res = await request.post('/investigate/single').set(AUTH).send({ repo_name: 'test' })
     expect(res.status).toBe(202)
     expect(res.body.data.workflowId).toContain('investigate-single-test')
@@ -385,6 +387,7 @@ describe('POST /investigate/single', () => {
 
 describe('POST /investigate/daily', () => {
   it('starts daily investigation', async () => {
+    mockFetch.mockResolvedValue({ ok: true, json: () => Promise.resolve({ executions: [] }) }) // nothing open
     const res = await request.post('/investigate/daily').set(AUTH)
     expect(res.status).toBe(202)
     expect(res.body.data.workflowId).toContain('investigate-daily')

@@ -14,9 +14,11 @@ import { fileURLToPath } from 'url'
 
 const { mockStartWorkflow } = vi.hoisted(() => ({ mockStartWorkflow: vi.fn() }))
 vi.mock('../../src/utils/inference.js', () => ({ readWorkerEnv: vi.fn(() => ({})) }))
-vi.mock('../../src/services/temporal.js', () => ({ startWorkflow: mockStartWorkflow }))
+// The real error classes; only the calls are stubbed.
+vi.mock('../../src/services/temporal.js', async (importOriginal) => ({ ...(await importOriginal<object>()), startWorkflow: mockStartWorkflow, listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'COMPLETED', startTime: '2026-12-15T10:00:00.000Z' }) }))
 vi.mock('../../src/services/dynamodb.js', () => ({
   getRepo: vi.fn().mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' }),
+  listRepos: vi.fn().mockResolvedValue([{ name: 'my-repo', url: 'https://github.com/org/my-repo' }]),
 }))
 
 import investigateRouter from '../../src/routes/investigate.js'

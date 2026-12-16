@@ -31,7 +31,10 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: { start: mockWorkflowStart } } })
+  Client: vi.fn().mockImplementation(function () { return { workflow: {
+    start: mockWorkflowStart,
+    getHandle: () => ({ describe: async () => ({ status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) }), // status: so a start remembered by an earlier test counts as closed
+  } } })
 }))
 // Safety on a shared host: nothing here may signal or spawn a real process.
 vi.mock('child_process', () => ({
@@ -39,6 +42,9 @@ vi.mock('child_process', () => ({
   execFileSync: vi.fn(() => { throw new Error('execFileSync is stubbed in tests') }),
   spawn: vi.fn(() => { throw new Error('spawn is stubbed in tests') }),
 }))
+
+// Temporal's visibility list: nothing open.
+vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ executions: [] }) })))
 
 import supertest from 'supertest'
 import { WorkflowExecutionAlreadyStartedError, WorkflowNotFoundError, NamespaceNotFoundError, ServiceError } from '@temporalio/client'
@@ -66,8 +72,10 @@ beforeEach(() => {
   vi.clearAllMocks()
   logged = []
   // every repo is registered with a URL
-  mockSend.mockImplementation(async (cmd: any) => ({ Item: { name: cmd.Key?.name, url: `https://github.com/o/${cmd.Key?.name}` } }))
-  mockWorkflowStart.mockResolvedValue({ workflowId: 'wf' })
+  mockSend.mockImplementation(async (cmd: any) => cmd._type === 'Get'
+    ? { Item: { repository_name: cmd.Key.repository_name, url: `https://github.com/o/${cmd.Key.repository_name}` } }
+    : { Items: ['is-obj', 'a', 'b'].map(n => ({ repository_name: n, analysis_timestamp: 0, url: `https://github.com/o/${n}` })) })
+  mockWorkflowStart.mockResolvedValue({ workflowId: 'wf', firstExecutionRunId: 'r1' })
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
     vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => { logged.push(JSON.stringify(args)) }) as any)
@@ -154,10 +162,27 @@ describe('a normal start keeps its old answer', () => {
 const OTHER: Array<[string, () => Error]> = [
   ['NOT_FOUND (WorkflowNotFoundError)', () => new WorkflowNotFoundError('fake detail at /app/x.js:1', 'wf', undefined)],
   ['namespace not found (NamespaceNotFoundError)', () => new NamespaceNotFoundError('fake-namespace')],
-  ['DEADLINE_EXCEEDED (code 4)', () => grpc(4, 'DEADLINE_EXCEEDED')],
-  ['UNAVAILABLE (code 14)', () => grpc(14, 'UNAVAILABLE')],
   ['plain Error', () => new Error('fake detail at /app/dist/services/temporal.js:200')],
 ]
+
+// Temporal down or too slow on the start itself: a plain 503. The start may
+// have landed (a deadline passed, or the connection dropped after it), and
+// the answer says so.
+const DOWN: Array<[string, () => Error, RegExp]> = [
+  ['DEADLINE_EXCEEDED (code 4)', () => grpc(4, 'DEADLINE_EXCEEDED'), /did not answer in time; the run may have started/],
+  ['UNAVAILABLE (code 14)', () => grpc(14, 'UNAVAILABLE'), /did not answer in time; the run may have started/],
+]
+
+describe('Temporal down on start: 503 with a plain message', () => {
+  it.each(DOWN)('%s: single and daily batch answer 503', async (_name, make, text) => {
+    mockWorkflowStart.mockRejectedValue(make())
+    for (const res of [await single(), await dailyBatch()]) {
+      expect(res.status).toBe(503)
+      expect(res.body.error).toMatch(text)
+      expectNoInternals(res)
+    }
+  })
+})
 
 describe('other Temporal errors: unchanged answers', () => {
   it.each(OTHER)('%s: single and daily batch answer 500 Internal server error', async (_name, make) => {
@@ -170,7 +195,7 @@ describe('other Temporal errors: unchanged answers', () => {
     }
   })
 
-  it.each(OTHER)('%s: daily list answers 503 with each repo failed', async (_name, make) => {
+  it.each([...OTHER, ...DOWN.map(([n, m]) => [n, m] as [string, () => Error])])('%s: daily list answers 503 with each repo failed', async (_name, make) => {
     mockWorkflowStart.mockRejectedValue(make())
     const res = await dailyList(['a'])
     expect(res.status).toBe(503)

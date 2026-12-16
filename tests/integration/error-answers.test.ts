@@ -94,6 +94,7 @@ afterEach(() => { vi.restoreAllMocks(); delete process.env.GITHUB_TOKEN })
 describe('central error handler', () => {
   it('Temporal start failure: generic 500 with a request id, no message/stack/token (NH-5)', async () => {
     mockSend.mockResolvedValue({ Item: undefined })
+    mockFetch.mockResolvedValue({ ok: true, json: async () => ({ executions: [] }) }) // nothing open
     mockWorkflowStart.mockRejectedValueOnce(poisoned())
     const res = await request.post('/investigate/single').set(AUTH).send({ repo_name: 'r', repo_url: 'https://example.com/r.git' })
     expect(res.status).toBe(500)
@@ -117,10 +118,11 @@ describe('central error handler', () => {
     expectNoLeak(res)
   })
 
-  it('Temporal HTTP down: generic 500, the upstream body is not echoed', async () => {
+  it('Temporal HTTP down: plain 503, the upstream body is not echoed', async () => {
     mockFetch.mockResolvedValueOnce({ ok: false, status: 503, text: async () => `upstream said token=${UPSTREAM_TOKEN}` })
     const res = await request.get('/workflows').set(AUTH)
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(503)
+    expect(res.body.error).toMatch(/Temporal\) did not answer/)
     expectNoLeak(res)
   })
 

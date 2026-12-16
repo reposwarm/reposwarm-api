@@ -230,7 +230,34 @@ function readLogTail(service: string, lines: number): string[] {
   return []
 }
 
+// The API runs as an ECS task or a Kubernetes pod (the platform sets these)
+// and has no worker .env: the worker runs in its own task or pod, so this
+// host's files, processes and env say nothing about it. Docker Compose and
+// local installs never set these, so they keep the checks below.
+function remoteWorker(): boolean {
+  const orchestrated = !!(process.env.ECS_CONTAINER_METADATA_URI_V4 || process.env.ECS_CONTAINER_METADATA_URI || process.env.KUBERNETES_SERVICE_HOST)
+  return orchestrated && !existsSync(workerEnvPath())
+}
+
+const REMOTE_ENV = 'not visible (remote worker)'
+
+// A remote worker as far as the API can see it: Temporal's pollers on the
+// task queue (a worker polled lately) and nothing else.
+async function remoteWorkerInfo(): Promise<WorkerInfo> {
+  const pollers = await temporalService.getTaskQueuePollers(config.temporalTaskQueue)
+  return {
+    name: 'worker-1',
+    identity: 'investigate-worker-1',
+    status: pollers.length > 0 ? 'healthy' : 'stopped',
+    taskQueue: config.temporalTaskQueue,
+    envStatus: REMOTE_ENV,
+    envErrors: [],
+    remote: true,
+  }
+}
+
 async function gatherWorkers(): Promise<WorkerInfo[]> {
+  if (remoteWorker()) return [await remoteWorkerInfo()]
   const envPath = workerEnvPath()
   const envVars = readEnvFile(envPath)
   const hostname = os.hostname()
@@ -381,6 +408,13 @@ function plainSetting(key: string, value: string): boolean {
 // full (model IDs, CLAUDE_CODE_USE_BEDROCK, AWS_REGION: the CLI's doctor reads
 // them) but keeps credentials masked. `revealed` says whether secrets were shown.
 router.get('/workers/:id/env', async (req: Request, res: Response) => {
+  if (remoteWorker()) {
+    // This API's own env is not the worker's: show the known keys as not
+    // visible instead of reading process.env.
+    const entries: EnvEntry[] = [...new Set(getKnownEnvVars())].map(key => ({ key, value: REMOTE_ENV, source: 'remote worker', set: false }))
+    res.json({ data: { envFile: null, entries, revealed: false, remote: true } })
+    return
+  }
   const askedReveal = req.query.reveal === 'true'
   const revealSecrets = askedReveal && !!req.user && hostControlEnabled()
   const envPath = workerEnvPath()

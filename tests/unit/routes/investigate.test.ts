@@ -21,14 +21,17 @@ process.env.LOG_LEVEL = 'silent'
 process.env.API_BEARER_TOKEN = 'test-token'
 
 // ── hoist mock references ────────────────────────────────────────────────────
-const { mockStartWorkflow, mockGetRepo } = vi.hoisted(() => ({
+const { mockStartWorkflow, mockGetRepo, mockListRepos } = vi.hoisted(() => ({
   mockStartWorkflow: vi.fn(),
   mockGetRepo: vi.fn(),
+  mockListRepos: vi.fn(async () => [] as { name: string; url: string }[]),
 }))
 
 // ── mock temporal (no real Temporal server) ──────────────────────────────────
-vi.mock('../../../src/services/temporal.js', () => ({
+vi.mock('../../../src/services/temporal.js', async (importOriginal) => ({
+  ...(await importOriginal<object>()), // the real error classes; only the calls are stubbed
   startWorkflow: mockStartWorkflow,
+  listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'COMPLETED', startTime: '2026-12-15T10:00:00.000Z' }),
 }))
 
 // ── mock dynamodb ────────────────────────────────────────────────────────────
@@ -38,7 +41,7 @@ vi.mock('../../../src/utils/inference.js', () => ({ readWorkerEnv: mockWorkerEnv
 
 vi.mock('../../../src/services/dynamodb.js', () => ({
   getRepo: mockGetRepo,
-  listRepos: vi.fn().mockResolvedValue([]),
+  listRepos: mockListRepos,
   putRepo: vi.fn(),
   updateRepo: vi.fn(),
   deleteRepo: vi.fn(),
@@ -389,7 +392,8 @@ describe('model from released callers never turns a working run into a failed on
   beforeEach(() => {
     vi.clearAllMocks()
     mockStartWorkflow.mockResolvedValue('wf')
-    mockGetRepo.mockResolvedValue({ name: 'my-repo', url: 'https://github.com/org/my-repo' })
+    // one URL per name: two names with one URL are one repo (one run)
+    mockGetRepo.mockImplementation(async (name: string) => ({ name, url: `https://github.com/org/${name}` }))
   })
 
   const single = async (model: string) => {
@@ -517,6 +521,7 @@ describe('POST /investigate/daily with repos', () => {
     mockStartWorkflow.mockResolvedValue('wf')
     mockGetRepo.mockImplementation(async (name: string) =>
       name === 'missing' ? null : { name, url: `https://github.com/org/${name}` })
+    mockListRepos.mockResolvedValue(['a', 'b', 'c', 'busy', 'my-repo'].map(name => ({ name, url: `https://github.com/org/${name}` })))
   })
 
   it('the UI custom trigger: one run per repo, with the model, chunk size not forwarded', async () => {

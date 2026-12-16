@@ -6,6 +6,8 @@ export const config = {
   temporalServerUrl: process.env.TEMPORAL_SERVER_URL || 'localhost:7233',
   temporalHttpUrl: process.env.TEMPORAL_HTTP_URL || 'http://localhost:8233',
   temporalNamespace: process.env.TEMPORAL_NAMESPACE || 'default',
+  // Each Temporal call (HTTP or gRPC) that takes longer is given up: 503.
+  temporalTimeoutMs: Math.max(1, Number(process.env.TEMPORAL_TIMEOUT_MS) || 10_000),
   temporalTaskQueue: process.env.TEMPORAL_TASK_QUEUE || 'investigate-task-queue',
   cognitoUserPoolId: process.env.COGNITO_USER_POOL_ID || '',
   cognitoRegion: process.env.COGNITO_REGION || 'us-east-1',

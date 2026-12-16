@@ -1,14 +1,21 @@
 import { Connection, Client } from '@temporalio/client'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
+import { PublicError } from '../middleware/error-handler.js'
 import { WorkflowExecution, WorkflowHistory } from '../types/index.js'
 import { formatStartedAgo, isWorkflowStale } from '../utils/helpers.js'
+import { within } from '../utils/timeout.js'
 
 let grpcClient: Client | null = null
 
 async function getGrpcClient(): Promise<Client> {
   if (!grpcClient) {
-    const connection = await Connection.connect({ address: config.temporalServerUrl })
+    let connection: Connection
+    try {
+      connection = await bounded(Connection.connect({ address: config.temporalServerUrl }))
+    } catch (e) {
+      throw new TemporalUnavailable(e) // nothing was sent
+    }
     grpcClient = new Client({ connection, namespace: config.temporalNamespace })
   }
   return grpcClient
@@ -23,11 +30,75 @@ function normalizeStatus(raw: string): string {
 
 // === HTTP reads (Temporal UI proxy) ===
 
+// A Temporal call (HTTP or gRPC) that takes longer than this is given up (503).
+const HTTP_TIMEOUT_MS = config.temporalTimeoutMs
+
+/** Temporal is down, slow or failing: 503, nothing was started. */
+export class TemporalUnavailable extends PublicError {
+  status = 503
+  constructor(cause?: unknown, message = 'The workflow service (Temporal) did not answer; nothing was started. Try again.') { super(message, { cause }) }
+}
+
+/** A start Temporal did not answer in time: it may still land. */
+export class StartUnknown extends TemporalUnavailable {
+  constructor(cause: unknown, readonly workflowId: string) {
+    super(cause, 'The workflow service (Temporal) did not answer in time; the run may have started. Check the workflow list before you try again.')
+  }
+}
+
+class TimedOut extends Error { constructor() { super(`Temporal did not answer within ${HTTP_TIMEOUT_MS} ms`) } }
+
+/**
+ * Every Temporal call, HTTP or gRPC, ends within HTTP_TIMEOUT_MS. The fetch
+ * also carries an abort signal; this timer does not rely on it.
+ */
+const bounded = <T>(call: Promise<T> | T): Promise<T> => within(call, HTTP_TIMEOUT_MS, () => new TimedOut())
+
+
 async function temporalGet(path: string): Promise<any> {
   const url = `${config.temporalHttpUrl}/api/v1/namespaces/${config.temporalNamespace}${path}`
-  const res = await fetch(url)
-  if (!res.ok) throw new Error(`Temporal HTTP ${res.status}: ${await res.text()}`)
-  return res.json()
+  let res: Response
+  try {
+    res = await bounded(fetch(url, { signal: AbortSignal.timeout(HTTP_TIMEOUT_MS) }))
+  } catch (e) {
+    throw new TemporalUnavailable(e) // refused, reset, DNS, or timed out
+  }
+  if (!res.ok) {
+    const err = Object.assign(new Error(`Temporal HTTP ${res.status}: ${await bounded(res.text()).catch(() => '')}`), { httpStatus: res.status })
+    // httpStatus, not status: the error handler answers with `status`, and
+    // only the workflow reads below turn Temporal's 404 into ours.
+    if (res.status >= 500) throw new TemporalUnavailable(err)
+    throw err
+  }
+  try {
+    return await bounded(res.json())
+  } catch (e) {
+    throw new TemporalUnavailable(e) // body cut off or timed out mid-read
+  }
+}
+
+// gRPC: UNAVAILABLE (14) or DEADLINE_EXCEEDED (4), on the error or its cause,
+// or a failed connect.
+function grpcUnavailable(err: any): boolean {
+  const code = err?.code ?? err?.cause?.code
+  return err instanceof TimedOut || code === 14 || code === 4 || err?.name === 'TransportError'
+}
+
+/** Temporal has no workflow (or run) with this id: the route answers 404. */
+export class WorkflowNotFound extends PublicError {
+  status = 404
+  constructor(cause?: unknown) { super('Workflow not found', { cause }) }
+}
+
+// Temporal's HTTP API answers 404 for an unknown workflow or run; the gRPC
+// client throws WorkflowNotFoundError (gRPC NOT_FOUND), also for a terminate
+// of a run that has already closed.
+function notFound(err: any): boolean {
+  return err?.httpStatus === 404 || err?.name === 'WorkflowNotFoundError'
+}
+
+function runQuery(runId?: string): string {
+  return runId ? `?runId=${encodeURIComponent(runId)}` : ''
 }
 
 export async function listWorkflows(limit = 50, enrichFailed = false): Promise<{ executions: WorkflowExecution[] }> {
@@ -107,7 +178,7 @@ function extractFailureMessage(failure: any): { message: string; source?: string
 export async function getWorkflow(workflowId: string, runId?: string): Promise<WorkflowExecution | null> {
   try {
     const encodedId = encodeURIComponent(workflowId)
-    const path = runId ? `/workflows/${encodedId}?runId=${runId}` : `/workflows/${encodedId}`
+    const path = `/workflows/${encodedId}${runQuery(runId)}`
     const data = await temporalGet(path)
     const info = data.workflowExecutionInfo || data
     const startTime = info.startTime || ''
@@ -163,15 +234,22 @@ export async function getWorkflow(workflowId: string, runId?: string): Promise<W
 
     return execution
   } catch (e) {
-    logger.error({ err: e, workflowId }, 'Failed to get workflow')
-    return null
+    // Not found is null (the route answers 404); any other failure is a
+    // server error, not a missing workflow.
+    if (notFound(e)) return null
+    throw e
   }
 }
 
 export async function getWorkflowHistory(workflowId: string, runId?: string): Promise<WorkflowHistory> {
   const encodedId = encodeURIComponent(workflowId)
-  const params = runId ? `?runId=${runId}` : ''
-  const data = await temporalGet(`/workflows/${encodedId}/history${params}`)
+  let data: any
+  try {
+    data = await temporalGet(`/workflows/${encodedId}/history${runQuery(runId)}`)
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
+  }
   return {
     events: (data.history?.events || []).map((e: any) => {
       // Temporal HTTP API returns attributes under type-specific keys like
@@ -198,20 +276,143 @@ export async function getWorkflowHistory(workflowId: string, runId?: string): Pr
 
 // === gRPC writes ===
 
+/**
+ * Start a workflow; returns its run id. While a workflow with this id runs,
+ * Temporal refuses the start (WorkflowExecutionAlreadyStartedError); once it
+ * has closed, in any state, the id may start again. These are Temporal's
+ * defaults, set here so the one-run-per-id rule does not rest on them.
+ */
 export async function startWorkflow(workflowType: string, workflowId: string, args: any[]): Promise<string> {
-  const client = await getGrpcClient()
-  const handle = await client.workflow.start(workflowType, {
-    taskQueue: config.temporalTaskQueue,
-    workflowId,
-    args,
-  })
-  return handle.workflowId
+  try {
+    const client = await getGrpcClient()
+    const handle = await bounded(client.workflow.start(workflowType, {
+      taskQueue: config.temporalTaskQueue,
+      workflowId,
+      args,
+      workflowIdConflictPolicy: 'FAIL',
+      workflowIdReusePolicy: 'ALLOW_DUPLICATE',
+    }))
+    return handle.firstExecutionRunId
+  } catch (e) {
+    // Sent but not answered, or the connection dropped: the start may still
+    // have landed (UNAVAILABLE can come after the server created the run).
+    if (grpcUnavailable(e)) throw new StartUnknown(e, workflowId)
+    throw e
+  }
 }
 
-export async function terminateWorkflow(workflowId: string, reason?: string): Promise<void> {
+/** An open run as Temporal's visibility list shows it. */
+export interface OpenRun { workflowId: string; runId: string; startTime: string }
+
+/**
+ * Every open run of one workflow type. The query uses only `=` and `AND` on
+ * WorkflowType and ExecutionStatus, which SQL and Elasticsearch visibility
+ * both take (Temporal 1.29, the version the deploy templates pin). The list
+ * lags a start by the visibility delay (usually well under a second).
+ */
+export async function listOpenRuns(workflowType: string): Promise<OpenRun[]> {
+  const running = await listRuns(workflowType, 'Running')
+  // A paused run is open too. Servers without workflow pause may refuse the
+  // value; then there are no paused runs to find.
+  const paused = await listRuns(workflowType, 'Paused').catch(err => {
+    logger.debug({ err }, 'Paused-run list refused; treating as none')
+    return []
+  })
+  return [...running, ...paused.filter(p => !running.some(r => r.runId === p.runId))]
+}
+
+const MAX_PAGES = 20
+
+async function listRuns(workflowType: string, status: string): Promise<OpenRun[]> {
+  const query = encodeURIComponent(`WorkflowType='${workflowType}' AND ExecutionStatus='${status}'`)
+  const runs: OpenRun[] = []
+  let token = ''
+  for (let page = 0; ; page++) {
+    // More open runs than we read means a run we did not see: fail the start, do not guess.
+    if (page >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES * 1000} ${status} ${workflowType} runs`)
+    const data = await temporalGet(`/workflows?query=${query}&maximumPageSize=1000${token ? `&nextPageToken=${encodeURIComponent(token)}` : ''}`)
+    for (const e of data.executions || []) {
+      // Check each row against the query: a server or proxy that ignored
+      // `query` would list closed runs and other types too.
+      if (e.status && normalizeStatus(String(e.status)) !== status) continue
+      if (e.type?.name && e.type.name !== workflowType) continue
+      if (e.execution?.workflowId && e.execution?.runId) {
+        runs.push({ workflowId: e.execution.workflowId, runId: e.execution.runId, startTime: e.startTime || '' })
+      }
+    }
+    token = data.nextPageToken || ''
+    if (!token) break
+  }
+  return runs
+}
+
+// Temporal's HTTP API shows a payload either as the JSON value itself
+// (payload shorthand) or as { metadata, data: base64 }.
+function decodePayload(p: any): unknown {
+  if (p && typeof p === 'object' && typeof p.data === 'string' && p.metadata) {
+    try { return JSON.parse(Buffer.from(p.data, 'base64').toString('utf-8')) } catch { return undefined }
+  }
+  return p
+}
+
+/** The first argument a run was started with (from its first history event), or undefined. */
+export async function startInput(workflowId: string, runId: string): Promise<any> {
+  // The same request as GET /workflows/:id/history without runId (main's form,
+  // proven on AWS run 3). An open run is the latest run of its id (Temporal
+  // never has two open runs of one id), so runId is not sent.
+  void runId
+  let data: any
+  try {
+    data = await temporalGet(`/workflows/${encodeURIComponent(workflowId)}/history`)
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
+  }
+  const first = data.history?.events?.[0]
+  const key = first && Object.keys(first).find(k => /eventattributes$/i.test(k))
+  const attrs = (key && first[key]) || first?.attributes
+  const payloads = attrs?.input?.payloads
+  return Array.isArray(payloads) ? decodePayload(payloads[0]) : undefined
+}
+
+/** Status and start time of one run (gRPC describe). */
+export async function describeRun(workflowId: string, runId?: string): Promise<{ status: string; startTime: string; runId: string }> {
+  try {
+    const client = await getGrpcClient()
+    const info = await bounded(client.workflow.getHandle(workflowId, runId).describe())
+    return { status: info.status?.name || 'UNKNOWN', startTime: new Date(info.startTime).toISOString(), runId: info.runId ?? runId ?? '' }
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcUnavailable(e)) throw new TemporalUnavailable(e)
+    throw e
+  }
+}
+
+/** A terminate of a run that is not open: 409, the caller named a closed run. */
+export class RunClosed extends PublicError {
+  status = 409
+  constructor(status: string) { super(`Workflow run is not running (${status.toLowerCase()}); nothing to terminate`) }
+}
+
+/**
+ * Terminate a workflow. With runId only that run, and only while it is open
+ * (a closed run is refused with 409). Without runId, the open run of the id
+ * (Temporal's own choice, as before).
+ */
+export async function terminateWorkflow(workflowId: string, reason?: string, runId?: string): Promise<void> {
   const client = await getGrpcClient()
-  const handle = client.workflow.getHandle(workflowId)
-  await handle.terminate(reason || 'Terminated via API')
+  if (runId) {
+    const { status } = await describeRun(workflowId, runId)
+    if (status !== 'RUNNING' && status !== 'PAUSED') throw new RunClosed(status)
+  }
+  const handle = client.workflow.getHandle(workflowId, runId)
+  try {
+    await bounded(handle.terminate(reason || 'Terminated via API'))
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcUnavailable(e)) throw new TemporalUnavailable(e, 'The workflow service (Temporal) did not answer; the run may not have ended. Try again.')
+    throw e
+  }
 }
 
 export async function healthCheck(): Promise<boolean> {

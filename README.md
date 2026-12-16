@@ -30,7 +30,7 @@ npm start       # Production
 | GET | `/workflows` | Yes | List workflows |
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
-| POST | `/workflows/:id/terminate` | Yes | Terminate workflow |
+| POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
 | POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?`, `force?`) |
 | POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`), or one run per repo with `repos` |
 | GET | `/wiki` | Yes | List documented repos |
@@ -46,9 +46,9 @@ npm start       # Production
 | GET/PUT | `/config` | Yes | Configuration |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
-| GET | `/workers` | Yes | List connected workers |
+| GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible |
 | GET | `/workers/:id` | Yes | Worker detail |
-| GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on |
+| GET | `/workers/:id/env` | Yes | Worker environment variables, masked; `?reveal=true` shows credentials only when host control is on. For a remote worker every entry is `set: false`, `source: "remote worker"` (the API's own env is not shown) |
 | PUT | `/workers/:id/env/:key` | Yes | Set worker env var (RepoSwarm worker settings only, one-line value) |
 | DELETE | `/workers/:id/env/:key` | Yes | Delete worker env var |
 | POST | `/workers/:id/inference-check` | Yes | Test LLM inference |
@@ -59,6 +59,37 @@ npm start       # Production
 | POST | `/services/:name/start` | Yes | Start a service (host control) |
 | POST | `/services/:name/stop` | Yes | Stop a service (host control) |
 | POST | `/services/:name/upgrade` | Yes | Upgrade service (git pull + build + restart) (host control) |
+
+## One run per repository
+
+`POST /investigate/single` (and `/investigate/daily` with `repos`) starts at most one open run per repository. Every run keeps its own workflow id, `investigate-single-<name>-<unix seconds>`, as before.
+
+- The repository is keyed by its URL: lower-case host and path, with no scheme, user, port, query, `.git`, or repeated or trailing `/`, and no leading `www.` on known git hosts. `<org>.visualstudio.com[/DefaultCollection]/<project>` keys as `dev.azure.com/<org>/<project>`. So `is-odd`, `https://github.com/o/is-odd.git` and `https://www.github.com/O/Is-Odd/` are one repository.
+- If an open run of the repository exists (started by any name, by an older API, or as a daily batch child), the answer is `409 { error, workflowId, runId }`, naming the oldest open run. `workflowId` is the field the CLI reads.
+- `/investigate/daily` without `repos` allows one open batch loop; a second answers 409 the same way.
+- `force` only means re-run even if cached. It does not skip this check.
+- A token pasted into `repo_name` is scrubbed before the name becomes part of the workflow id, and from the 409 text.
+
+How it holds inside one API process:
+
+- Starts of one repository run one at a time, behind an in-process lock per repository. A start that waits more than 30 s for an earlier one answers `503` ("Another start of this repository is still in progress; nothing was started").
+- The process remembers each run it started for 90 s (at most 10,000 repositories, oldest dropped first). A start asks Temporal whether the remembered run is still open, so Temporal's visibility list lagging behind a start does not let a second run through. A closed, failed or unknown run is forgotten at once, so a restart after a close is not refused.
+- Before a start, the API lists open runs (visibility query `WorkflowType='…' AND ExecutionStatus='Running'`, plus `'Paused'` where the server has it) and reads each run's start input from its history, 20 at a time, cached per run.
+- After a start it looks again. If an older open run of the repository is there, it ends its own new run and answers 409 naming the older one.
+
+**With more than one API process** (several containers or tasks behind one load balancer) the lock and the memory are per process. Two processes that start the same repository within Temporal's visibility delay (usually well under a second) can both start a run if neither list shows the other's run yet. The second look after the start catches this when the lag is shorter than the start; it is not a guarantee. A full guarantee across processes needs a shared lease (for example a DynamoDB conditional write per repository), which this API does not have. Run one API process if you need the guarantee.
+
+### When Temporal is slow or down
+
+Every Temporal call (HTTP and gRPC), and every repository-table read a start makes, is given up after `TEMPORAL_TIMEOUT_MS` (default 10000). A start therefore always answers. A refused, hung, timed-out or 5xx Temporal before the start answers `503` with a plain message and starts nothing (a hung table read answers 503 "The repository table (DynamoDB) did not answer; nothing was started"):
+
+```json
+{ "error": "The workflow service (Temporal) did not answer; nothing was started. Try again.", "requestId": "…" }
+```
+
+If the start call itself fails with a deadline or a dropped connection, the run may still have landed, and the answer says so: `503` "…did not answer in time; the run may have started. Check the workflow list before you try again." After any failed start call (except "already started") the process remembers the id, so its next start of the repository asks Temporal about it, finds the run if it landed, and forgets it if not.
+
+If Temporal fails after a start went through (in the second look), the answer is still `202` naming the run: it did start, and the process remembers it. Only the second look is skipped.
 
 ## Host control (`ENABLE_HOST_CONTROL`)
 
