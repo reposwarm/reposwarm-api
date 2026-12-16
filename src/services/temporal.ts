@@ -105,6 +105,12 @@ function grpcUnavailable(err: any): boolean {
   return err instanceof TimedOut || code === 14 || code === 4 || err?.name === 'TransportError'
 }
 
+// gRPC RESOURCE_EXHAUSTED (8), on the error or its cause: Temporal's rate
+// limit. The server refuses before it acts, so a start was not created.
+function grpcBusy(err: any): boolean {
+  return (err?.code ?? err?.cause?.code) === 8
+}
+
 /** Temporal has no workflow (or run) with this id: the route answers 404. */
 export class WorkflowNotFound extends PublicError {
   status = 404
@@ -321,6 +327,7 @@ export async function startWorkflow(workflowType: string, workflowId: string, ar
   } catch (e) {
     // Sent but not answered, or the connection dropped: the start may still
     // have landed (UNAVAILABLE can come after the server created the run).
+    if (grpcBusy(e)) throw new TemporalBusy(e)
     if (grpcUnavailable(e)) throw new StartUnknown(e, workflowId)
     throw e
   }
@@ -426,6 +433,7 @@ export async function describeRun(workflowId: string, runId?: string): Promise<{
     return { status: info.status?.name || 'UNKNOWN', startTime: new Date(info.startTime).toISOString(), runId: info.runId ?? runId ?? '' }
   } catch (e) {
     if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcBusy(e)) throw new TemporalBusy(e)
     if (grpcUnavailable(e)) throw new TemporalUnavailable(e)
     throw e
   }
@@ -453,6 +461,7 @@ export async function terminateWorkflow(workflowId: string, reason?: string, run
     await bounded(handle.terminate(reason || 'Terminated via API'))
   } catch (e) {
     if (notFound(e)) throw new WorkflowNotFound(e)
+    if (grpcBusy(e)) throw new TemporalBusy(e, 'The workflow service (Temporal) is busy (rate limit); the run was not ended. Try again in a few seconds.')
     if (grpcUnavailable(e)) throw new TemporalUnavailable(e, 'The workflow service (Temporal) did not answer; the run may not have ended. Try again.')
     throw e
   }

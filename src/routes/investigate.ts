@@ -53,6 +53,9 @@ function optionalBoolean(name: string, raw: unknown): Check {
 
 // Temporal's default workflow ID limit is 1000 characters.
 const MAX_REPO_NAME = 500
+// A repo URL is part of a table key (DynamoDB: 2048 bytes per key), so it is
+// capped well below that, before any table call.
+export const MAX_REPO_URL_BYTES = 1000
 // A repos list on /investigate/daily starts one run per repo; cap the count.
 const MAX_REPOS = 50
 
@@ -128,6 +131,8 @@ async function keyOfRun(run: temporal.OpenRun): Promise<string> {
   const name = (typeof input?.repo_name === 'string' && input.repo_name) ||
     run.workflowId.replace(/^investigate-single-(repo-)?/, '').replace(/-(\d{8,}|[0-9a-f]{8})$/, '')
   if (looksLikeUrl(name)) return repoKey(name)
+  // No lookup the table must refuse (an empty or over-long key): a foreign run must not block every start.
+  if (!name || Buffer.byteLength(name, 'utf8') > MAX_REPO_URL_BYTES) return `name:${name}`
   const found = await tableGetRepo(name)
   return found?.url ? repoKey(found.url) : `name:${name}`
 }
@@ -144,12 +149,18 @@ export class TableRefused extends PublicError {
   constructor(cause?: unknown) { super('The repository table (DynamoDB) refused the API\'s request; nothing was started. Check DYNAMODB_TABLE and the API role.', { cause }) }
 }
 
+/** The table refused this one request (a ValidationException not about the key schema): 502, nothing started, the lease stays on. */
+export class TableRejected extends PublicError {
+  status = 502
+  constructor(cause?: unknown) { super('The repository table (DynamoDB) rejected this request; nothing was started.', { cause }) }
+}
+
 /**
  * A table call in a start: bounded like a Temporal call, and its errors
  * answered honestly. Transient (slow, throttled, 5xx, network): 503. Setup
  * (key schema, permission, no table): `onSetup`, else 502. Other errors pass.
  */
-async function table<T>(call: Promise<T>, onSetup?: (err: unknown) => T): Promise<T> {
+async function table<T>(call: Promise<T>, onSetup?: (err: unknown) => T | Promise<T>): Promise<T> {
   try {
     return await within(call, config.temporalTimeoutMs, () => new TableUnavailable())
   } catch (err) {
@@ -158,6 +169,7 @@ async function table<T>(call: Promise<T>, onSetup?: (err: unknown) => T): Promis
     if (kind === 'transient') throw new TableUnavailable(err)
     if (kind === 'setup') { if (onSetup) return onSetup(err); throw new TableRefused(err) }
     if (kind === 'refused') throw new TableRefused(err)
+    if (kind === 'invalid') throw new TableRejected(err)
     throw err
   }
 }
@@ -306,6 +318,25 @@ function leaseRefused(err: any): false {
   return false
 }
 
+/**
+ * A setup error on a take is confirmed on a fixed key of the API's own
+ * before the copy falls back: an error that came from this repo's key, or a
+ * blip, fails only this request (502) and the lease stays on.
+ */
+async function probeRefuses(err: unknown): Promise<'refused'> {
+  const holder = `${holderPrefix}:probe:${++holders}`
+  let probe: unknown
+  try {
+    const took = await within(dynamodb.takeLease(PROBE_KEY, holder, 5_000), config.temporalTimeoutMs, () => new TableUnavailable())
+    if (took) await within(dynamodb.endLease(PROBE_KEY, holder), config.temporalTimeoutMs, () => new TableUnavailable()).catch(() => {})
+  } catch (e) { probe = e }
+  if (probe instanceof TableUnavailable || (probe && dynamodb.tableErrorKind(probe) === 'transient')) throw new TableUnavailable(err)
+  if (probe && dynamodb.tableErrorKind(probe) === 'setup') { leaseRefused(probe); return 'refused' }
+  logger.warn({ err }, 'The table refused one start lease but holds the probe lease; only this start failed')
+  throw new TableRefused(err)
+}
+const PROBE_KEY = '#probe'
+
 const holderPrefix = randomUUID()
 let holders = 0
 
@@ -324,7 +355,7 @@ async function withLease<T>(key: string, fn: (guard: Guard) => Promise<T>): Prom
   let took: { run?: dynamodb.LeaseRun } | false | 'refused'
   const take = () => {
     const call = dynamodb.takeLease(key, holder, LEASE_MS)
-    return table<{ run?: dynamodb.LeaseRun } | false | 'refused'>(call, err => (leaseRefused(err), 'refused')).catch(err => {
+    return table<{ run?: dynamodb.LeaseRun } | false | 'refused'>(call, err => probeRefuses(err)).catch(err => {
       // Timed out: the write may still land and hold the repo for LEASE_MS. End it if it does.
       if (err instanceof TableUnavailable) void call.then(async got => { if (got) await dynamodb.endLease(key, holder) }).catch(() => {})
       throw err
@@ -354,6 +385,7 @@ async function guarded<T>(key: string, fn: (guard: Guard) => Promise<T>): Promis
   } catch (err) {
     // A start route says what happened to the start: Temporal failed before
     // it (a start whose outcome is unknown says so itself).
+    // A duplicate we could not end keeps its own answer (DuplicateLeft is not a TemporalUnavailable).
     if (err instanceof temporal.TemporalUnavailable && !(err instanceof temporal.StartUnknown)) {
       throw err instanceof temporal.TemporalBusy
         ? new temporal.TemporalBusy(err, 'The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds.')
@@ -405,8 +437,25 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
     // Any failure but "already started" may come after the run was created
     // (a dropped connection, an internal error): remember the id, so the next
     // start asks Temporal about it. If no such run exists it is forgotten.
-    if (!alreadyStarted(err)) await record({ workflowId, runId: '', startTime: new Date().toISOString() })
-    throw err
+    if (alreadyStarted(err)) throw err
+    await record({ workflowId, runId: '', startTime: new Date().toISOString() })
+    if (err instanceof temporal.StartUnknown) throw err
+    // The call failed with an answer (an internal error, a rate limit from a
+    // proxy, anything): the run may still have been created first. Ask
+    // Temporal, so the answer never says "nothing was started" for a run
+    // that is open.
+    let landed: Awaited<ReturnType<typeof temporal.describeRun>>
+    try {
+      landed = await temporal.describeRun(workflowId)
+    } catch (e) {
+      if (e instanceof temporal.WorkflowNotFound) throw err
+      logger.warn({ err: e, workflowId }, 'A start failed and Temporal could not say whether its run exists')
+      throw Object.assign(new temporal.StartUnknown(err, workflowId), err instanceof temporal.TemporalBusy ? { retryAfter: err.retryAfter } : {})
+    }
+    if (landed.status !== 'RUNNING' && landed.status !== 'PAUSED') throw err
+    logger.warn({ err, workflowId, runId: landed.runId }, 'A start call failed, but its run was created; answering as started')
+    await record({ workflowId, runId: landed.runId, startTime: landed.startTime })
+    return landed.runId
   }
 }
 
@@ -439,7 +488,7 @@ function runningAnswer(repo: string, run: { workflowId: string; runId?: string }
   }
 }
 
-interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; runId?: string; error?: string }
+interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; runId?: string; error?: string; mayExist?: boolean }
 
 // The UI proxy and the CLI put the id in one URL path segment: no '/', '\', '%', '?', '#' or control characters.
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
@@ -462,6 +511,9 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   if (!url) return { repo: shown(repo), status: 'rejected', error: `repo_url is required: no repo named '${shown(repo)}' is registered` }
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
     return { repo: shown(repo), status: 'rejected', error: 'repo_url must start with http:// or https://' }
+  }
+  if (Buffer.byteLength(url, 'utf8') > MAX_REPO_URL_BYTES || Buffer.byteLength(repoKey(url), 'utf8') > MAX_REPO_URL_BYTES) {
+    return { repo: shown(repo), status: 'rejected', error: `repo_url must be at most ${MAX_REPO_URL_BYTES} bytes` }
   }
 
   // InvestigateSingleRepoRequest: repo_name, repo_url, repo_type, force,
@@ -529,7 +581,7 @@ async function afterStart(key: string, guard: Guard, workflowId: string, runId: 
     remember(key, { workflowId, runId, startTime: mine.startTime })
     return await endIfNewer(workflowId, { runId, startTime: mine.startTime }, await look())
   } catch (err: any) {
-    if (err?.duplicateLeft) throw err
+    if (err instanceof DuplicateLeft) throw err
     logger.warn({ workflowId, runId, err }, 'The second look after a start failed; the run is kept, the tie-break was skipped')
     return undefined
   }
@@ -539,6 +591,19 @@ async function afterStart(key: string, guard: Guard, workflowId: string, runId: 
 export class StartAbandoned extends PublicError {
   status = 503
   constructor() { super('Another start of this repository took over while this one was in flight, and the repository table (DynamoDB) did not answer; this run was stopped to avoid a duplicate. Try again.') }
+}
+
+/**
+ * Our new run may be a duplicate and could not be ended (three terminate
+ * tries failed, for any reason): 500, naming our run. Never "nothing was
+ * started": something was.
+ */
+export class DuplicateLeft extends PublicError {
+  status = 500
+  duplicateLeft = true
+  constructor(cause: unknown, workflowId: string, runId: string, other?: temporal.OpenRun) {
+    super(`This start made a run that may be a duplicate, and it could not be stopped: a duplicate run may be open (workflowId ${workflowId}, runId ${runId})${other ? `, next to ${other.workflowId} (run ${other.runId})` : ''}. Terminate one of them.`, { cause })
+  }
 }
 
 /** Terminate our own new run (three tries); if that fails, two runs may be open: the error says so. */
@@ -551,7 +616,7 @@ async function endOurs(workflowId: string, runId: string, reason: string): Promi
       if (err instanceof temporal.RunClosed || err instanceof temporal.WorkflowNotFound) return
       if (attempt >= 3) {
         logger.error({ workflowId, runId }, 'Could not end a possible duplicate run')
-        throw Object.assign(err as object, { duplicateLeft: true })
+        throw new DuplicateLeft(err, workflowId, runId)
       }
       await new Promise(r => setTimeout(r, 200 * attempt))
     }
@@ -565,7 +630,7 @@ async function endIfNewer(workflowId: string, mine: { runId: string; startTime: 
   const first = await firstOpen(open.filter(r => r.runId !== runId && older(r, mine) < 0).sort(older))
   if (!first) return undefined
   // Three tries: a failed terminate leaves two runs. If it still fails, the
-  // error (500) names neither run to the caller; the log has both.
+  // error (500) names both runs.
   for (let attempt = 1; ; attempt++) {
     try {
       await temporal.terminateWorkflow(workflowId, `Duplicate start: ${first.workflowId} (run ${first.runId}) of the same repository is already running`, runId)
@@ -574,7 +639,7 @@ async function endIfNewer(workflowId: string, mine: { runId: string; startTime: 
       if (err instanceof temporal.RunClosed || err instanceof temporal.WorkflowNotFound) return first
       if (attempt >= 3) {
         logger.error({ workflowId, runId, older: first.workflowId, olderRunId: first.runId }, 'Could not end a duplicate run; two runs of one repository are open')
-        throw Object.assign(err as object, { duplicateLeft: true })
+        throw new DuplicateLeft(err, workflowId, runId, first)
       }
       await new Promise(r => setTimeout(r, 200 * attempt))
     }
@@ -678,7 +743,9 @@ router.post('/investigate/daily', async (req, res) => {
       } catch (err) {
         // Keep going: report the runs that did start, and this one as failed.
         logError(req, err, `fan-out: could not start the run for ${shown(name)}`)
-        runs.push({ repo: shown(name), status: 'failed', error: 'could not start the run (workflow service error); retry this repo' })
+        // An answer that says a run may exist (a duplicate left, a start of unknown outcome) keeps its text.
+        const said = err instanceof DuplicateLeft || err instanceof temporal.StartUnknown || err instanceof StartAbandoned
+        runs.push({ repo: shown(name), status: 'failed', error: said ? (err as Error).message : 'could not start the run (workflow service error); retry this repo', ...(said && !(err instanceof StartAbandoned) ? { mayExist: true } : {}) })
       }
     }
     const started = runs.filter(r => r.status === 'started').length
@@ -697,6 +764,10 @@ router.post('/investigate/daily', async (req, res) => {
       ...(warnings.length ? { warnings } : {}),
     }
     if (started) { res.status(202).json({ data }); return }
+    // A failed entry whose run may be open (a duplicate left, an unknown outcome): never "no run started".
+    if (runs.some(r => r.mayExist)) {
+      res.status(503).json({ error: 'a run may have started: the workflow service failed (see runs)', data: { ...data, status: 'unknown' } }); return
+    }
     if (runs.some(r => r.status === 'failed')) {
       res.status(503).json({ error: 'no run started: the workflow service failed', data }); return
     }

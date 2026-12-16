@@ -532,32 +532,45 @@ export async function leaseRun(key: string): Promise<LeaseRun | undefined> {
 
 // ── How a table error should be answered ───────────────────────────────────
 
-const SETUP_ERRORS = new Set(['ValidationException', 'AccessDeniedException', 'ResourceNotFoundException'])
+const SETUP_ERRORS = new Set(['AccessDeniedException', 'ResourceNotFoundException'])
+// A ValidationException is setup only when it is about the table's key
+// schema (a table keyed differently), which no key value can cause. Any
+// other (a key or item too large, a bad value) is about this one request.
+const KEY_SCHEMA = /key element does not match the schema|required keys? (was|were) not given a value|type mismatch for key/i
 const TRANSIENT_ERRORS = new Set([
   'ThrottlingException', 'ProvisionedThroughputExceededException', 'RequestLimitExceeded', 'LimitExceededException',
   'InternalServerError', 'ServiceUnavailable', 'ServiceUnavailableException', 'TransactionConflictException',
   'TimeoutError', 'RequestTimeout', 'RequestTimeoutException',
   // Short-lived credentials that ran out before the SDK refreshed them.
   'ExpiredTokenException', 'ExpiredToken',
+  // The SDK could not load credentials (a metadata endpoint slow or down).
+  'CredentialsProviderError', 'ProviderError', 'TokenProviderError',
+  // STS and the identity provider behind the credentials, busy or down.
+  'Throttling', 'IDPCommunicationError',
 ])
 // Credentials the table does not accept at all: a setup problem, but not one
 // the lease fallback is for (every other table use fails too): 502.
 const REFUSED_ERRORS = new Set(['UnrecognizedClientException', 'InvalidSignatureException', 'MissingAuthenticationTokenException', 'IncompleteSignatureException'])
-const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH'])
+const NETWORK_CODES = new Set(['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'EPIPE', 'EHOSTUNREACH', 'ENETUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CONNECT_TIMEOUT', 'ERR_HTTP2_STREAM_ERROR', 'ERR_HTTP2_SESSION_ERROR'])
 
 /**
  * 'setup': the table or role cannot do this at all (wrong key schema, no
- * permission, no table); retrying will not help. 'refused': the credentials
+ * permission, no table); retrying will not help. 'invalid': the table
+ * refused this one request (a ValidationException not about the key schema). 'refused': the credentials
  * are not accepted at all. 'transient': slow, busy,
  * failing or unreachable; retrying may. 'other': anything else.
  */
-export function tableErrorKind(err: any): 'setup' | 'refused' | 'transient' | 'other' {
+export function tableErrorKind(err: any): 'setup' | 'refused' | 'transient' | 'invalid' | 'other' {
   const name = String(err?.name ?? '')
+  const http = Number(err?.$metadata?.httpStatusCode)
+  // A server-side fault is transient whatever its name.
+  if (http >= 500 || err?.$fault === 'server') return 'transient'
+  if (name === 'ValidationException') return KEY_SCHEMA.test(String(err?.message ?? '')) ? 'setup' : 'invalid'
   if (SETUP_ERRORS.has(name)) return 'setup'
   if (REFUSED_ERRORS.has(name)) return 'refused'
-  const http = Number(err?.$metadata?.httpStatusCode)
-  if (TRANSIENT_ERRORS.has(name) || http >= 500 || err?.$fault === 'server' || err?.$retryable) return 'transient'
-  if (NETWORK_CODES.has(String(err?.code ?? err?.cause?.code ?? ''))) return 'transient'
+  if (TRANSIENT_ERRORS.has(name) || TRANSIENT_ERRORS.has(String(err?.cause?.name ?? '')) || err?.$retryable) return 'transient'
+  if (NETWORK_CODES.has(String(err?.code ?? '')) || NETWORK_CODES.has(String(err?.cause?.code ?? ''))) return 'transient'
   return 'other'
 }
 

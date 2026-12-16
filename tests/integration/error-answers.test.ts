@@ -43,7 +43,7 @@ vi.mock('@aws-sdk/client-ecs', () => ({
 }))
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: { start: mockWorkflowStart } } })
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: { start: mockWorkflowStart, getHandle: () => ({ describe: async () => { throw Object.assign(new Error('not found'), { name: 'WorkflowNotFoundError' }) } }) } } })
 }))
 vi.stubGlobal('fetch', mockFetch)
 // Safety on a shared host: nothing here may signal or spawn a real process.
@@ -95,7 +95,7 @@ describe('central error handler', () => {
   it('Temporal start failure: generic 500 with a request id, no message/stack/token (NH-5)', async () => {
     mockSend.mockResolvedValue({ Item: undefined })
     mockFetch.mockResolvedValue({ ok: true, json: async () => ({ executions: [] }) }) // nothing open
-    mockWorkflowStart.mockRejectedValueOnce(poisoned())
+    mockWorkflowStart.mockRejectedValueOnce(poisoned()) // and Temporal has no such run (describe: not found)
     const res = await request.post('/investigate/single').set(AUTH).send({ repo_name: 'r', repo_url: 'https://example.com/r.git' })
     expect(res.status).toBe(500)
     expect(Object.keys(res.body).sort()).toEqual(['error', 'requestId'])

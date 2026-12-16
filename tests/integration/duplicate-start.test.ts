@@ -199,7 +199,11 @@ describe('other Temporal errors: unchanged answers', () => {
     mockWorkflowStart.mockRejectedValue(make())
     const res = await dailyList(['a'])
     expect(res.status).toBe(503)
-    expect(res.body.data.runs).toEqual([{ repo: 'a', status: 'failed', error: 'could not start the run (workflow service error); retry this repo' }])
+    // A start of unknown outcome keeps its own text; anything else the generic one.
+    const unknown = ['DEADLINE_EXCEEDED (code 4)', 'UNAVAILABLE (code 14)'].includes(_name)
+    expect(res.body.data.runs).toEqual([unknown
+      ? { repo: 'a', status: 'failed', error: expect.stringMatching(/the run may have started/), mayExist: true }
+      : { repo: 'a', status: 'failed', error: 'could not start the run (workflow service error); retry this repo' }])
     expectNoInternals(res)
   })
 })
