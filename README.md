@@ -30,7 +30,7 @@ npm start       # Production
 | GET | `/workflows` | Yes | List workflows |
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
-| POST | `/workflows/:id/terminate` | Yes | Terminate workflow |
+| POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
 | POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?`, `force?`) |
 | POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`), or one run per repo with `repos` |
 | GET | `/wiki` | Yes | List documented repos |
