@@ -299,7 +299,9 @@ async function gatherWorkers(): Promise<WorkerInfo[]> {
         } else if (pollers.length > 0) {
           status = 'unknown'
         }
-      } catch {
+      } catch (e) {
+        // The message only (TemporalUnavailable and shape errors hold no secret); the logger scrubs err fields too.
+        logger.warn({ err: e instanceof Error ? e.message : String(e), taskQueue: config.temporalTaskQueue }, 'Failed to get task queue pollers')
         status = 'unknown'
       }
     }

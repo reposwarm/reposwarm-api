@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import request from 'supertest'
 import express from 'express'
 import workersRouter from '../../../src/routes/workers.js'
+import { logger } from '../../../src/middleware/logger.js'
 import { readFileSync, existsSync } from 'fs'
 import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
 
@@ -386,6 +387,18 @@ describe('Docker worker health detection', () => {
     const res = await request(app).get('/api/workers').expect(200)
     expect(res.body.data.workers[0].status).toBe('unknown')
     expect(res.body.data.healthy).toBe(0)
+  })
+
+  it('R6-3: Docker, Temporal cannot be read -> one warn line with the message, no secret', async () => {
+    vi.mocked(existsSync).mockImplementation((path: any) => String(path) === '/.dockerenv' || String(path).includes('.env'))
+    vi.mocked(readFileSync).mockReturnValue('CLAUDE_CODE_USE_BEDROCK=1\nAWS_REGION=us-east-1')
+    const { queuePollers } = await import('../../../src/services/temporal.js')
+    vi.mocked(queuePollers).mockRejectedValue(new Error('Temporal not answering'))
+    const warn = vi.spyOn(logger, 'warn')
+    await request(app).get('/api/workers').expect(200)
+    const calls = warn.mock.calls.filter(c => c[1] === 'Failed to get task queue pollers')
+    expect(calls).toHaveLength(1)
+    expect(calls[0][0]).toMatchObject({ err: 'Temporal not answering' })
   })
 
   it('RED: non-Docker environment preserves existing pid-based behaviour (stopped when pid=0)', async () => {

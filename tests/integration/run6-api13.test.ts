@@ -68,7 +68,7 @@ vi.stubGlobal('fetch', mockFetch)
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evidence.js'
-import { withoutUserinfo } from '../../src/utils/repo-key.js'
+import { withoutUserinfo, docRepoName, docKey, nameKey } from '../../src/utils/repo-key.js'
 import { askModelError } from '../../src/routes/ask.js'
 
 const request = supertest(createApp())
@@ -412,5 +412,122 @@ describe('R5-S1: a same-URL row does not take another row\'s docs', () => {
     doc('x-copy', 'APIs', 'copy docs')
     expect((await section('x', 'APIs')).status).toBe(404)
     expect((await section('x-copy', 'APIs')).body.data.content).toBe('copy docs')
+  })
+})
+
+// ─── Round 2: one rule for "same repo" (docKey) ────────────────────────
+
+const KELVIN = 'K'
+// [label, row app's URL, the other repo's URL] — two different repos each time.
+const APART: [string, string, string][] = [
+  ['only the port', 'https://git.corp:9443/team/app', 'https://git.corp:8443/team/app'],
+  ['a port vs none', 'https://git.corp/team/app', 'https://git.corp:8443/team/app'],
+  ['only path case, unknown host', 'https://git.corp/team/app', 'https://git.corp/Team/App'],
+  ['U+212A vs k, unknown host', 'https://git.corp/team/k', `https://git.corp/team/${KELVIN}`],
+  ['U+212A vs k, known host (no Unicode folding)', 'https://github.com/team/k', `https://github.com/team/${KELVIN}`],
+]
+const content = async (name: string) => {
+  const r = await request.get(`/v1/wiki/${encodeURIComponent(name)}/hl_overview`).set(AUTH)
+  return r.status === 200 ? r.body.data.content : r.status
+}
+
+describe('round 2: docs are shared only between rows of the same repository', () => {
+  it.each(APART)('%s: a registered URL-named row of the other repo (its daily docs) does not show in app', async (_l, mine, other) => {
+    repo('app', mine)
+    repo(other, other)
+    doc(other, 'hl_overview', 'OTHER')
+    expect(await content('app')).toBe(404)
+    expect((await request.get('/v1/wiki/app/raw').set(AUTH)).text).not.toContain('OTHER')
+    expect(await content(other)).toBe('OTHER')
+  })
+
+  it.each(APART)('%s: a registered "~" row of the other repo (prefix scan) does not show in app', async (_l, mine, other) => {
+    const tilde = docRepoName(other)
+    repo('app', mine)
+    repo(tilde, other)
+    doc(tilde, 'hl_overview', 'OTHER')
+    expect(await content('app')).toBe(404)
+    expect(await content(tilde)).toBe('OTHER')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).toEqual([tilde])
+  })
+
+  it.each(APART)('%s: an unregistered start by URL of the other repo (new "~" docs and legacy URL docs) does not show in app', async (_l, mine, other) => {
+    repo('app', mine)
+    doc(docRepoName(other), 'hl_overview', 'OTHER')
+    doc(other, 'APIs', 'OTHER LEGACY')
+    expect(await content('app')).toBe(404)
+    expect((await request.get('/v1/wiki/app/APIs').set(AUTH)).status).toBe(404)
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).not.toContain('app')
+  })
+
+  it.each(APART)('%s: the name rule takes them apart too (POST 400, start 400)', async (_l, mine, other) => {
+    expect((await request.post('/v1/repos').set(AUTH).send({ name: other, url: mine })).status).toBe(400)
+    repo(docRepoName(mine), other)
+    const res = await request.post('/v1/investigate/single').set(AUTH).send({ repo_name: mine })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/a different repository is registered/)
+  })
+
+  it('a start by URL saves docs under a name that keeps port and path case', () => {
+    expect(docRepoName('https://git.corp:9443/Team/App.git')).toBe('git.corp:9443~Team~App')
+    expect(docRepoName('https://git.corp:443/team/app')).toBe('git.corp~team~app')
+    expect(docRepoName('ssh://git@git.corp:22/team/app')).toBe('git.corp~team~app')
+    expect(docRepoName('ssh://git@git.corp:2222/team/app')).toBe('git.corp:2222~team~app')
+    expect(docRepoName('https://GitHub.com/Chalk/Strip-Ansi')).toBe('github.com~chalk~strip-ansi')
+    expect(nameKey('git.corp:9443~Team~App')).toBe(docKey('https://git.corp:9443/Team/App'))
+  })
+
+  // [row URL, a doc name of the same repo]
+  const SAME: [string, string][] = [
+    ['https://git.corp/team/app', 'https://git.corp/team/app'],
+    ['https://git.corp/team/app', 'http://git.corp/team/app'],
+    ['https://git.corp/team/app', 'https://GIT.CORP/team/app.git/'],
+    ['https://git.corp/team/app', 'https://git.corp:443/team/app'],
+    ['https://git.corp/team/app', 'https://deploy:fake-pw-1@git.corp/team/app'],
+    ['https://git.corp/team/app', 'https://git.corp//team//app/'],
+    ['https://git.corp/team/app', 'git.corp~team~app'],
+    ['https://git.corp:9443/Team/App', 'https://git.corp:9443/Team/App.git'],
+    ['https://git.corp:9443/Team/App', 'git.corp:9443~Team~App'],
+    ['https://github.com/O/R', 'https://www.github.com/o/r'],
+    ['https://github.com/O/R', 'github.com~o~r'],
+    ['https://gitlab.com/Group/Proj', 'https://gitlab.com/group/proj'],
+  ]
+  it.each(SAME)('row at %s shares docs saved under %s (same repo)', async (url, docName) => {
+    repo('app', url)
+    doc(docName, 'hl_overview', 'SAME REPO')
+    expect(await content('app')).toBe('SAME REPO')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).toEqual(['app'])
+  })
+
+  it.each(SAME.filter(([, n]) => !/@/.test(n)))('row at %s and a registered row named %s (its own URL) share', async (url, docName) => {
+    repo('app', url)
+    repo(docName, /^https?:/i.test(docName) ? docName : url)
+    doc(docName, 'hl_overview', 'SAME REPO')
+    expect(await content('app')).toBe('SAME REPO')
+  })
+
+  it('an scp-named row of its own URL on a known host shares across case', async () => {
+    repo('app', 'https://github.com/o/r')
+    repo('git@github.com:O/R.git', 'https://github.com/o/r')
+    doc('git@github.com:O/R.git', 'hl_overview', 'SAME REPO')
+    expect(await content('app')).toBe('SAME REPO')
+  })
+
+  it('old docs under the port-less, lower-cased name no longer show under a port or mixed-case row', async () => {
+    repo('app', 'https://git.corp:9443/Team/App')
+    doc('git.corp~team~app', 'hl_overview', 'OLD LOOSE NAME')
+    expect(await content('app')).toBe(404)
+    expect(await content('git.corp~team~app')).toBe('OLD LOOSE NAME')
+  })
+})
+
+describe('round 2: should-fix items', () => {
+  it('GET /wiki lists a legacy name holding a password without it', async () => {
+    const name = `https://alice:${PW}@github.com/victim/x`
+    repo(name, name)
+    doc(name, 'hl_overview', 'x docs')
+    const res = await request.get('/v1/wiki').set(AUTH)
+    expect(res.body.data.repos.map((r: any) => r.name)).toEqual(['https://github.com/victim/x'])
+    noPw(res.text)
   })
 })

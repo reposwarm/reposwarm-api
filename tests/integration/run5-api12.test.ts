@@ -65,7 +65,7 @@ import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evide
 import { requestErrorObject } from '../../src/middleware/logger.js'
 import { scrub, scrubDecoded } from '../../src/middleware/scrub.js'
 import { docItemRepo } from '../../src/services/dynamodb.js'
-import { docRepoName, nameKey, nameRuleError, keyDocName, repoKey } from '../../src/utils/repo-key.js'
+import { docRepoName, nameKey, nameRuleError, keyDocName, docKey } from '../../src/utils/repo-key.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -208,7 +208,8 @@ describe('R5-3: docs of runs started with a URL are in the wiki', () => {
     ['slashes', 'https://github.com/org/group/sub/repo', 'github.com~org~group~sub~repo'],
     ['.git suffix', 'https://github.com/o/r.git', 'github.com~o~r'],
     ['upper case', 'https://GitHub.com/O/R', 'github.com~o~r'],
-    ['CodeCommit', 'https://git-codecommit.eu-west-1.amazonaws.com/v1/repos/Svc', 'git-codecommit.eu-west-1.amazonaws.com~v1~repos~svc'],
+    // Path case kept on a host not known to ignore it (API-13 round 2).
+    ['CodeCommit', 'https://git-codecommit.eu-west-1.amazonaws.com/v1/repos/Svc', 'git-codecommit.eu-west-1.amazonaws.com~v1~repos~Svc'],
     ['a long name', `https://github.com/o/${'r'.repeat(900)}`, `github.com~o~${'r'.repeat(900)}`],
   ])('doc name of a URL with %s', (_l, url, name) => {
     expect(docRepoName(url)).toBe(name)
@@ -795,7 +796,7 @@ describe('round 4: the one rule, through start, /repos and the wiki', () => {
   it('nameKey and the rule, directly', () => {
     expect(nameKey('my~repo')).toBeUndefined()
     expect(nameKey('~legacy')).toBeUndefined()
-    expect(nameKey('h:8000~o~r')).toBe('h/o/r')
+    expect(nameKey('h:8000~o~r')).toBe('h:8000/o/r') // a non-default port is part of the repo (API-13)
     expect(nameKey('[::1]~o~r')).toBe('[::1]/o/r')
     expect(nameKey('git@GitHub.com:O/R.git')).toBe('github.com/o/r')
     expect(keyDocName('localhost/o/r')).toBe('localhost.~o~r')
@@ -832,8 +833,8 @@ describe('round 4 helper: a doc name reads back to the key it was made from', ()
   it.each([
     'https://git.sr.ht/~sircmpwn/scdoc', 'https://h.io/a%25b/c', 'https://h.io/a%2541/c', 'http://localhost:3000/o/r', 'https://[::1]:8080/a/b',
     'https://github.com/evil/y%2F..%2F..%2Fvictim%2Fx', 'https://x.visualstudio.com/DefaultCollection/p/_git/r',
-  ])('nameKey(docRepoName(%s)) is its repoKey and the rule takes it', (url) => {
-    expect(nameKey(docRepoName(url))).toBe(repoKey(url))
+  ])('nameKey(docRepoName(%s)) is its docKey and the rule takes it', (url) => {
+    expect(nameKey(docRepoName(url))).toBe(docKey(url))
     expect(nameRuleError(docRepoName(url), url)).toBeUndefined()
   })
 

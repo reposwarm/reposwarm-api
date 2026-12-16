@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { repoKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -133,7 +133,7 @@ async function registry(registered?: Repository[]): Promise<Registry> {
   const names = new Map<string, string | undefined>()
   const byKey = new Map<string, string[]>()
   for (const r of [...(registered ?? await listRepos())].sort((x, y) => x.name.localeCompare(y.name))) {
-    const key = r.url ? repoKey(r.url) : undefined
+    const key = r.url ? docKey(r.url) : undefined
     names.set(r.name, key)
     if (key !== undefined) byKey.set(key, [...(byKey.get(key) ?? []), r.name])
   }

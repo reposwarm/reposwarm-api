@@ -1,11 +1,13 @@
 import { Router, Request, Response } from 'express'
 import * as dynamodb from '../services/dynamodb.js'
 import { scrub } from '../middleware/scrub.js'
+import { withoutUserinfo } from '../utils/repo-key.js'
 
 const router = Router()
 
 router.get('/wiki', async (_req, res) => {
-  const repos = await dynamodb.listWikiRepos()
+  // Names as /repos lists them: a legacy name holding userinfo is listed without it.
+  const repos = (await dynamodb.listWikiRepos()).map(r => ({ ...r, name: withoutUserinfo(r.name) }))
   res.json({ data: { repos } })
 })
 

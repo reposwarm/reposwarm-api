@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -504,7 +504,7 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     docName = docRepoName(url)
     // A repo registered under that very name (another URL) owns those docs.
     const owner = await tableGetRepo(docName)
-    if (owner && (!owner.url || repoKey(owner.url) !== repoKey(url))) {
+    if (owner && (!owner.url || docKey(owner.url) !== docKey(url))) {
       return { repo: shown(repo), status: 'rejected', error: `a different repository is registered as '${shown(docName)}'; start this URL by a registered name` }
     }
   }
