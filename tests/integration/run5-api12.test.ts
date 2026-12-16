@@ -408,6 +408,13 @@ describe('R5-7: /workflows pages with nextPageToken', () => {
     expect(p2.body.data).not.toHaveProperty('nextPageToken')
   })
 
+  it('the UI\'s name for it, pageToken, works the same; both at once is 400', async () => {
+    const p2 = await request.get(`/v1/workflows?pageSize=3&pageToken=${encodeURIComponent(TOKEN)}`).set(AUTH)
+    expect(p2.body.data.executions.map((e: any) => e.workflowId)).toEqual(['d'])
+    expect((await request.get('/v1/workflows?pageSize=3&pageToken=bad!').set(AUTH)).status).toBe(400)
+    expect((await request.get(`/v1/workflows?pageSize=3&pageToken=${encodeURIComponent(TOKEN)}&nextPageToken=${encodeURIComponent(TOKEN)}`).set(AUTH)).status).toBe(400)
+  })
+
   it.each([
     ['not base64', 'not a token!'], ['a quote', `abc'def`], ['too long', 'A'.repeat(5000)], ['empty', ''], ['two tokens', ['a', 'b']],
   ])('a malformed token (%s) is refused with 400 before Temporal', async (_l, t) => {

@@ -11,7 +11,11 @@ router.get('/workflows', async (req, res) => {
   const enrichFailed = req.query.enrichFailed === 'true'
   // nextPageToken: the token of an earlier answer, for the next page. Temporal
   // sends it as base64; anything else is refused here, before Temporal.
-  const token = req.query.nextPageToken
+  // The UI sends it back as pageToken, the API's own answer names it nextPageToken: both are taken.
+  if (req.query.nextPageToken !== undefined && req.query.pageToken !== undefined) {
+    res.status(400).json({ error: 'Send nextPageToken or pageToken, not both' }); return
+  }
+  const token = req.query.nextPageToken ?? req.query.pageToken
   if (token !== undefined && (typeof token !== 'string' || !PAGE_TOKEN.test(token))) {
     res.status(400).json({ error: 'nextPageToken is not valid: pass back the nextPageToken of an earlier answer, unchanged' }); return
   }
