@@ -143,9 +143,8 @@ async function registry(registered?: Repository[]): Promise<Registry> {
 /**
  * The names a doc name is shown under, or none when it is hidden.
  * - A registered name is itself, unless it is URL-shaped and names another
- *   repo than its own URL: docs saved under a URL are that URL's repo's
- *   docs (a run started by a URL name clones the name, not the row's URL).
- * - An unregistered '~' or URL name (and such a registered URL name) maps to
+ *   repo than its own URL: then its docs are hidden (see below).
+ * - An unregistered key-shaped name ('~' key or URL) maps to
  *   its repo key: to every registered row of that key by URL, else to the
  *   '~' form of the key.
  * - That '~' form is hidden (none) when a repo with another URL is registered
@@ -154,7 +153,12 @@ async function registry(registered?: Repository[]): Promise<Registry> {
  */
 export function shownNames(name: string, reg: Registry): string[] {
   const key = nameKey(name)
-  if (reg.names.has(name) && !(key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key)) return [name]
+  if (reg.names.has(name)) {
+    // A URL-shaped row whose own URL is another repo: its docs may come from a
+    // real start of that URL or from the row's own daily run (the worker sends
+    // the row name as given). Ambiguous, so hidden until the row is renamed.
+    return key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key ? [] : [name]
+  }
   if (key === undefined) return [name]
   const owners = reg.byKey.get(key)
   if (owners !== undefined) return owners

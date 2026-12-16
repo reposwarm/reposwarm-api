@@ -130,6 +130,31 @@ function scrubWith(text: string, secrets: string[]): string {
  * MAX_TOTAL_CHARS characters) in total are kept; the secret list is built once per call.
  * A body-parser error's `body` (the raw request body) is never logged.
  */
+// A run that is not valid UTF-8 (e.g. '%ff%40'): decode its ASCII bytes only.
+const asciiOnly = (run: string) => run.replace(/%([0-7][0-9a-f])/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)))
+
+/**
+ * `clean(text)`, then decoded per %XX run and cleaned again until it stops
+ * changing (at most 3 rounds): a token encoded up to 3 times is caught, and a
+ * password's encoded '/' or '@' is scrubbed before decoding can split it. A
+ * broken sequence ('%zz', a lone '%') does not stop the decode. The text comes
+ * back as it was when nothing in it was scrubbed. For log text only.
+ */
+export function scrubDecoded(text: string, clean: (s: string) => string): string {
+  let out = clean(text), plain = text
+  for (let i = 0; i < 3; i++) {
+    const next = clean(decodeRuns(out))
+    plain = decodeRuns(plain)
+    if (next === out) break
+    out = next
+  }
+  return out === plain ? text : out
+}
+
+function decodeRuns(s: string): string {
+  return s.replace(/(?:%[0-9a-f]{2})+/gi, run => { try { return decodeURIComponent(run) } catch { return asciiOnly(run) } })
+}
+
 export function scrubError(err: unknown, req?: Request): unknown {
   return walk(err, { secrets: secretsFor(req), left: MAX_STRINGS, chars: MAX_TOTAL_CHARS }, 0)
 }
@@ -139,7 +164,8 @@ function walk(err: unknown, ctx: { secrets: string[]; left: number; chars: numbe
     if (ctx.left <= 0 || ctx.chars <= 0) return '[truncated]'
     ctx.left--
     ctx.chars -= Math.min(err.length, MAX_SCRUB_CHARS)
-    return scrubWith(err, ctx.secrets)
+    // Log text: a token in an encoded path (a URIError for a bad param) is caught decoded.
+    return scrubDecoded(err, t => scrubWith(t, ctx.secrets))
   }
   if (err === null || typeof err !== 'object') return err
   if (depth > MAX_DEPTH || ctx.left <= 0) return '[truncated]'

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import pino from 'pino'
 import pinoHttp from 'pino-http'
 import { config } from '../config.js'
-import { scrub, scrubError } from './scrub.js'
+import { scrub, scrubError, scrubDecoded } from './scrub.js'
 
 // Every logged error goes through the scrubber here, once, whoever logs it.
 const scrubbed = (value: unknown) => scrubError(value)
@@ -27,21 +27,8 @@ function genReqId(_req: unknown, res: { setHeader(name: string, value: string): 
 // pino-http adds `responseTime` (ms) and the message; the id is our requestId.
 // The path can hold a percent-encoded URL with a token in its userinfo (a
 // wiki lookup by URL): it is logged decoded and scrubbed when that changes it.
-// A run that is not valid UTF-8 (e.g. '%ff%40'): decode its ASCII bytes only.
-const asciiOnly = (run: string) => run.replace(/%([0-7][0-9a-f])/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)))
 function logPath(raw: string): string {
-  // Scrubbed, then decoded and scrubbed again until it stops changing (at
-  // most 3 rounds), so a token encoded up to 3 times is caught, and a
-  // password's encoded '/' or '@' is scrubbed before decoding can split it.
-  // Each run of %XX is decoded on its own, so a broken sequence elsewhere
-  // ('%zz', a lone '%') does not stop the decode.
-  let out = scrub(raw)
-  for (let i = 0; i < 3; i++) {
-    const next = scrub(out.replace(/(?:%[0-9a-f]{2})+/gi, run => { try { return decodeURIComponent(run) } catch { return asciiOnly(run) } }))
-    if (next === out) break
-    out = next
-  }
-  return out === raw ? raw : out
+  return scrubDecoded(raw, scrub)
 }
 function serializeReq(req: any) {
   return { id: req.id, method: req.method, url: logPath(String(req.url ?? '').split('?')[0]) }

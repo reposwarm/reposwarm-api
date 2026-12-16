@@ -64,7 +64,8 @@ export function nameKey(name: string): string | undefined {
       // as they are, so a '..' part is never resolved into another repo's
       // path (keyDocName writes a key's own '..' parts the same way).
       let parsed: string
-      try { parsed = new URL(`https://${host}/`).hostname } catch { return repoKey(`https://${name.replace(/~/g, '/')}`) }
+      // A first part the URL parser refuses as a host (v1.2, 999.1): a plain name.
+      try { parsed = new URL(`https://${host}/`).hostname } catch { return undefined }
       return keyOf(parsed, name.slice(name.indexOf('~')).replace(/~/g, '/'))
     }
   }

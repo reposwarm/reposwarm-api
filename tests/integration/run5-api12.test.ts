@@ -63,6 +63,7 @@ import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { forgetWorkerEvidence, freshPoll } from '../../src/services/worker-evidence.js'
 import { requestErrorObject } from '../../src/middleware/logger.js'
+import { scrub, scrubDecoded } from '../../src/middleware/scrub.js'
 import { docItemRepo } from '../../src/services/dynamodb.js'
 import { docRepoName, nameKey, nameRuleError, keyDocName, repoKey } from '../../src/utils/repo-key.js'
 
@@ -636,14 +637,25 @@ describe('round 3: docs of an unregistered repo never fold into a registered rep
     expect(byUrl.text).not.toContain('own docs')
   })
 
-  it('(b) a repo registered under the name "https://github.com/o/r" with another URL does not take r\'s URL docs', async () => {
-    repo('r', 'https://github.com/o/r')
-    repo('https://github.com/o/r', 'https://github.com/evil/x')
-    doc('https://github.com/o/r', 'hl_overview', 'r url docs')
-    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((x: any) => x.name)).toEqual(['r'])
-    const idx = await request.get('/v1/wiki/r').set(AUTH)
-    expect(idx.status).toBe(200)
-    expect((await request.get('/v1/wiki/r/hl_overview').set(AUTH)).body.data.content).toBe('r url docs')
+  it('(b) docs under a registered URL-shaped name of another URL are hidden: neither that row nor r shows them (round 5)', async () => {
+    repo('x', 'https://github.com/victim/x')
+    repo('https://github.com/victim/x', 'https://github.com/evil/y') // an old row; its daily run saves evil/y docs under this name
+    doc('x', 'DBs', 'x own docs')
+    doc('https://github.com/victim/x', 'hl_overview', 'ambiguous docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).toEqual(['x'])
+    expect((await request.get('/v1/wiki/x/hl_overview').set(AUTH)).status).toBe(404)
+    expect((await request.get('/v1/wiki/x/DBs').set(AUTH)).body.data.content).toBe('x own docs')
+    expect((await request.get('/v1/wiki/x/raw').set(AUTH)).text).not.toContain('ambiguous docs')
+    expect((await request.get(`/v1/wiki/${encodeURIComponent('https://github.com/victim/x')}/hl_overview`).set(AUTH)).status).toBe(404)
+    expect((await request.get('/v1/repos').set(AUTH)).body.data.find((r: any) => r.name === 'x').hasDocs).toBe(true)
+  })
+
+  it('the same for an scp-shaped registered name of another URL', async () => {
+    repo('x', 'https://github.com/victim/x')
+    repo('git@github.com:victim/x.git', 'https://github.com/evil/y')
+    doc('git@github.com:victim/x.git', 'hl_overview', 'ambiguous docs')
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos).toEqual([])
+    expect((await request.get('/v1/wiki/x/hl_overview').set(AUTH)).status).toBe(404)
   })
 
   it('a URL-shaped registered name of its own URL keeps working', async () => {
@@ -867,5 +879,63 @@ describe('round 4 helper: a password with an encoded "@" or "/" is not logged', 
     expect(reqLines.length).toBeGreaterThan(0)
     const text = JSON.stringify(reqLines)
     for (const part of ['ssword123456', 'secret-9876', 'secret-5432']) expect(text).not.toContain(part)
+  })
+})
+
+// ─── Round 5 (re-test 3) ───────────────────────────────────────────────
+
+describe('round 5: a "~" name whose first part is not a host is plain', () => {
+  it.each(['v1.2~notes', '999.1~x'])('%s: plain, registers with any URL, lists and opens as itself', async (name) => {
+    expect(nameKey(name)).toBeUndefined()
+    expect(nameRuleError(name, 'https://github.com/o/anything')).toBeUndefined()
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url: 'https://github.com/o/anything' })).status).toBe(201)
+    doc(name, 'DBs', `${name} docs`)
+    expect((await request.get('/v1/wiki').set(AUTH)).body.data.repos.map((r: any) => r.name)).toEqual([name])
+    expect((await request.get(`/v1/wiki/${encodeURIComponent(name)}/DBs`).set(AUTH)).body.data.content).toBe(`${name} docs`)
+  })
+
+  it.each(['node.js~tools', 'docs.v2~api', 'a.b~c', 'socket.io~fork'])('%s parses as a host, so it is key-shaped (refused with a URL of another key)', async (name) => {
+    expect(nameKey(name)).toBeDefined()
+    expect((await request.post('/v1/repos').set(AUTH).send({ name, url: 'https://github.com/o/anything' })).status).toBe(400)
+  })
+
+  it('every key-shaped "~" name reads back to its own doc name', () => {
+    for (const name of ['github.com~o~r', 'GitHub.com~O~R.git', '[::1]~a~b', 'h:8000~o~r', 'git.sr.ht~%7eu~r', 'node.js~tools']) {
+      const key = nameKey(name)!
+      expect(nameKey(keyDocName(key))).toBe(key)
+    }
+  })
+})
+
+describe('round 5: a wiki lookup answers under the asked registered name', () => {
+  it('two rows of one URL: each answers under its own name with the URL docs', async () => {
+    repo('aaa', 'https://github.com/o/r')
+    repo('victim-x', 'https://github.com/o/r')
+    doc('github.com~o~r', 'DBs', 'url docs')
+    for (const name of ['aaa', 'victim-x']) {
+      const idx = await request.get(`/v1/wiki/${name}`).set(AUTH)
+      expect(idx.body.data.name ?? idx.body.data.repo).toBe(name)
+      expect((await request.get(`/v1/wiki/${name}/DBs`).set(AUTH)).body.data.content).toBe('url docs')
+    }
+  })
+})
+
+describe('round 5: the error line for a path Express cannot decode', () => {
+  it.each([
+    ['%zz', 'https://x:ghp_FAKEtoken1234567890abcd@github.com/o/r', 'FAKEtoken1234567890abcd'],
+    ['%zz', 'https://u:plainSecretValue321@github.com/o/r', 'plainSecretValue321'],
+  ])('a broken %s next to an encoded token: no line holds the token', async (bad, url, secret) => {
+    await request.get(`/v1/wiki/${encodeURIComponent(url)}${bad}`).set(AUTH)
+    expect(lines.some(l => l.includes('"level":50'))).toBe(true)
+    expect(lines.join('\n')).not.toContain(secret)
+  })
+})
+
+describe('round 5: scrubDecoded, directly', () => {
+  it('text with %XX and nothing to scrub comes back as it was', () => {
+    expect(scrubDecoded('/v1/wiki/a%2Fb%20c', scrub)).toBe('/v1/wiki/a%2Fb%20c')
+  })
+  it('a password with an encoded "/" behind a raw "//" is scrubbed before decoding splits it', () => {
+    expect(scrubDecoded('fetch https://u:pa%2Fss-secret-1111@github.com/o/r failed', scrub)).not.toContain('secret-1111')
   })
 })
