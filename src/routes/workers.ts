@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url'
 import os from 'os'
 import { infer } from '../utils/inference.js'
 import * as temporalService from '../services/temporal.js'
+import { workerEvidence } from '../services/worker-evidence.js'
 import { INSTALL_DIR, WORKER_IDS, UNSAFE_ENV_VALUE, requireHostControl, hostControlEnabled, keepEnv, ownedPid, isRunning, stopOwned, startDetached } from '../utils/host-control.js'
 
 const router = Router()
@@ -241,23 +242,31 @@ function remoteWorker(): boolean {
 
 const REMOTE_ENV = 'not visible (remote worker)'
 
-// A remote worker as far as the API can see it: Temporal's pollers on the
-// task queue (a worker polled lately) and nothing else.
-async function remoteWorkerInfo(): Promise<WorkerInfo> {
-  const pollers = await temporalService.getTaskQueuePollers(config.temporalTaskQueue)
-  return {
-    name: 'worker-1',
-    identity: 'investigate-worker-1',
-    status: pollers.length > 0 ? 'healthy' : 'stopped',
-    taskQueue: config.temporalTaskQueue,
-    envStatus: REMOTE_ENV,
-    envErrors: [],
-    remote: true,
-  }
+// Remote workers as far as the API can see them: one row per worker process
+// Temporal lists as a poller (worker-1, worker-2, ... by identity). Healthy
+// only with a recent poll. When no poller is listed, one 'stopped' worker-1;
+// when Temporal cannot be read, one 'unknown' worker-1 and no counts.
+interface RemoteWorkers { workers: WorkerInfo[]; total: number | null; healthy: number | null; complete: boolean }
+
+async function remoteWorkers(): Promise<RemoteWorkers> {
+  const seen = await workerEvidence()
+  const row = (i: number, status: WorkerInfo['status'], identity = `investigate-worker-${i}`): WorkerInfo => ({
+    name: `worker-${i}`, identity, status, taskQueue: config.temporalTaskQueue, envStatus: REMOTE_ENV, envErrors: [], remote: true,
+  })
+  if (!seen.read) return { workers: [row(1, 'unknown')], total: null, healthy: null, complete: false }
+  if (seen.workers.length === 0) return { workers: [row(1, 'stopped')], total: 0, healthy: 0, complete: seen.complete }
+  const workers = seen.workers.map((w, i) => ({
+    ...row(i + 1, w.status, scrub(w.identity)),
+    ...(w.lastPoll ? { lastActivity: w.lastPoll } : {}),
+    queues: w.queues,
+  }))
+  // Listed but none polled lately: healthy is unknown (null), as /health says.
+  const healthy = workers.filter(w => w.status === 'healthy').length
+  return { workers, total: workers.length, healthy: healthy > 0 ? healthy : null, complete: seen.complete }
 }
 
 async function gatherWorkers(): Promise<WorkerInfo[]> {
-  if (remoteWorker()) return [await remoteWorkerInfo()]
+  if (remoteWorker()) return (await remoteWorkers()).workers
   const envPath = workerEnvPath()
   const envVars = readEnvFile(envPath)
   const hostname = os.hostname()
@@ -378,6 +387,11 @@ router.get('/providers/validation', async (req: Request, res: Response) => {
 
 // GET /workers
 router.get('/workers', async (_req: Request, res: Response) => {
+  if (remoteWorker()) {
+    const r = await remoteWorkers()
+    res.json({ data: { workers: r.workers, total: r.total, healthy: r.healthy, remote: true, complete: r.complete } })
+    return
+  }
   const workers = await gatherWorkers()
   const healthy = workers.filter(w => w.status === 'healthy').length
   res.json({ data: { workers, total: workers.length, healthy } })

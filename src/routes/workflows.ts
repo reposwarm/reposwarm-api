@@ -3,10 +3,23 @@ import * as temporal from '../services/temporal.js'
 
 const router = Router()
 
+// Base64 (standard or URL-safe), at most 4096 characters.
+const PAGE_TOKEN = /^[A-Za-z0-9+/_-]{1,4096}={0,2}$/
+
 router.get('/workflows', async (req, res) => {
   const limit = parseInt(req.query.pageSize as string || req.query.limit as string) || 50
   const enrichFailed = req.query.enrichFailed === 'true'
-  const result = await temporal.listWorkflows(limit, enrichFailed)
+  // nextPageToken: the token of an earlier answer, for the next page. Temporal
+  // sends it as base64; anything else is refused here, before Temporal.
+  // The UI sends it back as pageToken, the API's own answer names it nextPageToken: both are taken.
+  if (req.query.nextPageToken !== undefined && req.query.pageToken !== undefined) {
+    res.status(400).json({ error: 'Send nextPageToken or pageToken, not both' }); return
+  }
+  const token = req.query.nextPageToken ?? req.query.pageToken
+  if (token !== undefined && (typeof token !== 'string' || !PAGE_TOKEN.test(token))) {
+    res.status(400).json({ error: 'nextPageToken is not valid: pass back the nextPageToken of an earlier answer, unchanged' }); return
+  }
+  const result = await temporal.listWorkflows(limit, enrichFailed, token)
   res.json({ data: result })
 })
 

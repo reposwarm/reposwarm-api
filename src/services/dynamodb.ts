@@ -3,6 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
+import { repoKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -105,33 +106,145 @@ function mapRepo(item: Record<string, any>): Repository {
 }
 
 // === Wiki ===
+// Docs are items `_result_<repo>_<step>_<commit>_v<n>` (or `..._<step>_result_<id>`)
+// with a step_name. <repo> is the name the run was started with: a registered
+// name, a '~' doc name (a URL-started run, see docRepoName), or a full URL
+// (URL-started runs before that). Each item is shown under one repo: its
+// registered name when a registered repo has the same repo key, else its own.
 
-export async function listWikiRepos(knownRepos?: string[]): Promise<WikiRepoSummary[]> {
+/** The repo name inside a doc key, or null when it cannot be read or is internal ('_' first). */
+export function docItemRepo(fullKey: string, step: unknown): string | null {
+  if (typeof step !== 'string' || !step || !fullKey.startsWith('_result_')) return null
+  const at = fullKey.lastIndexOf(`_${step}_`)
+  if (at <= '_result_'.length) return null
+  const name = fullKey.slice('_result_'.length, at)
+  return name.startsWith('_') ? null : name
+}
+
+/**
+ * The repo list as the wiki needs it: registered names, and repo key ->
+ * every registered name of that URL (in name order). A key's URL-run docs
+ * show under each of them, so registering the same URL again cannot take
+ * them from a row.
+ */
+export interface Registry { names: Map<string, string | undefined>; byKey: Map<string, string[]> }
+
+async function registry(registered?: Repository[]): Promise<Registry> {
+  const names = new Map<string, string | undefined>()
+  const byKey = new Map<string, string[]>()
+  for (const r of [...(registered ?? await listRepos())].sort((x, y) => x.name.localeCompare(y.name))) {
+    const key = r.url ? repoKey(r.url) : undefined
+    names.set(r.name, key)
+    if (key !== undefined) byKey.set(key, [...(byKey.get(key) ?? []), r.name])
+  }
+  return { names, byKey }
+}
+
+/**
+ * The names a doc name is shown under, or none when it is hidden.
+ * - A registered name is itself, unless it is URL-shaped and names another
+ *   repo than its own URL: then its docs are hidden (see below).
+ * - An unregistered key-shaped name ('~' key or URL) maps to
+ *   its repo key: to every registered row of that key by URL, else to the
+ *   '~' form of the key.
+ * - That '~' form is hidden (none) when a repo with another URL is registered
+ *   under it: those docs are never folded into an unrelated repo. Rename that
+ *   row (POST/PUT/PATCH /repos now refuse such names) to show them.
+ */
+export function shownNames(name: string, reg: Registry): string[] {
+  const key = nameKey(name)
+  if (reg.names.has(name)) {
+    // A URL-shaped row whose own URL is another repo: its docs may come from a
+    // real start of that URL or from the row's own daily run (the worker sends
+    // the row name as given). Ambiguous, so hidden until the row is renamed.
+    return key !== undefined && looksLikeUrl(name) && reg.names.get(name) !== key ? [] : [name]
+  }
+  if (key === undefined) return [name]
+  const owners = reg.byKey.get(key)
+  if (owners !== undefined) return owners
+  const fallback = keyDocName(key)
+  if (reg.names.has(fallback) && reg.names.get(fallback) !== key) return []
+  return [fallback]
+}
+
+const docKeyName = (name: string) => { const k = nameKey(name); return k === undefined ? name : keyDocName(k) }
+
+/** The repo key whose unregistered '~' and URL docs are shown under `name`, if any. */
+function keyShownAs(name: string, reg: Registry): string | undefined {
+  if (reg.names.has(name)) {
+    const key = reg.names.get(name)
+    return key !== undefined && reg.byKey.get(key)?.includes(name) ? key : undefined
+  }
+  const key = nameKey(name)
+  return key !== undefined && !reg.byKey.has(key) ? key : undefined
+}
+
+// A repo name the wiki takes: not internal ('_' first), no control characters, not too long.
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const BAD_WIKI_NAME = /[\u0000-\u001f\u007f]/
+export function wikiNameOk(name: string): boolean {
+  return !!name && !name.startsWith('_') && name !== '.' && name !== '..' &&
+    Buffer.byteLength(name, 'utf8') <= 1100 && !BAD_WIKI_NAME.test(name)
+}
+
+/** What one wiki request reads: the name its docs are shown under, and the key prefixes to scan. */
+export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
+
+export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
+  const reg = await registry()
+  const shown = shownNames(asked, reg)
+  // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
+  if (shown.length === 0) return { name: docKeyName(asked), prefixes: [], reg }
+  // Asked by a registered name: that row; else the first row the docs show under.
+  const name = shown.includes(asked) ? asked : shown[0]
+  const prefixes = new Set([`_result_${name}_`])
+  // The repo's key, when its unregistered '~' docs and URL docs show here.
+  const key = keyShownAs(name, reg)
+  if (key !== undefined) {
+    prefixes.add(`_result_${keyDocName(key)}_`)
+    prefixes.add('_result_http') // docs saved under the URL (http://, https://), before R5-3
+  }
+  return { name, prefixes: [...prefixes], reg }
+}
+
+async function wikiItems(repo: WikiRepo, extra: { step?: string; content?: boolean } = {}): Promise<Record<string, any>[]> {
+  if (repo.prefixes.length === 0) return []
+  const names: Record<string, string> = { '#rn': 'repository_name' }
+  const values: Record<string, any> = {}
+  const ors = repo.prefixes.map((p, i) => { values[`:p${i}`] = p; return `begins_with(#rn, :p${i})` })
+  let filter = `(${ors.join(' OR ')})`
+  if (extra.step !== undefined) { filter += ' AND step_name = :step'; values[':step'] = extra.step }
+  const items = await paginatedScan({
+    TableName: TABLE, FilterExpression: filter, ExpressionAttributeNames: names, ExpressionAttributeValues: values,
+    ...(extra.content ? {} : { ProjectionExpression: '#rn, analysis_timestamp, step_name, created_at' }),
+  })
+  return items.filter(i => {
+    const name = docItemRepo(String(i.repository_name ?? ''), i.step_name)
+    return name !== null && shownNames(name, repo.reg).includes(repo.name)
+  })
+}
+
+/** Every repo with docs, under the name its docs are shown under. `registered`: the repo list, when the caller has it. */
+export async function listWikiRepos(registered?: Repository[]): Promise<WikiRepoSummary[]> {
   const items = await paginatedScan({
     TableName: TABLE,
     FilterExpression: 'begins_with(repository_name, :prefix)',
     ExpressionAttributeValues: { ':prefix': '_result_' },
     ProjectionExpression: 'repository_name, analysis_timestamp, created_at, step_name'
   })
-
-  if (!knownRepos) {
-    const repos = await listRepos()
-    knownRepos = repos.map(r => r.name)
-  }
+  const reg = await registry(registered)
 
   const repoMap = new Map<string, { sections: Set<string>; lastUpdated: string }>()
   for (const item of items) {
-    const fullKey = item.repository_name as string
-    let matched: string | null = null
-    for (const name of knownRepos) {
-      if (fullKey.startsWith(`_result_${name}_`)) { matched = name; break }
+    const name = docItemRepo(String(item.repository_name ?? ''), item.step_name)
+    if (name === null) continue
+    for (const matched of shownNames(name, reg)) {
+      if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
+      const entry = repoMap.get(matched)!
+      entry.sections.add(item.step_name)
+      const createdAt = item.created_at as string || ''
+      if (createdAt > entry.lastUpdated) entry.lastUpdated = createdAt
     }
-    if (!matched) continue
-    if (!repoMap.has(matched)) repoMap.set(matched, { sections: new Set(), lastUpdated: '' })
-    const entry = repoMap.get(matched)!
-    entry.sections.add(item.step_name || '')
-    const createdAt = item.created_at as string || ''
-    if (createdAt > entry.lastUpdated) entry.lastUpdated = createdAt
   }
 
   const HIGHLIGHT_SECTIONS = ['hl_overview', 'security_check', 'DBs', 'APIs', 'deployment', 'dependencies']
@@ -158,14 +271,15 @@ const SECTION_LABELS: Record<string, string> = {
   ml_services: 'ML Services'
 }
 
-export async function listWikiSections(repo: string): Promise<WikiSection[]> {
-  const items = await paginatedScan({
-    TableName: TABLE,
-    FilterExpression: 'begins_with(repository_name, :prefix)',
-    ExpressionAttributeValues: { ':prefix': `_result_${repo}_` },
-    ProjectionExpression: 'repository_name, analysis_timestamp, step_name, created_at'
-  })
-  return items.map(i => {
+export async function listWikiSections(repo: WikiRepo): Promise<WikiSection[]> {
+  // One row per section: the newest doc of each step (a repo with docs under
+  // two names, or several runs, has several).
+  const newest = new Map<string, Record<string, any>>()
+  for (const i of await wikiItems(repo)) {
+    const old = newest.get(i.step_name)
+    if (!old || (i.created_at || '') > (old.created_at || '')) newest.set(i.step_name, i)
+  }
+  return [...newest.values()].map(i => {
     const stepName = i.step_name || ''
     return {
       id: stepName,
@@ -177,12 +291,8 @@ export async function listWikiSections(repo: string): Promise<WikiSection[]> {
   })
 }
 
-export async function getWikiSection(repo: string, section: string): Promise<string | null> {
-  const items = await paginatedScan({
-    TableName: TABLE,
-    FilterExpression: 'begins_with(repository_name, :prefix) AND step_name = :step',
-    ExpressionAttributeValues: { ':prefix': `_result_${repo}_`, ':step': section }
-  })
+export async function getWikiSection(repo: WikiRepo, section: string): Promise<string | null> {
+  const items = await wikiItems(repo, { step: section, content: true })
   if (items.length === 0) return null
   const sorted = items.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''))
   return sorted[0].result_content || null

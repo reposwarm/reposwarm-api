@@ -1,0 +1,135 @@
+// Hosts where a leading "www." names the same repository.
+const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'dev.azure.com'])
+
+/**
+ * One key per repository, whatever it was called: host and path, lower case,
+ * NFC, with no scheme, user, port, query, repeated or trailing '/', '.git', or
+ * a leading "www." on a known git host. Lower-casing the path and dropping the
+ * port can join two repos that differ only that way; that costs a wrong 409,
+ * never a second run.
+ */
+export function repoKey(url: string): string {
+  let host = '', path = url
+  try {
+    const u = new URL(url)
+    host = u.hostname
+    path = u.pathname
+  } catch { /* keep the raw text */ }
+  return keyOf(host, path)
+}
+
+/** repoKey from a parsed host and a raw (still encoded) path. */
+function keyOf(rawHost: string, rawPath: string): string {
+  let host = rawHost.toLowerCase().replace(/\.$/, ''), path = rawPath
+  if (host.startsWith('www.') && GIT_HOSTS.has(host.slice(4))) host = host.slice(4)
+  // Azure DevOps' old host form: <org>.visualstudio.com[/DefaultCollection]/<path>
+  // is dev.azure.com/<org>/<path>.
+  const vs = /^([^.]+)\.visualstudio\.com$/.exec(host)
+  if (vs) { host = 'dev.azure.com'; path = `/${vs[1]}${path.replace(/^\/+defaultcollection(?=\/|$)/i, '')}` }
+  path = decodeURIComponentSafe(path).normalize('NFC').toLowerCase()
+    .replace(/\/+/g, '/').replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/+$/, '')
+  return `${host}${path}`
+}
+
+function decodeURIComponentSafe(s: string): string {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
+
+// ─── The one rule for names that stand for a repository ────────────────
+//
+// A name is key-shaped when it is a URL (http(s)://), an scp-style URL
+// (git@host:path), or a '~' name whose first part looks like a host (holds a
+// dot, is an IP, or has a port): github.com~o~r, 10.0.1.253~c-late. A
+// key-shaped name stands for the repo key it normalizes to (nameKey), the
+// same way repoKey normalizes a URL (case, '.git', 'www.', port). Any other
+// '~' name (my~repo, team~svc, ~legacy, a~b) is a plain name.
+//
+// nameRuleError is the rule, used at start, by POST/PUT/PATCH /repos, and
+// (through nameKey) by the wiki mapping: a key-shaped name goes only with a
+// URL whose key is the same.
+
+const HOST_LIKE = /\.|^\[[0-9a-f:.]+\]$|:\d+$/i
+
+/** The repo key a key-shaped name stands for, or undefined for a plain name. */
+export function nameKey(name: string): string | undefined {
+  if (/^https?:\/\//i.test(name)) return repoKey(name)
+  const scp = /^[^@/\s]+@([^:/\s]+):(.+)$/.exec(name)
+  if (scp && name.toLowerCase().startsWith('git@')) return repoKey(`ssh://${scp[1]}/${scp[2].replace(/^\/+/, '')}`)
+  if (name.includes('~') && !name.includes('/')) {
+    const host = name.slice(0, name.indexOf('~'))
+    if (HOST_LIKE.test(host)) {
+      // Only the host goes through the URL parser: the path parts are taken
+      // as they are, so a '..' part is never resolved into another repo's
+      // path (keyDocName writes a key's own '..' parts the same way).
+      let parsed: string
+      // A first part the URL parser refuses as a host (v1.2, 999.1): a plain name.
+      try { parsed = new URL(`https://${host}/`).hostname } catch { return undefined }
+      return keyOf(parsed, name.slice(name.indexOf('~')).replace(/~/g, '/'))
+    }
+  }
+  return undefined
+}
+
+// Bidi controls (U+202A-U+202E, U+2066-U+2069) let a name display as another.
+const BIDI = /[\u202a-\u202e\u2066-\u2069]/
+
+/** The rule. Undefined when `name` may be used with `url`; else the reason for a 400. */
+export function nameRuleError(name: string, url: unknown): string | undefined {
+  if (BIDI.test(safeDecode(name))) return 'the repo name holds a bidi control character'
+  const key = nameKey(name)
+  if (key === undefined) return undefined
+  if (typeof url !== 'string' || !url) return 'a repo name shaped like a URL or a repo key (host~owner~repo) needs a URL'
+  return repoKey(url) === key ? undefined : 'a repo name shaped like a URL or a repo key (host~owner~repo) must name the same repository as its URL'
+}
+
+function safeDecode(s: string): string {
+  try { return decodeURIComponent(s) } catch { return s }
+}
+
+/**
+ * The name a run whose name is key-shaped saves its docs under: the URL's
+ * repo key with '/' as '~' (github.com~chalk~strip-ansi). The UI proxy and
+ * the CLI put a repo name in one URL path segment, which cannot hold '/'.
+ * A host with no dot, IP or port (localhost) gets a trailing '.', so the
+ * name is always key-shaped and never equals a plain '~' name.
+ * nameKey(keyDocName(k)) === k for every key with a host.
+ */
+export function keyDocName(key: string): string {
+  const slash = key.indexOf('/')
+  const host = slash < 0 ? key : key.slice(0, slash)
+  const rest = slash < 0 ? '' : key.slice(slash)
+  // A '%' or '~' in the key is written %25 / %7e, so nameKey reads the
+  // name back to the same key (git.sr.ht/~user/repo -> git.sr.ht~%7euser~repo).
+  const escaped = rest.replace(/%/g, '%25').replace(/~/g, '%7e')
+  return `${HOST_LIKE.test(host) || !host ? host : `${host}.`}${escaped}`.replace(/\//g, '~')
+}
+
+export function docRepoName(url: string): string {
+  return keyDocName(repoKey(url))
+}
+
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const UNSAFE = /[\u0000-\u001f\u007f\\?#%]/
+/** True when `text`, percent-decoded, holds a control character, NUL, '\\', '?' or '#' or '%' (bidi controls in a name: nameRuleError). Undecodable text counts as unsafe. */
+export function unsafeText(text: string): boolean {
+  let decoded: string
+  try { decoded = decodeURIComponent(text) } catch { return true }
+  return UNSAFE.test(decoded)
+}
+
+/** The raw (still encoded) path of a URL, or the text itself when it is not one. */
+function urlPath(url: string): string {
+  try { return new URL(url).pathname } catch { return url }
+}
+
+/**
+ * unsafeText for a URL's path only, never its userinfo (a password may hold
+ * an encoded '#', '%' or '?'). Both the raw text after the host, before any
+ * raw '?' or '#' (the parser turns a raw '\\' into '/'), and the parsed path.
+ */
+export function unsafeUrlPath(url: string): boolean {
+  const raw = url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, '').split(/[?#]/)[0]
+  return unsafeText(raw) || unsafeText(urlPath(url))
+}

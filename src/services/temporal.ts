@@ -1,7 +1,7 @@
 import { Connection, Client } from '@temporalio/client'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
-import { PublicError } from '../middleware/error-handler.js'
+import { PublicError, expectedOutage } from '../middleware/error-handler.js'
 import { WorkflowExecution, WorkflowHistory } from '../types/index.js'
 import { formatStartedAgo, isWorkflowStale } from '../utils/helpers.js'
 import { within } from '../utils/timeout.js'
@@ -128,9 +128,22 @@ function runQuery(runId?: string): string {
   return runId ? `?runId=${encodeURIComponent(runId)}` : ''
 }
 
-export async function listWorkflows(limit = 50, enrichFailed = false): Promise<{ executions: WorkflowExecution[] }> {
+/** A page token Temporal did not take (made up, cut, or from another query): 400. */
+export class BadPageToken extends PublicError {
+  status = 400
+  constructor(cause?: unknown) { super('nextPageToken is not valid: pass back the nextPageToken of an earlier answer, unchanged', { cause }) }
+}
+
+export async function listWorkflows(limit = 50, enrichFailed = false, pageToken = ''): Promise<{ executions: WorkflowExecution[]; nextPageToken?: string }> {
   // pageSize: the name Temporal's HTTP API takes (maximumPageSize is ignored).
-  const data = await temporalGet(`/workflows?pageSize=${limit}`)
+  let data: any
+  try {
+    data = await temporalGet(`/workflows?pageSize=${limit}${pageToken ? `&nextPageToken=${encodeURIComponent(pageToken)}` : ''}`)
+  } catch (e: any) {
+    // Temporal answers 400 (InvalidArgument) to a token it cannot read.
+    if (pageToken && e?.httpStatus === 400) throw new BadPageToken(e)
+    throw e
+  }
   const executions: WorkflowExecution[] = (data.executions || []).map((exec: any) => {
     const startTime = exec.startTime || ''
     const status = normalizeStatus(exec.status || 'Running')
@@ -159,7 +172,9 @@ export async function listWorkflows(limit = 50, enrichFailed = false): Promise<{
     await Promise.all(enrichPromises)
   }
 
-  return { executions }
+  // Temporal sends the token for the next page while there may be more rows.
+  const next = typeof data.nextPageToken === 'string' ? data.nextPageToken : ''
+  return { executions, ...(next ? { nextPageToken: next } : {}) }
 }
 
 function extractFailureMessage(failure: any): { message: string; source?: string; stackTrace?: string; cause?: any } | undefined {
@@ -472,18 +487,40 @@ export async function healthCheck(): Promise<boolean> {
     await temporalGet('/workflows?pageSize=1')
     return true
   } catch (e) {
-    logger.error({ err: e }, 'Temporal health check failed')
+    // Busy or not answering is expected now and then: warn, no stack (R5-6).
+    if (e instanceof TemporalUnavailable && expectedOutage(e.cause)) logger.warn({ error: e.message, detail: String((e.cause as any)?.message ?? '').slice(0, 300) }, 'Temporal health check failed')
+    else logger.error({ err: e }, 'Temporal health check failed')
     return false
   }
 }
 
-export async function getTaskQueuePollers(taskQueue: string): Promise<{ identity: string; lastAccessTime: string }[]> {
+export interface Poller { identity: string; lastAccessTime: string }
+
+// taskQueueType as a number (1 workflow, 2 activity), as the Temporal UI sends
+// it: Temporal's HTTP API takes an enum's number or its full name
+// (TASK_QUEUE_TYPE_WORKFLOW), and refuses a short one such as WORKFLOW (R3-8).
+const QUEUE_TYPE = { workflow: 1, activity: 2 } as const
+
+/** The pollers Temporal lists on one task queue (it drops a poller about 5 minutes after its last poll). Throws if it cannot tell. */
+export async function queuePollers(taskQueue: string, type: keyof typeof QUEUE_TYPE): Promise<Poller[]> {
+  const data = await temporalGet(`/task-queues/${encodeURIComponent(taskQueue)}?taskQueueType=${QUEUE_TYPE[type]}`)
+  // An answer of another shape is not "no pollers": it says nothing (unknown).
+  // `{}` and `pollers: null` are Temporal's own empty answer (protojson leaves out an empty list).
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Temporal sent a task queue description of an unknown shape')
+  if (data.pollers === undefined || data.pollers === null) return []
+  if (!Array.isArray(data.pollers)) throw new Error('Temporal sent pollers that are not a list')
+  return data.pollers.map((p: any) => {
+    if (!p || typeof p.identity !== 'string' || !p.identity) throw new Error('Temporal sent a poller without an identity')
+    return { identity: p.identity, lastAccessTime: typeof p.lastAccessTime === 'string' ? p.lastAccessTime : '' }
+  })
+}
+
+/** Workflow pollers on one queue, or [] when they cannot be read (logged). */
+export async function getTaskQueuePollers(taskQueue: string): Promise<Poller[]> {
   try {
-    const encoded = encodeURIComponent(taskQueue)
-    const data = await temporalGet(`/task-queues/${encoded}?taskQueueType=WORKFLOW`)
-    return data.pollers || []
+    return await queuePollers(taskQueue, 'workflow')
   } catch (e) {
-    logger.error({ err: e, taskQueue }, 'Failed to get task queue pollers')
+    logger.warn({ err: e instanceof TemporalUnavailable ? e.message : e, taskQueue }, 'Failed to get task queue pollers')
     return []
   }
 }

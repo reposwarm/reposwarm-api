@@ -415,6 +415,7 @@ describe('GET /wiki', () => {
 
 describe('GET /wiki/:repo', () => {
   it('lists sections', async () => {
+    mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined }) // repo list scan (names by repo key)
     mockSend.mockResolvedValueOnce({
       Items: [{ repository_name: '_result_myrepo_hl_overview_abc_1', step_name: 'hl_overview', created_at: '2026-01-01' }],
       LastEvaluatedKey: undefined
@@ -425,6 +426,7 @@ describe('GET /wiki/:repo', () => {
   })
 
   it('returns 404 for empty repo', async () => {
+    mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined }) // repo list scan (names by repo key)
     mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined })
     const res = await request.get('/wiki/nonexistent').set(AUTH)
     expect(res.status).toBe(404)
@@ -433,6 +435,7 @@ describe('GET /wiki/:repo', () => {
 
 describe('GET /wiki/:repo/:section', () => {
   it('returns section content', async () => {
+    mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined }) // repo list scan (names by repo key)
     mockSend.mockResolvedValueOnce({
       Items: [{ repository_name: '_result_myrepo_hl_overview_abc_1', step_name: 'hl_overview', result_content: '# Overview\nTest content', created_at: '2026-01-01' }],
       LastEvaluatedKey: undefined
@@ -443,6 +446,7 @@ describe('GET /wiki/:repo/:section', () => {
   })
 
   it('returns 404 for missing section', async () => {
+    mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined }) // repo list scan (names by repo key)
     mockSend.mockResolvedValueOnce({ Items: [], LastEvaluatedKey: undefined })
     const res = await request.get('/wiki/myrepo/missing').set(AUTH)
     expect(res.status).toBe(404)

@@ -1,6 +1,8 @@
 import { Router } from 'express'
 import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
+import { logger } from '../middleware/logger.js'
+import { nameRuleError } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -11,7 +13,15 @@ const router = Router()
 
 router.get('/repos', async (_req, res) => {
   const repos = await dynamodb.listRepos()
-  res.json({ data: repos })
+  // hasDocs: whether the wiki shows docs for the repo. Best effort: if the
+  // doc scan fails, the list is still answered, without hasDocs (unknown).
+  let withDocs: Set<string> | undefined
+  try {
+    withDocs = new Set((await dynamodb.listWikiRepos(repos)).map(w => w.name))
+  } catch (err) {
+    logger.warn({ err }, 'Could not read which repos have docs; the repo list is sent without hasDocs')
+  }
+  res.json({ data: withDocs ? repos.map(r => ({ ...r, hasDocs: withDocs.has(r.name) })) : repos })
 })
 
 router.post('/repos', async (req, res) => {
@@ -20,6 +30,9 @@ router.post('/repos', async (req, res) => {
     res.status(400).json({ error: 'name and url are required' })
     return
   }
+  // The one rule (nameRuleError in utils/repo-key.ts).
+  const ruleError = typeof name === 'string' ? nameRuleError(name, url) : undefined
+  if (ruleError) { res.status(400).json({ error: ruleError }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
   res.status(201).json({ data: { name, url, source: source || 'GitHub', enabled: enabled !== false } })
 })
@@ -33,6 +46,12 @@ router.get('/repos/:name', async (req, res) => {
 router.put('/repos/:name', async (req, res) => {
   const repo = await dynamodb.getRepo(req.params.name)
   if (!repo) { res.status(404).json({ error: 'Repository not found' }); return }
+  // The rule applies when the URL changes; an update that keeps name and URL
+  // (e.g. enabled: false) works for any existing row.
+  if (req.body?.url !== undefined && req.body.url !== repo.url) {
+    const ruleError = nameRuleError(req.params.name, req.body.url)
+    if (ruleError) { res.status(400).json({ error: ruleError }); return }
+  }
   await dynamodb.updateRepo(req.params.name, req.body)
   res.json({ data: { ...repo, ...req.body } })
 })
@@ -42,6 +61,11 @@ router.patch('/repos/:name', async (req, res) => {
   const existing = await dynamodb.getRepo(name)
   if (!existing) return res.status(404).json({ error: `Repo '${name}' not found` })
   const updated = { ...existing, ...req.body }
+  // The rule applies when the name or the URL changes (see PUT).
+  if (updated.name !== existing.name || updated.url !== existing.url) {
+    const ruleError = typeof updated.name === 'string' ? nameRuleError(updated.name, updated.url) : 'name must be a string'
+    if (ruleError) return res.status(400).json({ error: ruleError })
+  }
   await dynamodb.putRepo(updated)
   res.json({ data: updated })
 })

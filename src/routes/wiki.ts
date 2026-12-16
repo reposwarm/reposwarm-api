@@ -1,5 +1,6 @@
-import { Router } from 'express'
+import { Router, Request, Response } from 'express'
 import * as dynamodb from '../services/dynamodb.js'
+import { scrub } from '../middleware/scrub.js'
 
 const router = Router()
 
@@ -8,18 +9,33 @@ router.get('/wiki', async (_req, res) => {
   res.json({ data: { repos } })
 })
 
+// The repo a wiki request names, or null after a 400. A name may be a
+// registered name, a '~' doc name or a URL (its docs are found by repo key).
+// Internal items ('_' first: leases, tokens, caches) are not wiki repos.
+async function wikiRepo(req: Request, res: Response): Promise<dynamodb.WikiRepo | null> {
+  const asked = String(req.params.repo)
+  const section = req.params.section
+  if (!dynamodb.wikiNameOk(asked) || (section !== undefined && !dynamodb.wikiNameOk(String(section)))) {
+    res.status(400).json({ error: 'Invalid repo or section name' }); return null
+  }
+  return dynamodb.resolveWikiRepo(asked)
+}
+
 router.get('/wiki/:repo', async (req, res) => {
-  const sections = await dynamodb.listWikiSections(req.params.repo)
+  const repo = await wikiRepo(req, res)
+  if (!repo) return
+  const sections = await dynamodb.listWikiSections(repo)
   if (sections.length === 0) { res.status(404).json({ error: 'No wiki found for this repo' }); return }
-  res.json({ data: { repo: req.params.repo, sections, hasDocs: sections.length > 0 } })
+  res.json({ data: { repo: scrub(repo.name), sections, hasDocs: sections.length > 0 } })
 })
 
 // Raw markdown endpoint — returns all sections concatenated as text/markdown
 // Useful for giving the URL to an AI agent or downloading
 router.get('/wiki/:repo/raw', async (req, res) => {
-  const repo = req.params.repo
+  const repo = await wikiRepo(req, res)
+  if (!repo) return
   const sections = await dynamodb.listWikiSections(repo)
-  if (sections.length === 0) { res.status(404).type('text').send(`No wiki found for repo: ${repo}`); return }
+  if (sections.length === 0) { res.status(404).type('text').send(`No wiki found for repo: ${scrub(repo.name)}`); return }
 
   // Preferred section order
   const ORDER = [
@@ -33,7 +49,7 @@ router.get('/wiki/:repo/raw', async (req, res) => {
     return (ai === -1 ? 999 : ai) - (bi === -1 ? 999 : bi)
   })
 
-  const parts: string[] = [`# ${repo} — Architecture Documentation\n`]
+  const parts: string[] = [`# ${scrub(repo.name)} — Architecture Documentation\n`]
   for (const section of sorted) {
     const content = await dynamodb.getWikiSection(repo, section.id)
     if (content) {
@@ -45,9 +61,11 @@ router.get('/wiki/:repo/raw', async (req, res) => {
 })
 
 router.get('/wiki/:repo/:section', async (req, res) => {
-  const content = await dynamodb.getWikiSection(req.params.repo, req.params.section)
+  const repo = await wikiRepo(req, res)
+  if (!repo) return
+  const content = await dynamodb.getWikiSection(repo, req.params.section)
   if (!content) { res.status(404).json({ error: 'Section not found' }); return }
-  res.json({ data: { repo: req.params.repo, section: req.params.section, content } })
+  res.json({ data: { repo: scrub(repo.name), section: req.params.section, content } })
 })
 
 export default router

@@ -47,8 +47,36 @@ export function logError(req: Request, err: unknown, msg = 'Request failed'): st
 }
 
 /** Reply `{ error, requestId }` with a message chosen by the caller; detail goes to the log only. */
+/**
+ * A 503 the API means to give (Temporal or the table busy, slow or down: a
+ * PublicError, see expectedOutage) is an expected answer, not a fault: one
+ * warn line with the reason, no stack. Anything else is logged by logError,
+ * at error level.
+ */
+function logExpected(req: Request, err: PublicError, status: number): string {
+  const requestId = requestIdOf(req)
+  const cause: any = err.cause
+  logger.warn({
+    requestId, status, error: err.message,
+    ...(cause ? { cause: scrub(String(cause?.message ?? cause), req).slice(0, 300) } : {}),
+  }, 'Answered 503: a service the API needs is busy or not answering')
+  return requestId
+}
+
+/**
+ * Whether a 503's cause is an expected outage: a rate limit (429), 503, 504,
+ * a timeout or a refused or dropped connection (no HTTP status). An upstream
+ * 500 or other 5xx is a fault in that service and is logged as an error.
+ */
+export function expectedOutage(cause: any): boolean {
+  const http = Number(cause?.httpStatus ?? cause?.$metadata?.httpStatusCode)
+  return !(http >= 500 && http !== 503 && http !== 504)
+}
+
 export function sendError(req: Request, res: Response, status: number, message: string, err?: unknown) {
-  const requestId = err === undefined ? requestIdOf(req) : logError(req, err)
+  const requestId = err === undefined ? requestIdOf(req)
+    : status === 503 && err instanceof PublicError && expectedOutage(err.cause) ? logExpected(req, err, status)
+      : logError(req, err)
   res.status(status).json({ error: message, requestId })
 }
 
