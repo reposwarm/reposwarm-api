@@ -31,7 +31,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: {
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: {
     start: mockWorkflowStart,
     getHandle: () => ({ describe: async () => ({ status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) }), // status: so a start remembered by an earlier test counts as closed
   } } })

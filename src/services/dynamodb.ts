@@ -459,3 +459,67 @@ export async function deleteApiToken(id: string): Promise<void> {
     Key: { repository_name: `_api_token_${id}`, analysis_timestamp: 0 }
   }))
 }
+
+// ── Start leases (one start of a repo at a time across API copies) ─────────
+// One item per repo key: `_lease_<key>`, sort key -1 (never 0, so repo, wiki
+// and prompt scans skip it). `expires_at` (ms) ends a lease by itself; `run_*`
+// is the last run a holder started, kept after the lease ends, so the next
+// holder can ask Temporal about it even while the visibility list lags.
+
+export interface LeaseRun { workflowId: string; runId: string; startTime: string }
+
+const leaseKey = (key: string) => ({ repository_name: `_lease_${key}`, analysis_timestamp: -1 })
+const conditionFailed = (err: any) => err?.name === 'ConditionalCheckFailedException'
+function runOf(item: Record<string, any> | undefined): LeaseRun | undefined {
+  return item && typeof item.run_workflow_id === 'string'
+    ? { workflowId: item.run_workflow_id, runId: String(item.run_id ?? ''), startTime: String(item.run_start ?? '') }
+    : undefined
+}
+
+/** Take the lease if nobody holds it (or theirs expired). Returns the last recorded run, or false if held. */
+export async function takeLease(key: string, holder: string, ms: number): Promise<{ run?: LeaseRun } | false> {
+  const now = Date.now()
+  try {
+    const out = await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: 'SET holder = :h, expires_at = :e',
+      ConditionExpression: 'attribute_not_exists(expires_at) OR expires_at < :now',
+      ExpressionAttributeValues: { ':h': holder, ':e': now + ms, ':now': now },
+      ReturnValues: 'ALL_NEW',
+    }))
+    return { run: runOf(out?.Attributes) }
+  } catch (err) {
+    if (conditionFailed(err)) return false
+    throw err
+  }
+}
+
+/** Extend our lease, and record our run when given. False if it is no longer ours. */
+export async function holdLease(key: string, holder: string, ms: number, run?: LeaseRun): Promise<boolean> {
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: run ? 'SET expires_at = :e, run_workflow_id = :w, run_id = :r, run_start = :s' : 'SET expires_at = :e',
+      ConditionExpression: 'holder = :h',
+      ExpressionAttributeValues: { ':h': holder, ':e': Date.now() + ms, ...(run ? { ':w': run.workflowId, ':r': run.runId, ':s': run.startTime } : {}) },
+    }))
+    return true
+  } catch (err) {
+    if (conditionFailed(err)) return false
+    throw err
+  }
+}
+
+/** End our lease now (the recorded run stays). A lease already taken over is left alone. */
+export async function endLease(key: string, holder: string): Promise<void> {
+  try {
+    await docClient.send(new UpdateCommand({
+      TableName: TABLE, Key: leaseKey(key),
+      UpdateExpression: 'SET expires_at = :zero',
+      ConditionExpression: 'holder = :h',
+      ExpressionAttributeValues: { ':h': holder, ':zero': 0 },
+    }))
+  } catch (err) {
+    if (!conditionFailed(err)) throw err
+  }
+}

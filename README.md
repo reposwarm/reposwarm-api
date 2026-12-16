@@ -62,7 +62,7 @@ npm start       # Production
 
 ## One run per repository
 
-`POST /investigate/single` (and `/investigate/daily` with `repos`) starts at most one open run per repository. Every run keeps its own workflow id, `investigate-single-<name>-<unix seconds>`, as before.
+`POST /investigate/single` (and `/investigate/daily` with `repos`) starts at most one open run per repository, also with several API processes. Every run keeps its own workflow id, `investigate-single-<name>-<unix seconds>`, as before.
 
 - The repository is keyed by its URL: lower-case host and path, with no scheme, user, port, query, `.git`, or repeated or trailing `/`, and no leading `www.` on known git hosts. `<org>.visualstudio.com[/DefaultCollection]/<project>` keys as `dev.azure.com/<org>/<project>`. So `is-odd`, `https://github.com/o/is-odd.git` and `https://www.github.com/O/Is-Odd/` are one repository.
 - If an open run of the repository exists (started by any name, by an older API, or as a daily batch child), the answer is `409 { error, workflowId, runId }`, naming the oldest open run. `workflowId` is the field the CLI reads.
@@ -70,14 +70,15 @@ npm start       # Production
 - `force` only means re-run even if cached. It does not skip this check.
 - A token pasted into `repo_name` is scrubbed before the name becomes part of the workflow id, and from the 409 text.
 
-How it holds inside one API process:
+How it holds, with one API process or several (tasks or pods sharing one table and one Temporal):
 
-- Starts of one repository run one at a time, behind an in-process lock per repository. A start that waits more than 30 s for an earlier one answers `503` ("Another start of this repository is still in progress; nothing was started").
-- The process remembers each run it started for 90 s (at most 10,000 repositories, oldest dropped first). A start asks Temporal whether the remembered run is still open, so Temporal's visibility list lagging behind a start does not let a second run through. A closed, failed or unknown run is forgotten at once, so a restart after a close is not refused.
-- Before a start, the API lists open runs (visibility query `WorkflowType='…' AND ExecutionStatus='Running'`, plus `'Paused'` where the server has it) and reads each run's start input from its history, 20 at a time, cached per run.
-- After a start it looks again. If an older open run of the repository is there, it ends its own new run and answers 409 naming the older one.
+- **One start of a repository at a time.** In each process, starts of one repository wait behind a lock. Across processes they wait behind a short **lease**: one item per repository in the DynamoDB table the API already uses (`repository_name = _lease_<repo key>`, `analysis_timestamp = -1`, so repo, wiki and prompt reads never see it), taken with a conditional write. A lease ends when its start is done, or by itself after 60 s if its holder died. A start that waits more than 30 s answers `503` ("Another start of this repository is still in progress; nothing was started").
+- **The last run is remembered until it closes.** The process, and the lease item, keep the run each start made. The next start asks Temporal (describe, no lag) whether it is still open. It is dropped only when Temporal says the run is closed or gone, never by age, so any list lag is covered. The process keeps at most 10,000 repositories (oldest dropped first).
+- **The look.** The API lists open runs (visibility query `WorkflowType='…' AND ExecutionStatus='Running'`, plus `'Paused'` where the server has it) and reads each run's start input from its history, 20 at a time, cached per run. Before a 409 it asks Temporal about the matched run, so a run that just closed but is still in the list does not block the start.
+- **The second look.** After a start it looks again. If an older run of the repository is open (one the worker or another client started), it ends its own new run and answers 409 naming the older one.
+- **The table is slow or down.** Each lease call is bounded like the other table reads: a start answers `503` "The repository table (DynamoDB) did not answer; nothing was started". A lease taken by a call that timed out ends by itself after 60 s.
 
-**With more than one API process** (several containers or tasks behind one load balancer) the lock and the memory are per process. Two processes that start the same repository within Temporal's visibility delay (usually well under a second) can both start a run if neither list shows the other's run yet. The second look after the start catches this when the lag is shorter than the start; it is not a guarantee. A full guarantee across processes needs a shared lease (for example a DynamoDB conditional write per repository), which this API does not have. Run one API process if you need the guarantee.
+The lease needs the API to have `dynamodb:UpdateItem` on its table. The reposwarm-deploy-templates (`aws-ecs`, `aws-eks`, `docker-compose-prod`) already grant it. With helm, the API uses the credentials you give it.
 
 ### When Temporal is slow or down
 
@@ -90,6 +91,14 @@ Every Temporal call (HTTP and gRPC), and every repository-table read a start mak
 If the start call itself fails with a deadline or a dropped connection, the run may still have landed, and the answer says so: `503` "…did not answer in time; the run may have started. Check the workflow list before you try again." After any failed start call (except "already started") the process remembers the id, so its next start of the repository asks Temporal about it, finds the run if it landed, and forgets it if not.
 
 If Temporal fails after a start went through (in the second look), the answer is still `202` naming the run: it did start, and the process remembers it. Only the second look is skipped.
+
+The gRPC start carries a deadline of `TEMPORAL_TIMEOUT_MS`, so Temporal drops a start it has not taken in by then, rather than letting it land after the next start looked.
+
+If Temporal's HTTP API refuses the API itself (`401` or `403`, e.g. an access rule in front of the Temporal UI server), starts and workflow reads answer `502`:
+
+```json
+{ "error": "The workflow service (Temporal) refused the API's request (HTTP 403); nothing was started. Check TEMPORAL_HTTP_URL and any access rule in front of it.", "requestId": "…" }
+```
 
 ## Host control (`ENABLE_HOST_CONTROL`)
 

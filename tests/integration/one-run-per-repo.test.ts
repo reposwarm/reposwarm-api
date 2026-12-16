@@ -23,7 +23,7 @@ type Run = { id: string; runId: string; type: string; status: string; input: any
 const { mockSend, temporal } = vi.hoisted(() => ({
   mockSend: vi.fn(),
   temporal: {
-    runs: [] as Run[], starts: [] as any[],
+    runs: [] as Run[], starts: [] as any[], deadlines: [] as number[],
     // Visibility lag: while > 0, each list call answers as if nothing were open (and counts down).
     blindLists: 0,
     // Called inside every start, before it lands: lets a test move the clock between racers.
@@ -46,6 +46,14 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     lagMs: 0,
     // History reads in flight now, and the most at once.
     historyInFlight: 0, historyMaxInFlight: 0,
+    // Run ids: one counter for every API copy a test builds.
+    n: 0,
+    // Closed runs the list still shows as open (close lag), by run id.
+    staleClosed: new Set<string>(),
+    // The start lease items of the DynamoDB table, by key; lease calls made.
+    leases: new Map<string, Record<string, any>>(), leaseCalls: 0,
+    // Lease writes: 'hang' never answers.
+    leaseFault: undefined as undefined | 'hang',
   },
 }))
 
@@ -65,7 +73,6 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => {
   const real: any = await importOriginal()
   const isOpen = (r: Run) => r.status === 'RUNNING'
-  let n = 0
   const workflow = {
     async start(type: string, options: any) {
       await new Promise(r => setTimeout(r, 1)) // one server call: let other requests interleave
@@ -73,7 +80,7 @@ vi.mock('@temporalio/client', async (importOriginal) => {
       temporal.starts.push({ type, options })
       const id = options.workflowId
       if (temporal.runs.some(r => r.id === id && isOpen(r))) throw new real.WorkflowExecutionAlreadyStartedError('Workflow execution already started', id, type)
-      const run: Run = { id, runId: `run-${String(++n).padStart(6, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true, visibleAt: performance.now() + temporal.lagMs }
+      const run: Run = { id, runId: `run-${String(++temporal.n).padStart(6, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true, visibleAt: performance.now() + temporal.lagMs }
       temporal.runs.push(run)
       if (temporal.startHang) { temporal.startHang = false; return new Promise(() => {}) }
       if (temporal.landThenFail) { const e = temporal.landThenFail; temporal.landThenFail = undefined; throw e(real) }
@@ -98,7 +105,7 @@ vi.mock('@temporalio/client', async (importOriginal) => {
       }
     },
   }
-  return { ...real, Connection: { connect: vi.fn().mockResolvedValue({}) }, Client: vi.fn().mockImplementation(function () { return { workflow } }) }
+  return { ...real, Connection: { connect: vi.fn().mockResolvedValue({}) }, Client: vi.fn().mockImplementation(function () { return { workflow, withDeadline: (d: number, fn: () => unknown) => { temporal.deadlines.push(d); return fn() } } }) }
 })
 vi.mock('child_process', () => ({
   execSync: vi.fn(() => { throw new Error('execSync is stubbed in tests') }),
@@ -120,8 +127,11 @@ async function fakeFetch(raw: string): Promise<any> {
     if (status === 'RUNNING' && temporal.blindLists > 0) { temporal.blindLists--; return json({ executions: [] }) }
     if (status === 'PAUSED' && temporal.blindLists > 0) return json({ executions: [] })
     if (status === 'PAUSED' && temporal.pausedListRefused) return { ok: false, status: 400, text: async () => 'invalid ExecutionStatus', json: async () => ({}) }
-    const open = temporal.runs.filter(r => r.status === status && r.visible && (r.visibleAt ?? 0) <= performance.now() && r.type === type)
-    return json({ executions: open.map(r => ({ execution: { workflowId: r.id, runId: r.runId }, type: { name: r.type }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: r.startTime })) })
+    // A closed run in staleClosed is still listed as running (close lag).
+    const shownAs = (r: Run) => temporal.staleClosed.has(r.runId) ? 'RUNNING' : r.status
+    const open = temporal.runs.filter(r => shownAs(r) === status && r.visible && (r.visibleAt ?? 0) <= performance.now() && r.type === type)
+    // Real status strings, as Temporal's HTTP API sends them.
+    return json({ executions: open.map(r => ({ execution: { workflowId: r.id, runId: r.runId }, type: { name: r.type }, status: `WORKFLOW_EXECUTION_STATUS_${shownAs(r)}`, startTime: r.startTime })) })
   }
   const hist = /\/workflows\/(.+)\/history$/.exec(path)
   if (hist) {
@@ -140,6 +150,28 @@ async function fakeFetch(raw: string): Promise<any> {
   return { ok: false, status: 404, text: async () => 'no route', json: async () => ({}) }
 }
 vi.stubGlobal('fetch', vi.fn(fakeFetch))
+
+// The table's start leases, with DynamoDB's conditional-write rules for the
+// three expressions the API sends.
+async function leaseUpdate(cmd: any): Promise<any> {
+  temporal.leaseCalls++
+  if (temporal.leaseFault === 'hang') return new Promise(() => {})
+  await new Promise(r => setTimeout(r, 1)) // one table call: let other requests interleave
+  const id = cmd.Key.repository_name
+  const cur = temporal.leases.get(id)
+  const v = cmd.ExpressionAttributeValues
+  const ok = cmd.ConditionExpression === 'attribute_not_exists(expires_at) OR expires_at < :now'
+    ? !cur || cur.expires_at === undefined || cur.expires_at < v[':now']
+    : cmd.ConditionExpression === 'holder = :h' ? !!cur && cur.holder === v[':h'] : false
+  if (!ok) throw Object.assign(new Error('The conditional request failed'), { name: 'ConditionalCheckFailedException' })
+  const next = { ...cur, ...cmd.Key }
+  for (const part of String(cmd.UpdateExpression).replace(/^SET /, '').split(',')) {
+    const [k, val] = part.split('=').map(x => x.trim())
+    next[k] = v[val]
+  }
+  temporal.leases.set(id, next)
+  return cmd.ReturnValues === 'ALL_NEW' ? { Attributes: next } : {}
+}
 
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
@@ -171,6 +203,7 @@ let logged: string[] = []
 beforeEach(() => {
   temporal.runs.length = 0
   temporal.starts.length = 0
+  temporal.deadlines.length = 0
   temporal.blindLists = 0
   temporal.onStart = undefined
   temporal.startHang = false
@@ -186,7 +219,12 @@ beforeEach(() => {
   registered = Object.fromEntries(['is-odd', 'is-even', 'a', 'b', 'c', 'a/b c', 'ünï-cødé', 'repo-is-odd', 'x-1772959352'].map(n => [n, `https://github.com/o/${n}`]))
   logged = []
   vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-15T10:00:00Z') })
+  temporal.staleClosed.clear()
+  temporal.leases.clear()
+  temporal.leaseCalls = 0
+  temporal.leaseFault = undefined
   mockSend.mockImplementation(async (cmd: any) => {
+    if (cmd._type === 'Update' && String(cmd.Key?.repository_name).startsWith('_lease_')) return leaseUpdate(cmd)
     if (cmd._type === 'Get') { const n = cmd.Key.repository_name; return registered[n] ? { Item: { repository_name: n, analysis_timestamp: 0, url: registered[n] } } : {} }
     if (cmd._type === 'Scan') return { Items: Object.entries(registered).map(([n, url]) => ({ repository_name: n, analysis_timestamp: 0, url })) }
     return {}
@@ -270,7 +308,7 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect(openRuns()).toHaveLength(1)
   })
 
-  it('residual with several API copies: a run of another copy hidden from both our looks gives two runs', async () => {
+  it('residual: a run another client (not this API: the worker, an old API) starts unseen by both looks gives two runs', async () => {
     temporal.onStart = () => {
       temporal.runs.push({ id: 'investigate-single-is-odd-1797328799', runId: 'other-copy', type: 'InvestigateSingleRepoWorkflow', status: 'RUNNING', input: { repo_url: 'https://github.com/o/is-odd' }, startTime: '2026-12-15T09:59:59Z', visible: false })
       temporal.onStart = undefined
@@ -860,5 +898,178 @@ describe('terminate with runId', () => {
     const { workflowId } = (await single({ repo_name: 'is-odd' })).body.data
     expect((await request.post(`/v1/workflows/${workflowId}/terminate`).set(AUTH).send({})).status).toBe(200)
     expect(openRuns()).toHaveLength(0)
+  })
+})
+
+// ── Several API copies (API-11) ─────────────────────────────────────────────
+// A second copy is the same app built from a fresh module graph: its own lock
+// and memory, sharing only the fake table and the fake Temporal, as two ECS
+// tasks or pods share them.
+const copyOf = async () => {
+  vi.resetModules()
+  const { createApp: build } = await import('../../src/app.js')
+  return supertest(build())
+}
+const SPELLINGS = [
+  { repo_name: 'is-odd' }, { repo_name: 'x', repo_url: 'https://github.com/o/is-odd.git' },
+  { repo_name: 'y', repo_url: 'https://www.github.com/O/Is-Odd/' }, { repo_name: 'https://github.com/o/is-odd' },
+  { repo_name: 'z', repo_url: 'https://u:t@github.com:443/o//is-odd?x=1#f' },
+]
+const startOn = (copy: supertest.Agent | ReturnType<typeof supertest>, body: object) => copy.post('/v1/investigate/single').set(AUTH).send(body)
+
+describe('two API copies share one table and one Temporal: one run per repo', () => {
+  it.each([0, 40, 1000, 60_000])('20 starts at once over 5 spellings and 2 copies, list lag %i ms: exactly one open run', async (lag) => {
+    const other = await copyOf()
+    temporal.lagMs = lag
+    const res = await Promise.all(Array.from({ length: 20 }, (_, i) => startOn(i % 2 ? other : request, SPELLINGS[i % 5])))
+    const codes = res.map(r => r.status).sort()
+    expect(openRuns()).toHaveLength(1)
+    expect(codes.filter(c => c === 202)).toHaveLength(1)
+    expect(codes.every(c => c === 202 || c === 409 || c === 503)).toBe(true)
+    for (const r of res) expectNoInternals(r)
+  })
+
+  it('every list blind: still one run across two copies', async () => {
+    const other = await copyOf()
+    temporal.blindLists = 1000
+    const res = await Promise.all(Array.from({ length: 10 }, (_, i) => startOn(i % 2 ? other : request, SPELLINGS[i % 5])))
+    expect(res.filter(r => r.status === 202)).toHaveLength(1)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('A on one copy, then B on the other after A\'s 202, the list never shows A: 409 naming A', async () => {
+    const other = await copyOf()
+    temporal.lagMs = 600_000
+    const a = await startOn(request, { repo_name: 'is-odd' })
+    expect(a.status).toBe(202)
+    at('2026-12-15T10:00:07Z')
+    const b = await startOn(other, { repo_name: 'b', repo_url: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(409)
+    expect(b.body.workflowId).toBe(a.body.data.workflowId)
+    expect(b.body.runId).toBe(a.body.data.runId)
+  })
+
+  it('close, then start again on the other copy at once: 202 (the lease run is checked, not trusted)', async () => {
+    const other = await copyOf()
+    temporal.lagMs = 600_000
+    const a = await startOn(request, { repo_name: 'is-odd' })
+    close(a.body.data.workflowId, 'COMPLETED')
+    at('2026-12-15T10:00:02Z')
+    expect((await startOn(other, { repo_name: 'is-odd' })).status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('two batch starts at once on two copies, lists blind: one batch loop', async () => {
+    const other = await copyOf()
+    temporal.blindLists = 1000
+    const res = await Promise.all([request, other, request, other].map(c => c.post('/v1/investigate/daily').set(AUTH).send({})))
+    expect(res.filter(r => r.status === 202)).toHaveLength(1)
+    expect(openRuns('InvestigateReposWorkflow')).toHaveLength(1)
+  })
+})
+
+describe('the start lease', () => {
+  const lease = () => temporal.leases.get('_lease_github.com/o/is-odd')
+
+  it('is ended after a start and keeps the run it started', async () => {
+    const a = await single({ repo_name: 'is-odd' })
+    expect(lease()).toMatchObject({ analysis_timestamp: -1, expires_at: 0, run_workflow_id: a.body.data.workflowId, run_id: a.body.data.runId })
+  })
+
+  it('a lease whose holder died ends by itself: the next start waits, then starts (202)', async () => {
+    temporal.leases.set('_lease_github.com/o/is-odd', { holder: 'dead-copy', expires_at: Date.now() + 60_000 })
+    const pending = single({ repo_name: 'is-odd' })
+    await new Promise(r => setTimeout(r, 300))
+    expect(temporal.starts).toHaveLength(0) // still waiting for the lease
+    at('2026-12-15T10:01:01Z') // past the dead holder's expiry
+    expect((await pending).status).toBe(202)
+  })
+
+  it('a table that never answers the lease: 503 in bounded time, nothing started, the repo is not stuck', async () => {
+    temporal.leaseFault = 'hang'
+    const t0 = performance.now()
+    const res = await single({ repo_name: 'p', repo_url: 'https://github.com/o/lease-hang' })
+    expect(res.status).toBe(503)
+    expect(res.body.error).toBe('The repository table (DynamoDB) did not answer; nothing was started. Try again.')
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(temporal.starts).toHaveLength(0)
+    temporal.leaseFault = undefined
+    expect((await single({ repo_name: 'p', repo_url: 'https://github.com/o/lease-hang' })).status).toBe(202)
+  })
+
+  it('lease items are never repo rows (sort key -1, not 0)', async () => {
+    await single({ repo_name: 'is-odd' })
+    for (const [, item] of temporal.leases) expect(item.analysis_timestamp).toBe(-1)
+  })
+})
+
+describe('API-11: memory, closed runs, paused runs, start deadline, 403', () => {
+  it('S2: the list lags past 90 s: a start 5 minutes later still gets 409 (memory ends only when the run closes)', async () => {
+    temporal.lagMs = 600_000
+    const a = await single({ repo_name: 'is-odd' })
+    at('2026-12-15T10:05:00Z')
+    const b = await single({ repo_name: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(409)
+    expect(b.body.workflowId).toBe(a.body.data.workflowId)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('S2: the lease record lost (a table write failed): this process\'s own memory still gives 409 five minutes later', async () => {
+    temporal.lagMs = 600_000
+    await single({ repo_name: 'is-odd' })
+    temporal.leases.clear()
+    at('2026-12-15T10:05:00Z')
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(409)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it.each(['COMPLETED', 'FAILED', 'TERMINATED', 'TIMED_OUT', 'CANCELED'])('S3: a run closed as %s that the list still shows as running does not block the next start (202)', async (status) => {
+    const a = await single({ repo_name: 'is-odd' })
+    close(a.body.data.workflowId, status)
+    temporal.staleClosed.add(a.body.data.runId)
+    at('2026-12-15T10:00:05Z')
+    const b = await single({ repo_name: 'is-odd' })
+    expect(b.status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('S3: an older closed run the list still shows does not make a new start end itself', async () => {
+    external('investigate-single-is-odd-1700000000', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' })
+    temporal.runs[0].status = 'COMPLETED'
+    temporal.staleClosed.add(temporal.runs[0].runId)
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+    expect(temporal.runs.filter(r => r.status === 'TERMINATED')).toHaveLength(0)
+  })
+
+  it('S4: a paused run this process never saw (listed with WORKFLOW_EXECUTION_STATUS_PAUSED) blocks a start', async () => {
+    external('investigate-single-is-odd-1700000000', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' })
+    temporal.runs[0].status = 'PAUSED'
+    const res = await single({ repo_name: 'x', repo_url: 'https://github.com/o/is-odd.git' })
+    expect(res.status).toBe(409)
+    expect(res.body.workflowId).toBe('investigate-single-is-odd-1700000000')
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('the gRPC start carries a deadline of TEMPORAL_TIMEOUT_MS', async () => {
+    const t = Date.now()
+    await single({ repo_name: 'is-odd' })
+    expect(temporal.deadlines).toHaveLength(1)
+    expect(temporal.deadlines[0] - t).toBe(300)
+  })
+
+  it.each([401, 403])('Temporal answers %i: 502 that names the setup problem, nothing started', async (code) => {
+    vi.mocked(fetch).mockImplementation((async () => ({ ok: false, status: code, text: async () => 'denied by policy arn:aws:x', json: async () => ({}) })) as any)
+    try {
+      const res = await single({ repo_name: 'is-odd' })
+      expect(res.status).toBe(502)
+      expect(res.body.error).toBe(`The workflow service (Temporal) refused the API's request (HTTP ${code}); nothing was started. Check TEMPORAL_HTTP_URL and any access rule in front of it.`)
+      expect(res.text).not.toMatch(/arn:aws|policy/)
+      expect(temporal.starts).toHaveLength(0)
+      expect((await request.get('/v1/workflows').set(AUTH)).status).toBe(502)
+    } finally {
+      vi.mocked(fetch).mockImplementation(fakeFetch as any)
+    }
   })
 })

@@ -7,7 +7,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return {
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(),
     workflow: {
       start: vi.fn(),
       getHandle: vi.fn()

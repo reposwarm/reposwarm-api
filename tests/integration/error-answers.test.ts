@@ -43,7 +43,7 @@ vi.mock('@aws-sdk/client-ecs', () => ({
 }))
 vi.mock('@temporalio/client', () => ({
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: { start: mockWorkflowStart } } })
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: { start: mockWorkflowStart } } })
 }))
 vi.stubGlobal('fetch', mockFetch)
 // Safety on a shared host: nothing here may signal or spawn a real process.

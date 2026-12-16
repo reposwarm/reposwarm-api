@@ -46,6 +46,16 @@ export class StartUnknown extends TemporalUnavailable {
   }
 }
 
+const START_MARGIN_MS = 1000
+
+/** Temporal's HTTP API refused the API itself (401/403): a setup problem, not a missing workflow. */
+export class TemporalForbidden extends PublicError {
+  status = 502
+  constructor(httpStatus: number) {
+    super(`The workflow service (Temporal) refused the API's request (HTTP ${httpStatus}); nothing was started. Check TEMPORAL_HTTP_URL and any access rule in front of it.`)
+  }
+}
+
 class TimedOut extends Error { constructor() { super(`Temporal did not answer within ${HTTP_TIMEOUT_MS} ms`) } }
 
 /**
@@ -68,6 +78,10 @@ async function temporalGet(path: string): Promise<any> {
     // httpStatus, not status: the error handler answers with `status`, and
     // only the workflow reads below turn Temporal's 404 into ours.
     if (res.status >= 500) throw new TemporalUnavailable(err)
+    if (res.status === 401 || res.status === 403) {
+      logger.warn({ err }, 'Temporal HTTP API refused the request')
+      throw new TemporalForbidden(res.status)
+    }
     throw err
   }
   try {
@@ -285,13 +299,16 @@ export async function getWorkflowHistory(workflowId: string, runId?: string): Pr
 export async function startWorkflow(workflowType: string, workflowId: string, args: any[]): Promise<string> {
   try {
     const client = await getGrpcClient()
-    const handle = await bounded(client.workflow.start(workflowType, {
+    // The server gets a deadline too, so a start it has not taken in by
+    // then fails there instead of landing later, after the next start looked.
+    // Our own timer fires a little after it.
+    const handle = await within(client.withDeadline(Date.now() + HTTP_TIMEOUT_MS, () => client.workflow.start(workflowType, {
       taskQueue: config.temporalTaskQueue,
       workflowId,
       args,
       workflowIdConflictPolicy: 'FAIL',
       workflowIdReusePolicy: 'ALLOW_DUPLICATE',
-    }))
+    })), HTTP_TIMEOUT_MS + START_MARGIN_MS, () => new TimedOut())
     return handle.firstExecutionRunId
   } catch (e) {
     // Sent but not answered, or the connection dropped: the start may still

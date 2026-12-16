@@ -30,7 +30,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => ({
 vi.mock('@temporalio/client', async (importOriginal) => ({
   ...(await importOriginal<object>()),
   Connection: { connect: vi.fn().mockResolvedValue({}) },
-  Client: vi.fn().mockImplementation(function () { return { workflow: { getHandle: () => ({ terminate: mockTerminate }) } } })
+  Client: vi.fn().mockImplementation(function () { return { withDeadline: (_d: unknown, fn: () => unknown) => fn(), workflow: { getHandle: () => ({ terminate: mockTerminate }) } } })
 }))
 vi.mock('child_process', () => ({
   execSync: vi.fn(() => { throw new Error('execSync is stubbed in tests') }),
