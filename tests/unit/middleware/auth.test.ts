@@ -14,7 +14,7 @@ vi.mock('../../../src/services/dynamodb.js', () => ({ getApiTokenByHash: mockTok
 vi.mock('../../../src/config.js', () => ({
   config: {
     cognitoUserPoolId: 'us-east-1_TestPool',
-    cognitoClientId: '',
+    cognitoClientId: 'test-client-id',
     cognitoRegion: 'us-east-1',
     apiBearerToken: 'test-token-xyz',
     logLevel: 'silent',

@@ -189,6 +189,14 @@ Send `Authorization: Bearer <token>` with either:
 - A valid Cognito JWT (from `us-east-1_XgaUUc0TG`)
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 
+- The bearer token is compared as two SHA-256 digests with `crypto.timingSafeEqual`, so the compare takes the same time for any wrong token. With `API_BEARER_TOKEN` empty or unset, no bearer value matches it.
+- Cognito needs both `COGNITO_USER_POOL_ID` and `COGNITO_CLIENT_ID`. With the pool set and the client unset the server does not start, so tokens issued to other app clients of the pool are not accepted.
+- The `reposwarm-ui-auth` cookie is used only when there is no `Authorization` header. A `POST`, `PUT`, `PATCH` or `DELETE` signed in by the cookie alone answers `403 Cross-origin request refused` when it has an `Origin` header that is not this host (`Host` header) and not in `CORS_ORIGINS`. A request with no `Origin` header (curl, the CLI, the UI's server-side `/v1` proxy) is not checked.
+
+### CORS
+
+`CORS_ORIGINS` is a comma-separated list of browser origins that may call the API from another origin, e.g. `CORS_ORIGINS=https://ui.example.com,http://localhost:3001`. Each entry must be a bare origin: no path, no trailing slash; `*` and `null` are refused at start. Unset (the default), the API sends no CORS headers, so browsers can call it only from its own origin. The shipped UI does not need it: its browser code calls `/v1` on the UI's own host.
+
 ## Errors
 
 A JSON error answer (any 4xx or 5xx) looks like this, whatever `NODE_ENV` is:
