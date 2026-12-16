@@ -92,6 +92,9 @@ export function repoKey(url: string): string {
     path = u.pathname
   } catch { /* keep the raw text */ }
   if (host.startsWith('www.') && GIT_HOSTS.has(host.slice(4))) host = host.slice(4)
+  // Azure DevOps' old host form: <org>.visualstudio.com/<path> is dev.azure.com/<org>/<path>.
+  const vs = /^([^.]+)\.visualstudio\.com$/.exec(host)
+  if (vs) { host = 'dev.azure.com'; path = `/${vs[1]}${path}` }
   path = decodeURIComponentSafe(path).normalize('NFC').toLowerCase()
     .replace(/\/+/g, '/').replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/+$/, '')
   return `${host}${path}`
@@ -109,7 +112,14 @@ const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 // Ids: investigate-single-<name>-<digits> (API), investigate-single-repo-<name>
 // (worker's daily child), investigate-single-repo-<name>-<hex> (worker client).
 async function keyOfRun(run: temporal.OpenRun): Promise<string> {
-  const input: any = await temporal.startInput(run.workflowId, run.runId)
+  let input: any
+  try {
+    input = await temporal.startInput(run.workflowId, run.runId)
+  } catch (err) {
+    // No history (the run is gone): it is no repo's open run. Any other failure fails the start.
+    if (err instanceof temporal.WorkflowNotFound) return `gone:${run.runId}`
+    throw err
+  }
   if (input && typeof input.repo_url === 'string' && input.repo_url) return repoKey(input.repo_url)
   const name = (typeof input?.repo_name === 'string' && input.repo_name) ||
     run.workflowId.replace(/^investigate-single-(repo-)?/, '').replace(/-(\d{8,}|[0-9a-f]{8})$/, '')
@@ -120,15 +130,18 @@ async function keyOfRun(run: temporal.OpenRun): Promise<string> {
 
 // A run's repo never changes, so its key is kept (by run id) across requests.
 // A failed lookup is not kept, and fails the start (500/503): no key, no guess.
-// shortcut: plain Map cleared at 5000 entries; upgrade to an LRU if installs keep more open runs.
+// The oldest entry goes first once it holds MAX_RUN_KEYS (more than the open
+// runs a list may return), so a look never evicts keys it is still using.
+const MAX_RUN_KEYS = 25000
 const runKeys = new Map<string, Promise<string>>()
 function cachedKeyOfRun(run: temporal.OpenRun): Promise<string> {
-  let k = runKeys.get(run.runId)
+  const id = `${run.workflowId}\n${run.runId}`
+  let k = runKeys.get(id)
   if (!k) {
-    if (runKeys.size >= 5000) runKeys.clear()
+    while (runKeys.size >= MAX_RUN_KEYS) runKeys.delete(runKeys.keys().next().value!)
     k = keyOfRun(run)
-    runKeys.set(run.runId, k)
-    k.catch(() => runKeys.delete(run.runId))
+    runKeys.set(id, k)
+    k.catch(() => runKeys.delete(id))
   }
   return k
 }
@@ -173,9 +186,9 @@ function runningAnswer(repo: string, run: { workflowId: string; runId?: string }
 
 interface RunResult { repo: string; status: 'started' | 'already_running' | 'rejected' | 'failed'; workflowId?: string; runId?: string; error?: string }
 
-// The UI proxy and the CLI put the id in one URL path segment: no '/', '\', '%' or control characters.
+// The UI proxy and the CLI put the id in one URL path segment: no '/', '\', '%', '?', '#' or control characters.
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
-const idSafe = (s: string) => s.replace(/[/\\%\u0000-\u001f\u007f]/g, '_')
+const idSafe = (s: string) => s.replace(/[/\\%?#\u0000-\u001f\u007f]/g, '_')
 
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
@@ -242,12 +255,21 @@ async function endIfNewer(workflowId: string, mine: { runId: string; startTime: 
   const runId = mine.runId
   const first = open.filter(r => r.runId !== runId).sort(older).find(r => older(r, mine) < 0)
   if (!first) return undefined
-  try {
-    await temporal.terminateWorkflow(workflowId, `Duplicate start: ${first.workflowId} (run ${first.runId}) of the same repository is already running`, runId)
-  } catch (err) {
-    if (!(err instanceof temporal.RunClosed) && !(err instanceof temporal.WorkflowNotFound)) throw err
+  // Three tries: a failed terminate leaves two runs. If it still fails, the
+  // error (500) names neither run to the caller; the log has both.
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await temporal.terminateWorkflow(workflowId, `Duplicate start: ${first.workflowId} (run ${first.runId}) of the same repository is already running`, runId)
+      return first
+    } catch (err) {
+      if (err instanceof temporal.RunClosed || err instanceof temporal.WorkflowNotFound) return first
+      if (attempt >= 3) {
+        logger.error({ workflowId, runId, older: first.workflowId, olderRunId: first.runId }, 'Could not end a duplicate run; two runs of one repository are open')
+        throw err
+      }
+      await new Promise(r => setTimeout(r, 200 * attempt))
+    }
   }
-  return first
 }
 
 // Temporal refuses a start whose workflow ID is already running. The client

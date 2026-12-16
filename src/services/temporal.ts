@@ -255,11 +255,25 @@ export interface OpenRun { workflowId: string; runId: string; startTime: string 
  * lags a start by the visibility delay (usually well under a second).
  */
 export async function listOpenRuns(workflowType: string): Promise<OpenRun[]> {
-  const query = encodeURIComponent(`WorkflowType='${workflowType}' AND ExecutionStatus='Running'`)
+  const running = await listRuns(workflowType, 'Running')
+  // A paused run is open too. Servers without workflow pause may refuse the
+  // value; then there are no paused runs to find.
+  const paused = await listRuns(workflowType, 'Paused').catch(err => {
+    logger.debug({ err }, 'Paused-run list refused; treating as none')
+    return []
+  })
+  return [...running, ...paused.filter(p => !running.some(r => r.runId === p.runId))]
+}
+
+const MAX_PAGES = 20
+
+async function listRuns(workflowType: string, status: string): Promise<OpenRun[]> {
+  const query = encodeURIComponent(`WorkflowType='${workflowType}' AND ExecutionStatus='${status}'`)
   const runs: OpenRun[] = []
   let token = ''
-  // shortcut: at most 20 pages of 1000; upgrade if one install ever has more open runs.
-  for (let page = 0; page < 20; page++) {
+  for (let page = 0; ; page++) {
+    // More open runs than we read means a run we did not see: fail the start, do not guess.
+    if (page >= MAX_PAGES) throw new Error(`more than ${MAX_PAGES * 1000} ${status} ${workflowType} runs`)
     const data = await temporalGet(`/workflows?query=${query}&maximumPageSize=1000${token ? `&nextPageToken=${encodeURIComponent(token)}` : ''}`)
     for (const e of data.executions || []) {
       if (e.execution?.workflowId && e.execution?.runId) {
@@ -283,7 +297,13 @@ function decodePayload(p: any): unknown {
 
 /** The first argument a run was started with (from its first history event), or undefined. */
 export async function startInput(workflowId: string, runId: string): Promise<any> {
-  const data = await temporalGet(`/workflows/${encodeURIComponent(workflowId)}/history?execution.runId=${encodeURIComponent(runId)}&maximumPageSize=1`)
+  let data: any
+  try {
+    data = await temporalGet(`/workflows/${encodeURIComponent(workflowId)}/history?execution.runId=${encodeURIComponent(runId)}&maximumPageSize=1`)
+  } catch (e) {
+    if (notFound(e)) throw new WorkflowNotFound(e)
+    throw e
+  }
   const first = data.history?.events?.[0]
   const attrs = first?.workflowExecutionStartedEventAttributes || first?.attributes
   const payloads = attrs?.input?.payloads

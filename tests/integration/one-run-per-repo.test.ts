@@ -29,6 +29,12 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     onStart: undefined as undefined | (() => void),
     // Payload form in history: shorthand JSON value, or { metadata, data: base64 }.
     base64Payloads: false,
+    // A server without workflow pause refuses ExecutionStatus='Paused'.
+    pausedListRefused: false,
+    // Each terminate fails this many times before it works.
+    terminateFailures: 0,
+    // Runs whose history read answers 404.
+    noHistory: new Set<string>(),
   },
 }))
 
@@ -56,7 +62,7 @@ vi.mock('@temporalio/client', async (importOriginal) => {
       temporal.starts.push({ type, options })
       const id = options.workflowId
       if (temporal.runs.some(r => r.id === id && isOpen(r))) throw new real.WorkflowExecutionAlreadyStartedError('Workflow execution already started', id, type)
-      const run: Run = { id, runId: `run-${String(++n).padStart(4, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true }
+      const run: Run = { id, runId: `run-${String(++n).padStart(6, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true }
       temporal.runs.push(run)
       return { workflowId: id, firstExecutionRunId: run.runId }
     },
@@ -70,7 +76,8 @@ vi.mock('@temporalio/client', async (importOriginal) => {
         },
         async terminate(reason: string) {
           const r = runId ? find() : temporal.runs.find(x => x.id === id && isOpen(x))
-          if (!r || !isOpen(r)) throw new real.WorkflowNotFoundError('workflow execution already completed', id, runId)
+          if (!r || !(isOpen(r) || r.status === 'PAUSED')) throw new real.WorkflowNotFoundError('workflow execution already completed', id, runId)
+          if (temporal.terminateFailures > 0) { temporal.terminateFailures--; throw new real.ServiceError('terminate failed: fake detail at /app/x.js:1') }
           r.status = 'TERMINATED'
           r.reason = reason
         },
@@ -95,15 +102,18 @@ vi.stubGlobal('fetch', vi.fn(async (raw: string) => {
     const query = url.searchParams.get('query') || ''
     queries.push(query)
     const type = /WorkflowType='([^']+)'/.exec(query)?.[1]
-    if (temporal.blindLists > 0) { temporal.blindLists--; return json({ executions: [] }) }
-    const open = temporal.runs.filter(r => r.status === 'RUNNING' && r.visible && r.type === type)
+    const status = /ExecutionStatus='(\w+)'/.exec(query)?.[1]?.toUpperCase()
+    if (status === 'RUNNING' && temporal.blindLists > 0) { temporal.blindLists--; return json({ executions: [] }) }
+    if (status === 'PAUSED' && temporal.blindLists > 0) return json({ executions: [] })
+    if (status === 'PAUSED' && temporal.pausedListRefused) return { ok: false, status: 400, text: async () => 'invalid ExecutionStatus', json: async () => ({}) }
+    const open = temporal.runs.filter(r => r.status === status && r.visible && r.type === type)
     return json({ executions: open.map(r => ({ execution: { workflowId: r.id, runId: r.runId }, type: { name: r.type }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: r.startTime })) })
   }
   const hist = /\/workflows\/(.+)\/history$/.exec(path)
   if (hist) {
     const runId = url.searchParams.get('execution.runId')
     const r = temporal.runs.find(x => x.id === hist[1] && (!runId || x.runId === runId))
-    if (!r) return { ok: false, status: 404, text: async () => '{"code":5,"message":"not found"}', json: async () => ({}) }
+    if (!r || temporal.noHistory.has(r.runId)) return { ok: false, status: 404, text: async () => '{"code":5,"message":"not found"}', json: async () => ({}) }
     const payload = temporal.base64Payloads
       ? { metadata: { encoding: Buffer.from('json/plain').toString('base64') }, data: Buffer.from(JSON.stringify(r.input)).toString('base64') }
       : r.input
@@ -125,8 +135,9 @@ const openRuns = (type = 'InvestigateSingleRepoWorkflow') => temporal.runs.filte
 const close = (id: string, status: string) => { for (const r of temporal.runs) if (r.id === id && r.status === 'RUNNING') r.status = status }
 const at = (iso: string) => vi.setSystemTime(new Date(iso))
 /** A run some other client started (worker batch child, worker client, an old API). */
+let ext = 0
 function external(id: string, input: any, startTime = '2026-12-15T09:00:00Z') {
-  temporal.runs.push({ id, runId: `ext-${temporal.runs.length}`, type: 'InvestigateSingleRepoWorkflow', status: 'RUNNING', input, startTime, visible: true })
+  temporal.runs.push({ id, runId: `ext-${++ext}`, type: 'InvestigateSingleRepoWorkflow', status: 'RUNNING', input, startTime, visible: true })
 }
 
 // The repo table: name -> url.
@@ -143,6 +154,9 @@ beforeEach(() => {
   temporal.blindLists = 0
   temporal.onStart = undefined
   temporal.base64Payloads = false
+  temporal.pausedListRefused = false
+  temporal.terminateFailures = 0
+  temporal.noHistory.clear()
   queries.length = 0
   registered = Object.fromEntries(['is-odd', 'is-even', 'a', 'b', 'c', 'a/b c', 'ünï-cødé', 'repo-is-odd', 'x-1772959352'].map(n => [n, `https://github.com/o/${n}`]))
   logged = []
@@ -160,7 +174,7 @@ beforeEach(() => {
 afterEach(() => {
   expect(logged.join('\n')).not.toContain(AUTH_TOKEN)
   // Only = and AND on WorkflowType / ExecutionStatus (works on SQL and ES visibility).
-  for (const q of queries) expect(q).toMatch(/^WorkflowType='\w+' AND ExecutionStatus='Running'$/)
+  for (const q of queries) expect(q).toMatch(/^WorkflowType='\w+' AND ExecutionStatus='(Running|Paused)'$/)
   vi.useRealTimers()
   vi.restoreAllMocks()
 })
@@ -344,7 +358,7 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     external('investigate-single-repo-is-odd', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd', force: false })
     const res = await single({ repo_name: 'is-odd' })
     expect(res.status).toBe(409)
-    expect(res.body).toMatchObject({ workflowId: 'investigate-single-repo-is-odd', runId: 'ext-0' })
+    expect(res.body).toMatchObject({ workflowId: 'investigate-single-repo-is-odd', runId: temporal.runs[0].runId })
     expect(temporal.starts).toHaveLength(0)
   })
 
@@ -372,6 +386,71 @@ describe('R3-1: one run per repo on /investigate/single', () => {
   it('the daily batch loop running (no child of this repo yet) does not block a single run', async () => {
     expect((await daily()).status).toBe(202)
     expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+  })
+
+  // Blind pass 2.
+  it('a paused run of the repo blocks a start (paused runs are open)', async () => {
+    const first = await single({ repo_name: 'is-odd' })
+    close(first.body.data.workflowId, 'PAUSED')
+    at('2026-12-15T10:01:00Z')
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(409)
+    expect(res.body.runId).toBe(first.body.data.runId)
+  })
+
+  it('a server that refuses the Paused query still guards running runs', async () => {
+    temporal.pausedListRefused = true
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    at('2026-12-15T10:01:00Z')
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(409)
+  })
+
+  it('losing the race with a terminate that fails twice: retried, the newer run ends, 409', async () => {
+    external('investigate-single-repo-is-odd', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' })
+    temporal.blindLists = 1 // the first look misses the older run
+    temporal.terminateFailures = 2
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(409)
+    expect(res.body.workflowId).toBe('investigate-single-repo-is-odd')
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('losing the race with a terminate that keeps failing: 500 with no detail, and the log names both runs', async () => {
+    external('investigate-single-repo-is-odd', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' })
+    temporal.blindLists = 1
+    temporal.terminateFailures = 3
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(500)
+    expect(res.body).toEqual({ error: 'Internal server error', requestId: expect.any(String) })
+    expectNoInternals(res)
+    expect(logged.join('\n')).toContain('two runs of one repository are open')
+  })
+
+  it('a run whose history is gone (404) is no repo\'s open run; other starts go on', async () => {
+    external('investigate-single-repo-ghost', { repo_name: 'ghost', repo_url: 'https://github.com/o/ghost' })
+    temporal.noHistory.add(temporal.runs[0].runId)
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+  })
+
+  it('Azure DevOps: <org>.visualstudio.com and dev.azure.com/<org> are one repo', async () => {
+    expect((await single({ repo_name: 'https://dev.azure.com/org/proj/_git/r' })).status).toBe(202)
+    at('2026-12-15T10:00:09Z')
+    expect((await single({ repo_name: 'https://org.visualstudio.com/proj/_git/r' })).status).toBe(409)
+  })
+
+  it('"?" and "#" do not reach the id', async () => {
+    registered['a?b#c'] = 'https://github.com/o/abc'
+    const res = await single({ repo_name: 'a?b#c' })
+    expect(res.body.data.workflowId).toBe('investigate-single-a_b_c-1797328800')
+  })
+
+  it('more open runs than the list reads: the start fails (500) rather than guessing', async () => {
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementationOnce(async () => json({ executions: [], nextPageToken: 'more' }) as any)
+    for (let i = 0; i < 19; i++) fetchMock.mockImplementationOnce(async () => json({ executions: [], nextPageToken: 'more' }) as any)
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(500)
+    expect(temporal.starts).toHaveLength(0)
   })
 
   it('a token in the repo text is not echoed in a 409', async () => {
