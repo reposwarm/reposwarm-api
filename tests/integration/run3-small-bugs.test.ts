@@ -97,11 +97,11 @@ describe('R3-4: a workflow Temporal does not know answers 404', () => {
     expectNoInternals(res)
   })
 
-  it.each(['/v1/workflows/x/history', '/v1/workflows/x'])('a Temporal server error on GET %s stays 500, not 404', async (path) => {
+  it.each(['/v1/workflows/x/history', '/v1/workflows/x'])('a Temporal server error on GET %s answers 503, not 404', async (path) => {
     mockFetch.mockResolvedValue(temporal500())
     const res = await request.get(path).set(AUTH)
-    expect(res.status).toBe(500)
-    expect(res.body).toEqual({ error: 'Internal server error', requestId: expect.any(String) })
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'The workflow service (Temporal) did not answer; nothing was started. Try again.', requestId: expect.any(String) })
     expectNoInternals(res)
   })
 

@@ -28,9 +28,10 @@ const { mockStartWorkflow, mockGetRepo, mockListRepos } = vi.hoisted(() => ({
 }))
 
 // ── mock temporal (no real Temporal server) ──────────────────────────────────
-vi.mock('../../../src/services/temporal.js', () => ({
+vi.mock('../../../src/services/temporal.js', async (importOriginal) => ({
+  ...(await importOriginal<object>()), // the real error classes; only the calls are stubbed
   startWorkflow: mockStartWorkflow,
-  listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'RUNNING', startTime: '2026-12-15T10:00:00.000Z' }),
+  listOpenRuns: vi.fn().mockResolvedValue([]), describeRun: vi.fn().mockResolvedValue({ status: 'COMPLETED', startTime: '2026-12-15T10:00:00.000Z' }),
 }))
 
 // ── mock dynamodb ────────────────────────────────────────────────────────────

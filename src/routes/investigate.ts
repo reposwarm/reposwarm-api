@@ -3,7 +3,9 @@ import * as temporal from '../services/temporal.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
 import { scrub } from '../middleware/scrub.js'
-import { logError } from '../middleware/error-handler.js'
+import { within } from '../utils/timeout.js'
+import { config } from '../config.js'
+import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
 
 const router = Router()
@@ -72,7 +74,7 @@ function modelOverride(asked: unknown, warnings: string[]): string | undefined {
   return choice.model
 }
 
-interface RunOptions { model?: string; maxTokens?: number; force: boolean; runs: RunIndex }
+interface RunOptions { model?: string; maxTokens?: number; force: boolean }
 
 // Hosts where a leading "www." names the same repository.
 const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeberg.org', 'dev.azure.com'])
@@ -92,9 +94,10 @@ export function repoKey(url: string): string {
     path = u.pathname
   } catch { /* keep the raw text */ }
   if (host.startsWith('www.') && GIT_HOSTS.has(host.slice(4))) host = host.slice(4)
-  // Azure DevOps' old host form: <org>.visualstudio.com/<path> is dev.azure.com/<org>/<path>.
+  // Azure DevOps' old host form: <org>.visualstudio.com[/DefaultCollection]/<path>
+  // is dev.azure.com/<org>/<path>.
   const vs = /^([^.]+)\.visualstudio\.com$/.exec(host)
-  if (vs) { host = 'dev.azure.com'; path = `/${vs[1]}${path}` }
+  if (vs) { host = 'dev.azure.com'; path = `/${vs[1]}${path.replace(/^\/+defaultcollection(?=\/|$)/i, '')}` }
   path = decodeURIComponentSafe(path).normalize('NFC').toLowerCase()
     .replace(/\/+/g, '/').replace(/\/+$/, '').replace(/\.git$/, '').replace(/\/+$/, '')
   return `${host}${path}`
@@ -124,9 +127,17 @@ async function keyOfRun(run: temporal.OpenRun): Promise<string> {
   const name = (typeof input?.repo_name === 'string' && input.repo_name) ||
     run.workflowId.replace(/^investigate-single-(repo-)?/, '').replace(/-(\d{8,}|[0-9a-f]{8})$/, '')
   if (looksLikeUrl(name)) return repoKey(name)
-  const found = await dynamodb.getRepo(name)
+  const found = await tableGetRepo(name)
   return found?.url ? repoKey(found.url) : `name:${name}`
 }
+
+/** The repository table did not answer in time: 503, nothing was started. */
+export class TableUnavailable extends PublicError {
+  status = 503
+  constructor() { super('The repository table (DynamoDB) did not answer; nothing was started. Try again.') }
+}
+// A start reads the table too (a name's URL, an old run's repo): bounded like a Temporal call.
+const tableGetRepo = (name: string) => within(dynamodb.getRepo(name), config.temporalTimeoutMs, () => new TableUnavailable())
 
 // A run's repo never changes, so its key is kept (by run id) across requests.
 // A failed lookup is not kept, and fails the start (500/503): no key, no guess.
@@ -152,26 +163,109 @@ function older(a: { startTime: string; runId: string }, b: { startTime: string; 
   return d !== 0 ? d : a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0
 }
 
+// At most this many history reads at once (the first look after a restart
+// reads every open run's start input; later looks hit the cache).
+const HISTORY_READS = 20
+async function mapLimit<T, R>(items: T[], limit: number, fn: (t: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) { const i = next++; out[i] = await fn(items[i]) }
+  }))
+  return out
+}
+
+// ── One start at a time per repo, in this process ──────────────────────────
+// Temporal's visibility list lags a start. Two starts of one repo that both
+// look inside that lag would both run, so in this API process: starts of one
+// key wait for each other (bounded), and each remembers the run it started
+// for RECENT_MS. A start that finds a remembered run asks Temporal for that
+// run directly (describe, no lag); a closed one is forgotten at once.
+// shortcut: per process. Several API copies behind one load balancer each
+// keep their own; upgrade to a shared lease (e.g. a DynamoDB conditional put)
+// when more than one copy runs.
+const LOCK_WAIT_MS = 30_000
+const RECENT_MS = 90_000
+const MAX_RECENT = 10_000
+
+/** Another start of the same repo is still in progress here: 503, nothing started. */
+export class StartBusy extends PublicError {
+  status = 503
+  constructor() { super('Another start of this repository is still in progress; nothing was started. Try again.') }
+}
+
+const locks = new Map<string, Promise<void>>()
+export async function withKeyLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve()
+  let release!: () => void
+  const turn = new Promise<void>(r => { release = r })
+  const chained = prev.then(() => turn)
+  locks.set(key, chained)
+  void chained.then(() => { if (locks.get(key) === chained) locks.delete(key) })
+  let timer: NodeJS.Timeout | undefined
+  const got = await Promise.race([
+    prev.then(() => true),
+    new Promise<false>(r => { timer = setTimeout(() => r(false), LOCK_WAIT_MS) }),
+  ])
+  clearTimeout(timer)
+  if (!got) { release(); throw new StartBusy() }
+  try { return await fn() } finally { release() }
+}
+
+const recent = new Map<string, { run: temporal.OpenRun; at: number }>()
+function remember(key: string, run: temporal.OpenRun) {
+  recent.delete(key)
+  while (recent.size >= MAX_RECENT) recent.delete(recent.keys().next().value!)
+  recent.set(key, { run, at: Date.now() })
+}
+
+/** The run this process started for key in the last RECENT_MS, if Temporal says it is still open. */
+async function rememberedOpen(key: string): Promise<temporal.OpenRun | undefined> {
+  const r = recent.get(key)
+  if (!r) return undefined
+  if (Date.now() - r.at > RECENT_MS) { recent.delete(key); return undefined }
+  try {
+    // No runId: a start that timed out (it may have landed); ask for the id's latest run.
+    const d = await temporal.describeRun(r.run.workflowId, r.run.runId || undefined)
+    if (d.status === 'RUNNING' || d.status === 'PAUSED') return r.run.runId ? r.run : { ...r.run, runId: d.runId, startTime: d.startTime }
+  } catch (err) {
+    if (!(err instanceof temporal.WorkflowNotFound)) throw err
+  }
+  if (recent.get(key) === r) recent.delete(key)
+  return undefined
+}
+
 /**
- * The open single-repo runs of one repo key, oldest first. Runs this request
- * started count at once (a list naming one repo twice), before the
- * visibility list shows them.
+ * Start, and remember the run at once: an error later in the request (the
+ * second look, a describe) must not hide it from the next start. A start
+ * Temporal did not answer is remembered by id, as it may still land.
  */
-interface RunIndex { open(key: string): Promise<temporal.OpenRun[]>; started(key: string, run: temporal.OpenRun): void }
-function runIndex(): RunIndex {
-  const mine = new Map<string, temporal.OpenRun>()
-  return {
-    async open(key) {
-      const open = await temporal.listOpenRuns('InvestigateSingleRepoWorkflow')
-      const keys = await Promise.all(open.map(cachedKeyOfRun))
-      const found = open.filter((_, i) => keys[i] === key)
-      const own = mine.get(key)
-      if (own && !found.some(r => r.runId === own.runId)) found.push(own)
-      return found.sort(older)
-    },
-    started(key, run) { if (!mine.has(key)) mine.set(key, run) },
+async function startRemembered(key: string, workflowType: string, workflowId: string, input: Record<string, unknown>): Promise<string> {
+  try {
+    const runId = await temporal.startWorkflow(workflowType, workflowId, [input])
+    remember(key, { workflowId, runId, startTime: new Date().toISOString() })
+    return runId
+  } catch (err) {
+    // Any failure but "already started" may come after the run was created
+    // (a dropped connection, an internal error): remember the id, so the next
+    // start asks Temporal about it. If no such run exists it is forgotten.
+    if (!alreadyStarted(err)) remember(key, { workflowId, runId: '', startTime: new Date().toISOString() })
+    throw err
   }
 }
+
+/** Open runs of a key: the visibility list (keyed as `keyOf` says) plus the remembered run, oldest first. */
+async function openRunsOf(key: string, workflowType: string, keyOf: (r: temporal.OpenRun) => Promise<string>): Promise<temporal.OpenRun[]> {
+  const open = await temporal.listOpenRuns(workflowType)
+  const keys = await mapLimit(open, HISTORY_READS, keyOf)
+  const found = open.filter((_, i) => keys[i] === key)
+  const own = await rememberedOpen(key)
+  if (own && !found.some(r => r.runId === own.runId)) found.push(own)
+  return found.sort(older)
+}
+const openSingleRuns = (key: string) => openRunsOf(key, 'InvestigateSingleRepoWorkflow', cachedKeyOfRun)
+const BATCH_KEY = '#batch'
+const openBatchRuns = () => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY)
 
 // Caller text goes into answers only cut short and scrubbed: a repo name or
 // URL can carry a token.
@@ -180,7 +274,7 @@ const shown = (s: string) => scrub(s.length > 200 ? s.slice(0, 200) + '...' : s)
 function runningAnswer(repo: string, run: { workflowId: string; runId?: string }): RunResult {
   return {
     repo: shown(repo), status: 'already_running', workflowId: run.workflowId, ...(run.runId ? { runId: run.runId } : {}),
-    error: `an investigation of '${shown(repo)}' is already running (${run.workflowId})`,
+    error: `an investigation of '${shown(repo)}' is already running (${shown(run.workflowId)})`,
   }
 }
 
@@ -199,7 +293,7 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     if (repo.startsWith('http://') || repo.startsWith('https://') || repo.startsWith('git@')) {
       url = repo
     } else {
-      const found = await dynamodb.getRepo(repo)
+      const found = await tableGetRepo(repo)
       if (found) url = found.url
     }
   }
@@ -223,16 +317,21 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // spelling of one repo, and the worker's own runs of it, count as one.
   // 1. An open run of the repo: 409 naming it.
   const key = repoKey(url)
-  const open = await opts.runs.open(key)
+  return withKeyLock(key, () => guardedStart(repo, key, workflowInput))
+}
+
+async function guardedStart(repo: string, key: string, workflowInput: Record<string, unknown>): Promise<RunResult> {
+  const open = await openSingleRuns(key)
   if (open.length) return runningAnswer(repo, open[0])
 
   // 2. Each run keeps its own id (start second, as before). Two starts of one
   // name in one second share it, and Temporal refuses the second.
   const ts = Math.floor(Date.now() / 1000)
-  const workflowId = `investigate-single-${idSafe(looksLikeUrl(repo) ? key : repo)}-${ts}`
+  // scrub: a token pasted into repo_name must not become part of a workflow id.
+  const workflowId = `investigate-single-${idSafe(scrub(looksLikeUrl(repo) ? key : repo))}-${ts}`
   let runId: string
   try {
-    runId = await temporal.startWorkflow('InvestigateSingleRepoWorkflow', workflowId, [workflowInput])
+    runId = await startRemembered(key, 'InvestigateSingleRepoWorkflow', workflowId, workflowInput)
   } catch (err: any) {
     if (alreadyStarted(err)) return runningAnswer(repo, { workflowId })
     throw err
@@ -241,13 +340,30 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // 3. Two starts that both passed step 1 (neither saw the other yet): look
   // again. The oldest open run wins; a newer one ends itself at once. Both
   // racers order runs the same way (start time, then run id), so they agree.
-  // Left open: a racer whose second look still misses an older run (the
-  // visibility list lags a start by its delay) keeps running.
-  const mine = await temporal.describeRun(workflowId, runId)
-  const winner = await endIfNewer(workflowId, { runId, startTime: mine.startTime }, await opts.runs.open(key))
+  // In this process the lock and the remembered runs already rule out a
+  // racer; the second look is for a run another API copy or the worker
+  // started. Left open there: a racer whose second look still misses the
+  // other (visibility lag) keeps running.
+  const winner = await afterStart(key, workflowId, runId, () => openSingleRuns(key))
   if (winner) return runningAnswer(repo, winner)
-  opts.runs.started(key, { workflowId, runId, startTime: mine.startTime })
   return { repo: shown(repo), status: 'started', workflowId, runId }
+}
+
+/**
+ * The second look, after our start. If Temporal fails here our run has
+ * started and is remembered, so the answer is still "started" (not a 503
+ * that says nothing started); only the cross-process tie-break is skipped.
+ */
+async function afterStart(key: string, workflowId: string, runId: string, look: () => Promise<temporal.OpenRun[]>): Promise<temporal.OpenRun | undefined> {
+  try {
+    const mine = await temporal.describeRun(workflowId, runId)
+    remember(key, { workflowId, runId, startTime: mine.startTime })
+    return await endIfNewer(workflowId, { runId, startTime: mine.startTime }, await look())
+  } catch (err) {
+    if (!(err instanceof temporal.TemporalUnavailable)) throw err
+    logger.warn({ workflowId, runId, err }, 'Temporal failed after a start; the run is kept, the second look was skipped')
+    return undefined
+  }
 }
 
 /** After our start: the oldest open run older than ours ends ours, and is returned. */
@@ -300,7 +416,6 @@ router.post('/investigate/single', async (req, res) => {
 
   const warnings: string[] = []
   const result = await startSingleRun(name, repo_url || repoUrl, {
-    runs: runIndex(),
     model: modelOverride(checks.model.value, warnings),
     maxTokens: checks.max_tokens.value as number | undefined,
     force: checks.force.value as boolean,
@@ -360,11 +475,9 @@ router.post('/investigate/daily', async (req, res) => {
       res.status(400).json({ error: `repos may list at most ${MAX_REPOS} repos; got ${names.length}` }); return
     }
     const runs: RunResult[] = []
-    const index = runIndex()
     for (const name of names) {
       try {
         runs.push(await startSingleRun(name, undefined, {
-          runs: index,
           model: chosenModel,
           maxTokens: checks.max_tokens.value as number | undefined,
           force: checks.force.value as boolean,
@@ -406,12 +519,6 @@ router.post('/investigate/daily', async (req, res) => {
   // single run). The batch loop does not check single runs: its children
   // (investigate-single-repo-<repo>) can still run beside an open single run
   // of the same repo; only the worker can refuse that.
-  const openBatch = (await temporal.listOpenRuns('InvestigateReposWorkflow')).sort(older)
-  if (openBatch.length) {
-    res.status(409).json({ error: `a daily investigation is already running (${openBatch[0].workflowId})`, workflowId: openBatch[0].workflowId, runId: openBatch[0].runId }); return
-  }
-  const workflowId = `investigate-daily-${Date.now()}`
-
   // InvestigateReposRequest: force, claude_model, max_tokens, sleep_hours,
   // chunk_size, iteration_count
   const workflowInput: Record<string, unknown> = {
@@ -423,20 +530,23 @@ router.post('/investigate/daily', async (req, res) => {
   if (chosenModel) workflowInput.claude_model = chosenModel
   if (checks.max_tokens.value !== undefined) workflowInput.max_tokens = checks.max_tokens.value
 
-  let runId: string
-  try {
-    runId = await temporal.startWorkflow('InvestigateReposWorkflow', workflowId, [workflowInput])
-  } catch (err) {
-    if (!alreadyStarted(err)) throw err
-    res.status(409).json({ error: `a daily investigation is already running (${workflowId})`, workflowId }); return
-  }
-  const mine = await temporal.describeRun(workflowId, runId)
-  const winner = await endIfNewer(workflowId, { runId, startTime: mine.startTime }, await temporal.listOpenRuns('InvestigateReposWorkflow'))
-  if (winner) {
-    res.status(409).json({ error: `a daily investigation is already running (${winner.workflowId})`, workflowId: winner.workflowId, runId: winner.runId }); return
-  }
-  res.status(202).json({
-    data: {
+  const running = (run: { workflowId: string; runId?: string }) => ({ status: 409, body: {
+    error: `a daily investigation is already running (${run.workflowId})`, workflowId: run.workflowId, ...(run.runId ? { runId: run.runId } : {}),
+  } })
+  const answer = await withKeyLock(BATCH_KEY, async (): Promise<{ status: number; body: object }> => {
+    const open = await openBatchRuns()
+    if (open.length) return running(open[0])
+    const workflowId = `investigate-daily-${Date.now()}`
+    let runId: string
+    try {
+      runId = await startRemembered(BATCH_KEY, 'InvestigateReposWorkflow', workflowId, workflowInput)
+    } catch (err) {
+      if (!alreadyStarted(err)) throw err
+      return running({ workflowId })
+    }
+    const winner = await afterStart(BATCH_KEY, workflowId, runId, openBatchRuns)
+    if (winner) return running(winner)
+    return { status: 202, body: { data: {
       workflowId,
       runId,
       status: 'started',
@@ -444,8 +554,9 @@ router.post('/investigate/daily', async (req, res) => {
       chunkSize: checks.chunk_size.value,
       force: checks.force.value,
       ...(warnings.length ? { warnings } : {}),
-    }
+    } } }
   })
+  res.status(answer.status).json(answer.body)
 })
 
 export default router

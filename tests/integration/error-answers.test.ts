@@ -118,10 +118,11 @@ describe('central error handler', () => {
     expectNoLeak(res)
   })
 
-  it('Temporal HTTP down: generic 500, the upstream body is not echoed', async () => {
+  it('Temporal HTTP down: plain 503, the upstream body is not echoed', async () => {
     mockFetch.mockResolvedValueOnce({ ok: false, status: 503, text: async () => `upstream said token=${UPSTREAM_TOKEN}` })
     const res = await request.get('/workflows').set(AUTH)
-    expect(res.status).toBe(500)
+    expect(res.status).toBe(503)
+    expect(res.body.error).toMatch(/Temporal\) did not answer/)
     expectNoLeak(res)
   })
 

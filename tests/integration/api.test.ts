@@ -43,7 +43,7 @@ vi.mock('@temporalio/client', () => ({
   Client: vi.fn().mockImplementation(function () { return {
     workflow: {
       start: mockWorkflowStart,
-      getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate, describe: async () => ({ status: { name: 'RUNNING' }, startTime: new Date('2026-12-15T10:00:00Z') }) })
+      getHandle: vi.fn().mockReturnValue({ terminate: mockTerminate, describe: async () => ({ status: { name: 'COMPLETED' }, startTime: new Date('2026-12-15T10:00:00Z') }) })
     }
   } })
 }))
@@ -324,7 +324,8 @@ describe('GET /workflows/status', () => {
     expect(res.body.data.status).toBe('Running')
     // Verify that the fetch was called with URL-encoded workflow ID
     expect(mockFetch).toHaveBeenCalledWith(
-      expect.stringContaining(encodeURIComponent(workflowId))
+      expect.stringContaining(encodeURIComponent(workflowId)),
+      expect.anything()
     )
   })
 

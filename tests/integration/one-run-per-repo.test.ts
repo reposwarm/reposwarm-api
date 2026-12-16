@@ -15,10 +15,11 @@ const { AUTH_TOKEN } = vi.hoisted(() => {
   process.env.LOG_LEVEL = 'silent'
   process.env.NODE_ENV = 'development'
   process.env.REPOSWARM_INSTALL_DIR = '/nonexistent/reposwarm-install-dir'
+  process.env.TEMPORAL_TIMEOUT_MS = '300' // hang rows give up in 300 ms, not 10 s
   return { AUTH_TOKEN: 'fake-api-token-0123456789abcdef' }
 })
 
-type Run = { id: string; runId: string; type: string; status: string; input: any; startTime: string; visible: boolean; reason?: string }
+type Run = { id: string; runId: string; type: string; status: string; input: any; startTime: string; visible: boolean; visibleAt?: number; reason?: string }
 const { mockSend, temporal } = vi.hoisted(() => ({
   mockSend: vi.fn(),
   temporal: {
@@ -27,6 +28,12 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     blindLists: 0,
     // Called inside every start, before it lands: lets a test move the clock between racers.
     onStart: undefined as undefined | (() => void),
+    // The start lands in Temporal but its answer never comes back.
+    startHang: false,
+    // The start lands in Temporal, then the call throws this error.
+    landThenFail: undefined as undefined | ((real: any) => Error),
+    // Each describe fails this many times (Temporal gone mid-request).
+    describeFailures: 0,
     // Payload form in history: shorthand JSON value, or { metadata, data: base64 }.
     base64Payloads: false,
     // A server without workflow pause refuses ExecutionStatus='Paused'.
@@ -35,6 +42,10 @@ const { mockSend, temporal } = vi.hoisted(() => ({
     terminateFailures: 0,
     // Runs whose history read answers 404.
     noHistory: new Set<string>(),
+    // Per-run visibility lag (ms of real time) for runs this fake starts.
+    lagMs: 0,
+    // History reads in flight now, and the most at once.
+    historyInFlight: 0, historyMaxInFlight: 0,
   },
 }))
 
@@ -62,14 +73,17 @@ vi.mock('@temporalio/client', async (importOriginal) => {
       temporal.starts.push({ type, options })
       const id = options.workflowId
       if (temporal.runs.some(r => r.id === id && isOpen(r))) throw new real.WorkflowExecutionAlreadyStartedError('Workflow execution already started', id, type)
-      const run: Run = { id, runId: `run-${String(++n).padStart(6, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true }
+      const run: Run = { id, runId: `run-${String(++n).padStart(6, '0')}`, type, status: 'RUNNING', input: options.args?.[0], startTime: new Date().toISOString(), visible: true, visibleAt: performance.now() + temporal.lagMs }
       temporal.runs.push(run)
+      if (temporal.startHang) { temporal.startHang = false; return new Promise(() => {}) }
+      if (temporal.landThenFail) { const e = temporal.landThenFail; temporal.landThenFail = undefined; throw e(real) }
       return { workflowId: id, firstExecutionRunId: run.runId }
     },
     getHandle(id: string, runId?: string) {
       const find = () => runId ? temporal.runs.find(r => r.id === id && r.runId === runId) : [...temporal.runs].reverse().find(r => r.id === id)
       return {
         async describe() {
+          if (temporal.describeFailures > 0) { temporal.describeFailures--; throw new real.ServiceError('describe failed', { cause: Object.assign(new Error('14 UNAVAILABLE at /app/x.js:1'), { code: 14 }) }) }
           const r = find()
           if (!r) throw new real.WorkflowNotFoundError('workflow not found', id, runId)
           return { workflowId: id, runId: r.runId, status: { name: r.status }, startTime: new Date(r.startTime) }
@@ -95,7 +109,7 @@ vi.mock('child_process', () => ({
 // Temporal's HTTP API: the open-run list (visibility) and history.
 const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) })
 const queries: string[] = []
-vi.stubGlobal('fetch', vi.fn(async (raw: string) => {
+async function fakeFetch(raw: string): Promise<any> {
   const url = new URL(raw)
   const path = decodeURIComponent(url.pathname)
   if (/\/workflows$/.test(path)) {
@@ -106,11 +120,15 @@ vi.stubGlobal('fetch', vi.fn(async (raw: string) => {
     if (status === 'RUNNING' && temporal.blindLists > 0) { temporal.blindLists--; return json({ executions: [] }) }
     if (status === 'PAUSED' && temporal.blindLists > 0) return json({ executions: [] })
     if (status === 'PAUSED' && temporal.pausedListRefused) return { ok: false, status: 400, text: async () => 'invalid ExecutionStatus', json: async () => ({}) }
-    const open = temporal.runs.filter(r => r.status === status && r.visible && r.type === type)
+    const open = temporal.runs.filter(r => r.status === status && r.visible && (r.visibleAt ?? 0) <= performance.now() && r.type === type)
     return json({ executions: open.map(r => ({ execution: { workflowId: r.id, runId: r.runId }, type: { name: r.type }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: r.startTime })) })
   }
   const hist = /\/workflows\/(.+)\/history$/.exec(path)
   if (hist) {
+    temporal.historyInFlight++
+    temporal.historyMaxInFlight = Math.max(temporal.historyMaxInFlight, temporal.historyInFlight)
+    await new Promise(r => setTimeout(r, 1))
+    temporal.historyInFlight--
     const runId = url.searchParams.get('execution.runId')
     const r = temporal.runs.find(x => x.id === hist[1] && (!runId || x.runId === runId))
     if (!r || temporal.noHistory.has(r.runId)) return { ok: false, status: 404, text: async () => '{"code":5,"message":"not found"}', json: async () => ({}) }
@@ -120,11 +138,13 @@ vi.stubGlobal('fetch', vi.fn(async (raw: string) => {
     return json({ history: { events: [{ eventId: '1', eventType: 'EVENT_TYPE_WORKFLOW_EXECUTION_STARTED', workflowExecutionStartedEventAttributes: { input: { payloads: [payload] } } }] } })
   }
   return { ok: false, status: 404, text: async () => 'no route', json: async () => ({}) }
-}))
+}
+vi.stubGlobal('fetch', vi.fn(fakeFetch))
 
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
 import { logger } from '../../src/middleware/logger.js'
+import { withKeyLock, StartBusy } from '../../src/routes/investigate.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -153,10 +173,15 @@ beforeEach(() => {
   temporal.starts.length = 0
   temporal.blindLists = 0
   temporal.onStart = undefined
+  temporal.startHang = false
+  temporal.landThenFail = undefined
+  temporal.describeFailures = 0
   temporal.base64Payloads = false
   temporal.pausedListRefused = false
   temporal.terminateFailures = 0
   temporal.noHistory.clear()
+  temporal.lagMs = 0
+  temporal.historyMaxInFlight = 0
   queries.length = 0
   registered = Object.fromEntries(['is-odd', 'is-even', 'a', 'b', 'c', 'a/b c', 'ünï-cødé', 'repo-is-odd', 'x-1772959352'].map(n => [n, `https://github.com/o/${n}`]))
   logged = []
@@ -220,32 +245,84 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect(openRuns()).toHaveLength(1)
   })
 
-  it('race in different seconds, neither saw the other in the first look: the older wins, the newer ends itself', async () => {
-    temporal.blindLists = 2 // both first looks see nothing
+  it('race in different seconds inside this process, lists blind: the lock and the remembered run give one run', async () => {
+    temporal.blindLists = 100 // no look ever sees a run
     let second = 0
-    temporal.onStart = () => at(`2026-12-15T10:00:0${++second}Z`) // the racers start in different seconds
-    const [a, b] = await Promise.all([single({ repo_name: 'is-odd' }), single({ repo_name: 'https://github.com/o/is-odd.git' })])
-    expect(temporal.starts).toHaveLength(2)
-    expect(temporal.starts[0].options.workflowId).not.toBe(temporal.starts[1].options.workflowId)
-    const winner = [a, b].find(x => x.status === 202)!
-    const loser = [a, b].find(x => x.status === 409)!
-    expect(winner).toBeDefined()
-    expect(loser).toBeDefined()
-    const [oldest, newest] = [...temporal.runs].sort((x, y) => x.startTime.localeCompare(y.startTime))
-    expect(winner.body.data.runId).toBe(oldest.runId)
-    expect(loser.body).toMatchObject({ workflowId: oldest.id, runId: oldest.runId })
-    expect(newest.status).toBe('TERMINATED')
-    expect(newest.reason).toBe(`Duplicate start: ${oldest.id} (run ${oldest.runId}) of the same repository is already running`)
+    temporal.onStart = () => at(`2026-12-15T10:00:0${++second}Z`)
+    const answers = await Promise.all([single({ repo_name: 'is-odd' }), single({ repo_name: 'https://github.com/o/is-odd.git' })])
+    expect(answers.map(a => a.status).sort()).toEqual([202, 409])
+    expect(temporal.starts).toHaveLength(1)
     expect(openRuns()).toHaveLength(1)
   })
 
-  it('a racer whose second look also misses the older run keeps running (the documented visibility window)', async () => {
-    temporal.blindLists = 4
-    let second = 0
-    temporal.onStart = () => at(`2026-12-15T10:00:0${++second}Z`)
-    const answers = await Promise.all([single({ repo_name: 'is-odd' }), single({ repo_name: 'https://github.com/o/is-odd' })])
-    expect(answers.map(a => a.status)).toEqual([202, 202])
+  it('a run another API copy started that our first look missed: the second look ends ours, 409 naming theirs', async () => {
+    temporal.blindLists = 1 // our first look misses it
+    temporal.onStart = () => { // theirs lands just before ours
+      external('investigate-single-is-odd-1797328799', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' }, '2026-12-15T09:59:59Z')
+      temporal.onStart = undefined
+    }
+    const res = await single({ repo_name: 'https://github.com/o/is-odd.git' })
+    expect(res.status).toBe(409)
+    expect(res.body.workflowId).toBe('investigate-single-is-odd-1797328799')
+    const ours = temporal.runs.find(r => r.id.startsWith('investigate-single-github.com'))!
+    expect(ours.status).toBe('TERMINATED')
+    expect(ours.reason).toBe(`Duplicate start: investigate-single-is-odd-1797328799 (run ${res.body.runId}) of the same repository is already running`)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('residual with several API copies: a run of another copy hidden from both our looks gives two runs', async () => {
+    temporal.onStart = () => {
+      temporal.runs.push({ id: 'investigate-single-is-odd-1797328799', runId: 'other-copy', type: 'InvestigateSingleRepoWorkflow', status: 'RUNNING', input: { repo_url: 'https://github.com/o/is-odd' }, startTime: '2026-12-15T09:59:59Z', visible: false })
+      temporal.onStart = undefined
+    }
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
     expect(openRuns()).toHaveLength(2)
+  })
+
+  // Re-test M1: list lag inside one process.
+  it.each([2, 10, 40, 1000])('20 starts at once over 5 spellings with list lag %i ms: exactly one open run', async (lag) => {
+    temporal.lagMs = lag
+    const spellings = ['is-odd', 'https://github.com/o/is-odd', 'https://github.com/o/is-odd.git', 'https://www.github.com/o//is-odd/', 'http://GITHUB.com/O/IS-ODD']
+    const answers = await Promise.all(Array.from({ length: 20 }, (_, i) => single({ repo_name: spellings[i % 5] })))
+    expect(answers.filter(a => a.status === 202)).toHaveLength(1)
+    expect(answers.filter(a => a.status === 409)).toHaveLength(19)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it.each([50, 1000])('A, then B after A\'s 202, list lag %i ms: B gets 409', async (lag) => {
+    temporal.lagMs = lag
+    const a = await single({ repo_name: 'is-odd' })
+    expect(a.status).toBe(202)
+    at('2026-12-15T10:00:01Z')
+    const b = await single({ repo_name: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(409)
+    expect(b.body).toMatchObject({ workflowId: a.body.data.workflowId, runId: a.body.data.runId })
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('close, then start again inside the minute (list still lagging): 202', async () => {
+    temporal.lagMs = 60_000
+    const a = await single({ repo_name: 'is-odd' })
+    close(a.body.data.workflowId, 'COMPLETED')
+    at('2026-12-15T10:00:20Z')
+    const b = await single({ repo_name: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('a start that failed is not remembered: the next start goes ahead', async () => {
+    temporal.lagMs = 60_000
+    temporal.onStart = () => { temporal.onStart = undefined; throw new Error('start failed at /app/x.js:1') }
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(500)
+    at('2026-12-15T10:00:02Z')
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+  })
+
+  it('the first look reads at most 20 histories at once', async () => {
+    for (let i = 0; i < 120; i++) external(`investigate-single-other${i}-1`, { repo_name: `other${i}`, repo_url: `https://github.com/o/other${i}` })
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    expect(temporal.historyMaxInFlight).toBeGreaterThan(1)
+    expect(temporal.historyMaxInFlight).toBeLessThanOrEqual(20)
   })
 
   it.each(['COMPLETED', 'FAILED', 'TERMINATED', 'TIMED_OUT', 'CANCELED'])('after the run closed as %s the next start answers 202 with a new id', async (status) => {
@@ -438,6 +515,12 @@ describe('R3-1: one run per repo on /investigate/single', () => {
     expect((await single({ repo_name: 'https://org.visualstudio.com/proj/_git/r' })).status).toBe(409)
   })
 
+  it('Azure DevOps: the old .../DefaultCollection/... form is the same repo', async () => {
+    expect((await single({ repo_name: 'https://dev.azure.com/org/proj/_git/r' })).status).toBe(202)
+    at('2026-12-15T10:00:09Z')
+    expect((await single({ repo_name: 'https://org.visualstudio.com/DefaultCollection/proj/_git/r' })).status).toBe(409)
+  })
+
   it('"?" and "#" do not reach the id', async () => {
     registered['a?b#c'] = 'https://github.com/o/abc'
     const res = await single({ repo_name: 'a?b#c' })
@@ -489,6 +572,190 @@ describe('R3-1: one run per repo on /investigate/single', () => {
   })
 })
 
+describe('slow, hung or down Temporal: 503, nothing started, no hang', () => {
+  const fetchMock = () => vi.mocked(fetch)
+  afterEach(() => { fetchMock().mockImplementation(fakeFetch as any) })
+  it.each([
+    ['refused', () => Promise.reject(Object.assign(new TypeError('fetch failed'), { cause: { code: 'ECONNREFUSED', address: '/app/x' } }))],
+    ['timed out (what AbortSignal.timeout throws)', () => Promise.reject(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))],
+    ['answers 502', async () => ({ ok: false, status: 502, text: async () => 'bad gateway at /temporal/x.go:1', json: async () => ({}) })],
+  ])('the visibility list %s: 503 with a plain message', async (_label, impl) => {
+    fetchMock().mockImplementation(impl as any)
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(503)
+    expect(res.body).toEqual({ error: 'The workflow service (Temporal) did not answer; nothing was started. Try again.', requestId: expect.any(String) })
+    expectNoInternals(res)
+    expect(res.text).not.toMatch(/ECONNREFUSED|\/temporal\/|bad gateway/)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a Temporal HTTP call that never settles (and ignores its signal) answers 503 in bounded time, and frees the repo', async () => {
+    fetchMock().mockImplementation((() => new Promise(() => {})) as any)
+    const t0 = performance.now()
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(503)
+    expect(res.body.error).toBe('The workflow service (Temporal) did not answer; nothing was started. Try again.')
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(temporal.starts).toHaveLength(0)
+    // the lock of the repo is free again: the next start does not wait
+    fetchMock().mockImplementation(fakeFetch as any)
+    const t1 = performance.now()
+    expect((await single({ repo_name: 'is-odd' })).status).toBe(202)
+    expect(performance.now() - t1).toBeLessThan(3000)
+  })
+
+  it('a start Temporal takes in but never answers: 503 that says it may have started; the next start sees it (409)', async () => {
+    temporal.lagMs = 60_000 // the list never shows it in this test
+    temporal.startHang = true
+    const a = await single({ repo_name: 'is-odd' })
+    expect(a.status).toBe(503)
+    expect(a.body.error).toBe('The workflow service (Temporal) did not answer in time; the run may have started. Check the workflow list before you try again.')
+    expectNoInternals(a)
+    at('2026-12-15T10:00:05Z')
+    const b = await single({ repo_name: 'x', repo_url: 'https://github.com/o/is-odd' })
+    expect(b.status).toBe(409)
+    expect(b.body.workflowId).toBe(temporal.runs[0].id)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('Temporal gone after our start (describe fails): 202 naming the run that did start, and the next start sees it (409)', async () => {
+    temporal.lagMs = 60_000
+    temporal.describeFailures = 1
+    const a = await single({ repo_name: 'p', repo_url: 'https://github.com/o/describe-gone' }) // a repo no earlier row remembers
+    expect(a.status).toBe(202)
+    expect(a.body.data.workflowId).toBe(temporal.runs[0].id)
+    expect(temporal.starts).toHaveLength(1)
+    expectNoInternals(a)
+    at('2026-12-15T10:00:05Z')
+    const b = await single({ repo_name: 'https://github.com/o/describe-gone' })
+    expect(b.status).toBe(409)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('the second look (after our start) fails: 202 naming our run, nothing ended, and it is remembered', async () => {
+    temporal.lagMs = 60_000
+    let lists = 0
+    fetchMock().mockImplementation((async (raw: string) => {
+      if (/\/workflows\?/.test(raw) && ++lists > 2) throw new TypeError('fetch failed') // Running + Paused of the first look work
+      return fakeFetch(raw)
+    }) as any)
+    const a = await single({ repo_name: 'p', repo_url: 'https://github.com/o/second-look-gone' })
+    expect(a.status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+    fetchMock().mockImplementation(fakeFetch as any)
+    at('2026-12-15T10:00:05Z')
+    expect((await single({ repo_name: 'https://github.com/o/second-look-gone' })).status).toBe(409)
+  })
+
+  it('a list that ignores `query` (closed runs and other types come back): closed runs do not block a start', async () => {
+    external('investigate-single-is-odd-1700000000', { repo_name: 'is-odd', repo_url: 'https://github.com/o/is-odd' })
+    temporal.runs[0].status = 'COMPLETED'
+    temporal.runs.push({ ...temporal.runs[0], id: 'investigate-daily-1', runId: 'ext-daily', type: 'InvestigateReposWorkflow', status: 'RUNNING' })
+    fetchMock().mockImplementation((async (raw: string) => {
+      if (!/\/workflows\?/.test(raw)) return fakeFetch(raw)
+      const st = (r: Run) => `WORKFLOW_EXECUTION_STATUS_${r.status}`
+      return { ok: true, status: 200, json: async () => ({ executions: temporal.runs.map(r => ({ execution: { workflowId: r.id, runId: r.runId }, type: { name: r.type }, status: st(r), startTime: r.startTime })) }) }
+    }) as any)
+    const res = await single({ repo_name: 'p', repo_url: 'https://github.com/o/ignored-query' })
+    expect(res.status).toBe(202)
+    const again = await single({ repo_name: 'is-odd' })
+    expect(again.status).toBe(202) // its only run is closed
+  })
+
+  it.each([
+    ['UNAVAILABLE (14)', 14, 503],
+    ['INTERNAL (13)', 13, 500],
+  ])('a start that lands but answers %s: no "nothing was started" claim, and the retry gets 409', async (label, code, status) => {
+    temporal.lagMs = 60_000
+    const repo_url = `https://github.com/o/land-then-${code}`
+    temporal.landThenFail = (real) => new real.ServiceError('start failed', { cause: Object.assign(new Error(`${code} ${label}: reset at /app/x.js:1`), { code }) })
+    const a = await single({ repo_name: 'p', repo_url })
+    expect(a.status).toBe(status)
+    expect(a.body.error).not.toMatch(/nothing was started/)
+    expectNoInternals(a)
+    at('2026-12-15T10:00:02Z')
+    const b = await single({ repo_name: 'q', repo_url })
+    expect(b.status).toBe(409)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('a start whose Temporal call fails before anything lands is forgotten: the retry starts (202)', async () => {
+    temporal.onStart = () => { temporal.onStart = undefined; throw Object.assign(new Error('14 UNAVAILABLE'), { code: 14 }) }
+    const repo_url = 'https://github.com/o/never-landed'
+    expect((await single({ repo_name: 'p', repo_url })).status).toBe(503)
+    at('2026-12-15T10:00:02Z')
+    expect((await single({ repo_name: 'q', repo_url })).status).toBe(202)
+    expect(openRuns()).toHaveLength(1)
+  })
+
+  it('the repository table never answers (name lookup): 503 in bounded time, nothing started', async () => {
+    mockSend.mockImplementation(() => new Promise(() => {}))
+    const t0 = performance.now()
+    const res = await single({ repo_name: 'is-odd' })
+    expect(res.status).toBe(503)
+    expect(res.body.error).toBe('The repository table (DynamoDB) did not answer; nothing was started. Try again.')
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('the repository table never answers (an open run without repo_url): a URL start answers 503 in bounded time', async () => {
+    external('investigate-single-other-1700000000', { repo_name: 'other' })
+    mockSend.mockImplementation(() => new Promise(() => {}))
+    const t0 = performance.now()
+    const res = await single({ repo_name: 'p', repo_url: 'https://github.com/o/table-hang' })
+    expect(res.status).toBe(503)
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a token pasted into repo_name is not in the workflow id or any answer', async () => {
+    const tok = 'ghp_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+    const a = await single({ repo_name: `x-${tok}`, repo_url: 'https://github.com/o/tok-name' })
+    expect(a.status).toBe(202)
+    const b = await single({ repo_name: `y-${tok}`, repo_url: 'https://github.com/o/tok-name' })
+    expect(b.status).toBe(409)
+    for (const r of [a, b]) expect(r.text).not.toContain(tok)
+    expect(temporal.starts[0].options.workflowId).not.toContain(tok)
+  })
+
+  it('every Temporal HTTP call carries a timeout signal', async () => {
+    await single({ repo_name: 'is-odd' })
+    for (const call of fetchMock().mock.calls) expect((call[1] as any)?.signal).toBeInstanceOf(AbortSignal)
+  })
+
+  it('a daily list with Temporal down: 503, every entry failed', async () => {
+    fetchMock().mockImplementation((() => Promise.reject(new TypeError('fetch failed'))) as any)
+    const res = await daily({ repos: ['a', 'b'] })
+    expect(res.status).toBe(503)
+    expect(res.body.data.runs.map((r: any) => r.status)).toEqual(['failed', 'failed'])
+  })
+
+  it('the batch with Temporal down: 503', async () => {
+    fetchMock().mockImplementation((() => Promise.reject(new TypeError('fetch failed'))) as any)
+    expect((await daily()).status).toBe(503)
+  })
+
+  it('a start of a key waits at most 30 s for an earlier one, then 503 (StartBusy)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    let free!: () => void
+    const held = withKeyLock('k-test', () => new Promise<void>(r => { free = r }))
+    const waiting = withKeyLock('k-test', async () => 'ran')
+    const check = expect(waiting).rejects.toBeInstanceOf(StartBusy)
+    await vi.advanceTimersByTimeAsync(30_001)
+    await check
+    expect(new StartBusy().status).toBe(503)
+    // a third start still waits for the first, not for the one that gave up
+    let thirdRan = false
+    const third = withKeyLock('k-test', async () => { thirdRan = true })
+    await vi.advanceTimersByTimeAsync(10)
+    expect(thirdRan).toBe(false)
+    free()
+    await held
+    await third
+    expect(thirdRan).toBe(true)
+  })
+})
+
 describe('R3-1: one batch loop on /investigate/daily', () => {
   it('a second batch start 29 s later answers 409 naming the open loop', async () => {
     const first = await daily()
@@ -502,15 +769,26 @@ describe('R3-1: one batch loop on /investigate/daily', () => {
     expect(openRuns('InvestigateReposWorkflow')).toHaveLength(1)
   })
 
-  it('a batch start whose first look missed an open loop ends itself on the second look', async () => {
-    temporal.blindLists = 2 // the first loop's own two looks see nothing
+  it('a second batch start in this process with the list lagging: 409 from the remembered loop', async () => {
+    temporal.lagMs = 60_000
     const first = await daily()
     expect(first.status).toBe(202)
     at('2026-12-15T10:00:01Z')
-    temporal.blindLists = 1 // the second start's first look misses the first loop (visibility lag)
     const second = await daily()
     expect(second.status).toBe(409)
     expect(second.body).toMatchObject({ workflowId: first.body.data.workflowId, runId: first.body.data.runId })
+    expect(temporal.starts).toHaveLength(1)
+  })
+
+  it('a batch loop another copy started, missed by our first look: ours ends itself on the second look', async () => {
+    temporal.blindLists = 1
+    temporal.onStart = () => {
+      temporal.runs.push({ id: 'investigate-daily-1797328799000', runId: 'other-loop', type: 'InvestigateReposWorkflow', status: 'RUNNING', input: {}, startTime: '2026-12-15T09:59:59Z', visible: true })
+      temporal.onStart = undefined
+    }
+    const res = await daily()
+    expect(res.status).toBe(409)
+    expect(res.body).toMatchObject({ workflowId: 'investigate-daily-1797328799000', runId: 'other-loop' })
     expect(temporal.runs.filter(r => r.type === 'InvestigateReposWorkflow').map(r => r.status)).toEqual(['RUNNING', 'TERMINATED'])
   })
 
