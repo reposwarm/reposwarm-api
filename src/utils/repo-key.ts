@@ -262,17 +262,23 @@ export function sourceLabel(url: unknown, given?: unknown): string {
 
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
 const NO_HOST_TEXT = /[\u0000-\u0020\u007f\\]/
+// [user@]host:path, the CLI's scpURL pattern (reposwarm-cli repos.go): the
+// user is optional, and a ':' before any '@' ends the host (u:pw@h:p is host
+// u), as git reads it. The label only; docKey keeps SCP (a user is needed).
+const LABEL_SCP = /^(?:[^@/:]+@)?([^@/:[\]]+):./
 
 function knownHostLabel(url: string): string | undefined {
   if (/^codecommit:/i.test(url)) return 'CodeCommit' // git-remote-codecommit (codecommit::region://repo)
-  // The host as git reads it: scp form, or scheme:// text with no '\' (the
-  // URL parser reads '\' as '/', curl does not).
-  const scp = SCHEME_URL.test(url) ? null : SCP.exec(url)
-  let host = scp ? scp[1] : ''
-  if (!scp) {
-    // The URL parser drops tabs and newlines and decodes '%' in a host; curl
-    // refuses control characters and does not decode a host. So text with
-    // either (or a '\\') is read for no host.
+  // Text with no '://' is read as the CLI reads it: the scp form, else no host.
+  let host: string
+  if (!url.includes('://')) {
+    const scp = LABEL_SCP.exec(url)
+    if (!scp) return undefined
+    host = scp[1]
+  } else {
+    // scheme://host only. The URL parser drops tabs and newlines, reads '\\'
+    // as '/' and decodes '%' in a host; curl refuses control characters and
+    // does neither. So text with any of them is read for no host.
     if (!SCHEME_URL.test(url) || NO_HOST_TEXT.test(url) || url.replace(SCHEME_URL, '').split(/[/?#]/)[0].includes('%')) return undefined
     try { host = new URL(url).hostname } catch { return undefined }
   }

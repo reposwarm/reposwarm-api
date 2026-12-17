@@ -24,10 +24,14 @@ function shown<T extends Record<string, any>>(repo: T): T {
     ...(typeof repo.url === 'string' ? { url: withoutUserinfo(repo.url), source: sourceLabel(repo.url, repo.source) } : {}),
   }
 }
-/** `body`, plus the new URL's own source label when it changes the URL and sends no source. */
-function newUrlLabel(repo: Repository, body: Record<string, any>): Record<string, any> {
-  if (!body || body.url === undefined || body.url === repo.url || body.source !== undefined) return body
-  return { ...body, source: sourceLabel(body.url) }
+/**
+ * `body` with the source label PUT/PATCH store, through the one rule
+ * (sourceLabel): when it sends a source, or a new URL (then the new host's
+ * label, not the old one's).
+ */
+function withLabel(repo: Repository, body: Record<string, any>): Record<string, any> {
+  if (!body || (body.source === undefined && (body.url === undefined || body.url === repo.url))) return body
+  return { ...body, source: sourceLabel(body.url !== undefined ? body.url : repo.url, body.source) }
 }
 // A name is shown in lists, the wiki and logs: it must not hold a credential.
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
@@ -85,8 +89,7 @@ router.put('/repos/:name', async (req, res) => {
     const ruleError = nameRuleError(req.params.name, req.body.url)
     if (ruleError) { res.status(400).json({ error: ruleError }); return }
   }
-  // A new URL with no source sent: the label of the new URL's host, not the old one's.
-  const updates = newUrlLabel(repo, req.body)
+  const updates = withLabel(repo, req.body)
   await dynamodb.updateRepo(req.params.name, updates)
   res.json({ data: shown({ ...repo, ...updates }) })
 })
@@ -95,7 +98,7 @@ router.patch('/repos/:name', async (req, res) => {
   const { name } = req.params
   const existing = await dynamodb.getRepo(name)
   if (!existing) return res.status(404).json({ error: `Repo '${withoutUserinfo(name)}' not found` })
-  const updated = { ...existing, ...newUrlLabel(existing, req.body) }
+  const updated = { ...existing, ...withLabel(existing, req.body) }
   // The rule applies when the name or the URL changes (see PUT).
   if (updated.name !== existing.name || updated.url !== existing.url) {
     const ruleError = typeof updated.name !== 'string' ? 'name must be a string'

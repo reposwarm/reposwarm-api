@@ -136,6 +136,14 @@ const LABELS: [string, string][] = [
   ['https://dev.azure.com/o/p/_git/r', 'AzureDevOps'], ['https://o.visualstudio.com/p/_git/r', 'AzureDevOps'], ['git@ssh.dev.azure.com:v3/o/p/r', 'AzureDevOps'],
   ['https://git-codecommit.us-east-1.amazonaws.com/v1/repos/r', 'CodeCommit'], ['codecommit::us-east-1://r', 'CodeCommit'],
   ['https://git-codecommit-fips.us-gov-west-1.amazonaws.com/v1/repos/r', 'CodeCommit'],
+  ['https://xgit-codecommit.us-east-1.amazonaws.com/v1/repos/r', 'Git'], ['https://evil.git-codecommit.us-east-1.amazonaws.com/v1/repos/r', 'Git'],
+  // scp with no user (host:path): git connects to that host, and the CLI labels it by it
+  ['github.com:o/r', 'GitHub'], ['GitHub.com:o/r.git', 'GitHub'], ['gitlab.com:g/r', 'GitLab'], ['bitbucket.org:w/r', 'Bitbucket'],
+  ['ssh.dev.azure.com:v3/o/p/r', 'AzureDevOps'], ['git-codecommit.us-east-1.amazonaws.com:v1/repos/r', 'CodeCommit'], ['gitsrv.local:c-late.git', 'Git'],
+  ['github.com:', 'Git'], ['[::1]:o/r', 'Git'],
+  [' https://github.com/o/r', 'Git'], ['\thttps://github.com/o/r', 'Git'],
+  // '://' not right after a scheme: no host (git refuses each: "protocol '...' is not supported")
+  ['git@github.com:x://y', 'Git'], ['u@github.com:x://y', 'Git'], ['https:github.com/o://r', 'Git'],
   // Any other host is not GitHub.
   ['http://gitsrv.reposwarm.local/c-late.git', 'Git'], ['https://gitsrv.reposwarm.local:8443/c-late.git', 'Git'],
   ['git@gitsrv.reposwarm.local:c-late.git', 'Git'], ['http://10.0.1.253:8000/x.git', 'Git'], ['https://github.corp.example/o/r', 'Git'],
@@ -200,6 +208,17 @@ describe('R8-4: a row\'s source label says what its host is', () => {
     expect(res.body.data.source).toBe('Git')
     expect(table.find(r => r.repository_name === 'a')?.source).toBe('Git')
     expect((await request.get('/v1/repos/a').set(AUTH)).body.data.source).toBe('Git')
+  })
+
+  it.each([
+    [{ url: 'https://gitlab.com/g/p', source: 'GitHub' }, 'GitLab'], [{ source: 'Mine' }, 'GitHub'], [{ source: 'GitHub' }, 'GitHub'],
+    [{ url: 'https://gitlab.corp/g/p', source: 'GitLab' }, 'GitLab'], [{ url: 'https://gitlab.corp/g/p', source: 'GitHub' }, 'Git'], [{ url: 'https://gitlab.corp/g/p' }, 'Git'],
+  ])('PUT %j on a github.com row stores the label it answers (%s)', async (body, label) => {
+    row('a', 'https://github.com/o/a', { source: 'GitHub' })
+    const res = await request.put('/v1/repos/a').set(AUTH).send(body)
+    expect(res.status).toBe(200)
+    expect(res.body.data.source).toBe(label)
+    expect(table.find(r => r.repository_name === 'a')?.source).toBe(label)
   })
 
   it.each(['put', 'patch'] as const)('%s that keeps the URL keeps the label; a sent label is used as POST uses it', async (verb) => {
