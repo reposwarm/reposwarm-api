@@ -186,7 +186,7 @@ What it can act on, when on:
 ## Auth
 
 Send `Authorization: Bearer <token>` with either:
-- A valid Cognito JWT (from `us-east-1_XgaUUc0TG`)
+- A valid Cognito JWT (from the user pool named in `COGNITO_USER_POOL_ID`)
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 
 - The bearer token is compared as two SHA-256 digests with `crypto.timingSafeEqual`, so the compare takes the same time for any wrong token. With `API_BEARER_TOKEN` empty or unset, no bearer value matches it.
@@ -239,9 +239,10 @@ Or build locally:
 
 ```bash
 docker build -t reposwarm-api .
-docker run -p 4000:4000 \
+docker run -p 3000:3000 \
   -e API_BEARER_TOKEN=your-token \
-  -e TEMPORAL_ADDRESS=temporal:7233 \
+  -e TEMPORAL_SERVER_URL=temporal:7233 \
+  -e TEMPORAL_HTTP_URL=http://temporal-ui:8080 \
   ghcr.io/reposwarm/api:latest
 ```
 

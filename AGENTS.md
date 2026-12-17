@@ -86,7 +86,7 @@ Extract token from "Authorization: Bearer <token>"
 - `GET /repos/:name` — Get single repo (DynamoDB GetItem)
 - `PUT /repos/:name` — Update repo fields
 - `DELETE /repos/:name` — Delete repo
-- `POST /repos/discover` — Auto-discover CodeCommit repos using `BatchGetRepositories` (batches of 25)
+- `POST /repos/discover` — Auto-discover repos from one source. Body `{ source?, org?, group?, workspace? }`; `source` is `github`, `gitlab`, `azure` (or `azuredevops`), `bitbucket` or `codecommit`. Without `source` it is the first of `GITHUB_TOKEN`, `GITLAB_TOKEN`, `AZURE_DEVOPS_PAT`, `BITBUCKET_APP_PASSWORD` that is set, else CodeCommit (`BatchGetRepositories`, batches of 25)
 
 ### Workflows
 - `GET /workflows?limit=50` — List from Temporal UI HTTP API (port 8233): `GET /api/v1/namespaces/default/workflows`
