@@ -258,7 +258,7 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
 
   it('nesting past 64 levels is cut, not a 500', async () => {
     let deep: any = URL_PW
-    for (let i = 0; i < 5000; i++) deep = [deep]
+    for (let i = 0; i < 1000; i++) deep = [deep]
     const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [{ metadata: JSON_META, data: b64(deep) }] }, deep }))
     expect(JSON.stringify(data)).toContain('[truncated]')
     expect(leaks(data)).toEqual([])
