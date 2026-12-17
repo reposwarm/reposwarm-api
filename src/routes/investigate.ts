@@ -468,22 +468,25 @@ const idSafe = (s: string) => s.replace(/[/\\%?#\u0000-\u001f\u007f]/g, '_')
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
   const repo = repoName.trim()
   let url = repoUrl
+  // Where the URL came from, as error texts name it: the field the caller sent, or the row.
+  let urlFrom = 'repo_url'
   if (!url) {
     // If repo_name looks like a URL, use it directly
     if (repo.startsWith('http://') || repo.startsWith('https://') || repo.startsWith('git@')) {
       url = repo
+      urlFrom = 'repo_name'
     } else {
       const found = await tableGetRepo(repo)
-      if (found) url = found.url
+      if (found) { url = found.url; urlFrom = `the URL registered for '${shown(repo)}'` }
     }
   }
   // The worker refuses an empty or non-http(s) URL.
   if (!url) return { repo: shown(repo), status: 'rejected', error: `repo_url is required: no repo named '${shown(repo)}' is registered` }
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
-    return { repo: shown(repo), status: 'rejected', error: 'repo_url must start with http:// or https://' }
+    return { repo: shown(repo), status: 'rejected', error: `${urlFrom} must start with http:// or https://` }
   }
   if (Buffer.byteLength(url, 'utf8') > MAX_REPO_URL_BYTES || Buffer.byteLength(repoKey(url), 'utf8') > MAX_REPO_URL_BYTES) {
-    return { repo: shown(repo), status: 'rejected', error: `repo_url must be at most ${MAX_REPO_URL_BYTES} bytes` }
+    return { repo: shown(repo), status: 'rejected', error: `${urlFrom} must be at most ${MAX_REPO_URL_BYTES} bytes` }
   }
 
   // After decoding, a name (or a URL name's path) the worker, the wiki and
@@ -503,7 +506,7 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   if (nameKey(repo) !== undefined) {
     // A URL with no host the API can read has no '~' doc name a row could
     // not also take as a plain name: such a URL runs by a plain name only.
-    if (isRawKey(docKey(url))) return { repo: shown(repo), status: 'rejected', error: 'repo_url has no host the API can read (e.g. a port out of range); start it by a plain repo name' }
+    if (isRawKey(docKey(url))) return { repo: shown(repo), status: 'rejected', error: `${urlFrom} has no host the API can read (e.g. a port out of range); start it by a plain repo name` }
     docName = docRepoName(url)
     // A repo registered under that very name (another URL) owns those docs.
     const owner = await tableGetRepo(docName)

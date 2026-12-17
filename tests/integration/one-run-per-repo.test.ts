@@ -1407,7 +1407,7 @@ describe('API-11 round 3, N1: one odd start never turns the shared lease off', (
     const res = await daily({ repos: ['huge', 'a'] })
     expect(res.status).toBe(202)
     expect(res.body.data.runs.map((r: any) => [r.repo, r.status])).toEqual([['huge', 'rejected'], ['a', 'started']])
-    expect(res.body.data.runs[0].error).toBe('repo_url must be at most 1000 bytes')
+    expect(res.body.data.runs[0].error).toBe("the URL registered for 'huge' must be at most 1000 bytes")
     expect((await request.get('/v1/health')).body.data.dynamodb.startLease).toEqual({ usable: true })
   })
 
@@ -1840,5 +1840,36 @@ describe('API-12 round 4: one rule for key-shaped names at start (single and dai
     const bad = res.body.data.runs.find((r: any) => r.repo === 'github.com~victim~x')
     expect(bad).toMatchObject({ status: 'rejected', error: expect.stringMatching(/must name the same repository/) })
     expect(temporal.starts.map(s => s.options.args[0].repo_name)).toEqual(['is-odd'])
+  })
+})
+
+describe('ssh URL names and error texts that name the field sent (AWS e2e run 11)', () => {
+  it('an ssh URL name of another repository than repo_url: 400, nothing started', async () => {
+    for (const name of ['ssh://git@github.com/victim/x', 'SSH://github.com/victim/x.git', 'git+ssh://git@github.com/victim/x', 'ssh+git://github.com/victim/x'])
+      expect((await single({ repo_name: name, repo_url: 'https://github.com/evil/y' })).body.error).toMatch(/must name the same repository as its URL/)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('an ssh URL name of the repo_url repository: started, docs under that key (not the name as typed)', async () => {
+    expect((await single({ repo_name: 'ssh://git@github.com:22/O/X.git', repo_url: 'https://github.com/o/x' })).status).toBe(202)
+    expect(temporal.starts.at(-1).options.args[0].repo_name).toBe('github.com~o~x')
+  })
+
+  it('a URL-shaped repo_name with no host: the 400 names repo_name; with repo_url sent, repo_url', async () => {
+    const byName = await single({ repo_name: 'https://h.example:99999/r' })
+    expect(byName.status).toBe(400)
+    expect(byName.body.error).toBe('repo_name has no host the API can read (e.g. a port out of range); start it by a plain repo name')
+    const byUrl = await single({ repo_name: 'https://h.example:99999/r', repo_url: 'https://h.example:99999/r' })
+    expect(byUrl.body.error).toMatch(/^repo_url has no host/)
+    expect(temporal.starts).toHaveLength(0)
+  })
+
+  it('a non-http URL: the 400 names the field it came from (repo_name, repo_url, or the registered row)', async () => {
+    expect((await single({ repo_name: 'git@github.com:o/r.git' })).body.error).toBe('repo_name must start with http:// or https://')
+    expect((await single({ repo_name: 'r', repo_url: 'git@github.com:o/r.git' })).body.error).toBe('repo_url must start with http:// or https://')
+    registered['scp-row'] = 'git@github.com:o/r.git'
+    expect((await single({ repo_name: 'scp-row' })).body.error).toBe("the URL registered for 'scp-row' must start with http:// or https://")
+    expect((await single({ repo_name: `https://github.com/o/${'€'.repeat(400)}` })).body.error).toBe('repo_name must be at most 1000 bytes')
+    expect(temporal.starts).toHaveLength(0)
   })
 })

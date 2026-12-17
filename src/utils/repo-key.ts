@@ -97,6 +97,30 @@ const RAW_KEY = 'raw '
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
 const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
 
+/**
+ * docKey for a name (nameKey) and for the URL a key-shaped name goes with
+ * (nameRuleError). The same as docKey, except for ssh-family text git does
+ * not read the way the URL parser does: git sends an ssh:// path to the
+ * server %-decoded but otherwise as typed, so a raw '?' or '#', a space or a
+ * control character (the parser drops or strips them), a '.' or '..' part
+ * after %-decoding (the parser resolves it), or no host: such text gets the
+ * raw-text key, so a name never joins another path through it.
+ * Rows keep docKey for their own URL, so rows stored with such a URL open
+ * the docs they opened before.
+ * shortcut: such a row URL still shares the key of the path the parser reads; a stricter row key would take its old docs away.
+ */
+function nameDocKey(text: string): string {
+  if (!SSH_URL.test(text)) return docKey(text)
+  const rest = text.replace(SCHEME_URL, '')
+  const slash = rest.indexOf('/')
+  const authority = slash < 0 ? rest : rest.slice(0, slash)
+  const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '')
+  if (SSH_LITERAL.test(rest) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
+  return docKey(text)
+}
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const SSH_LITERAL = /[?#\u0000-\u0020\u007f]/
+
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no
 // scheme, so a scheme-free rule is the only one both sides can share.
 const DEFAULT_PORTS = new Set(['', '22', '80', '443'])
@@ -118,7 +142,7 @@ export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
 // ─── The one rule for names that stand for a repository ────────────────
 //
-// A name is key-shaped when it is a URL (http(s)://), an scp-style URL
+// A name is key-shaped when it is a URL (http(s)://, ssh://), an scp-style URL
 // (git@host:path), or a '~' name whose first part looks like a host (holds a
 // dot, is an IP, or has a port): github.com~o~r, 10.0.1.253~c-late. A
 // key-shaped name stands for the repo key it normalizes to (nameKey), the
@@ -131,9 +155,20 @@ export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
 const HOST_LIKE = /\.|^\[[0-9a-f:.]+\]$|:\d+$/i
 
+// ssh URLs as git writes them (ssh://, git+ssh://, ssh+git://, any case).
+const SSH_URL = /^(ssh|git\+ssh|ssh\+git):\/\//i
+
+/**
+ * True for a name that is key-shaped now but was a plain name until ssh URL
+ * names became key-shaped: docs and rows saved under such a name were never
+ * checked against a URL, so the wiki keeps them under the name itself and
+ * never folds them into its key's repo (shownNames).
+ */
+export const uncheckedKeyName = (name: string) => SSH_URL.test(name)
+
 /** The repo key a key-shaped name stands for, or undefined for a plain name. */
 export function nameKey(name: string): string | undefined {
-  if (/^https?:\/\//i.test(name)) return docKey(name)
+  if (/^https?:\/\//i.test(name) || SSH_URL.test(name)) return nameDocKey(name)
   // An scp-shaped name is key-shaped only with the git user (a@b:c stays plain).
   if (SCP.test(name) && name.toLowerCase().startsWith('git@')) return docKey(name)
   if (name.includes('~') && !name.includes('/')) {
@@ -160,7 +195,7 @@ export function nameRuleError(name: string, url: unknown): string | undefined {
   const key = nameKey(name)
   if (key === undefined) return undefined
   if (typeof url !== 'string' || !url) return 'a repo name shaped like a URL or a repo key (host~owner~repo) needs a URL'
-  return docKey(url) === key ? undefined : 'a repo name shaped like a URL or a repo key (host~owner~repo) must name the same repository as its URL'
+  return nameDocKey(url) === key ? undefined : 'a repo name shaped like a URL or a repo key (host~owner~repo) must name the same repository as its URL'
 }
 
 function safeDecode(s: string): string {
