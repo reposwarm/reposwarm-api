@@ -28,7 +28,7 @@ npm start       # Production
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo. `GET` carries `hasDocs` with the same value as that row in `GET /repos` (left out when the doc scan fails) |
 | PATCH | `/repos/:name` | Yes | Change only the fields sent; the others stay |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
-| GET | `/workflows` | Yes | List workflows |
+| GET | `/workflows` | Yes | List workflows. Paging: when there are more rows the answer has `nextPageToken`; send it back unchanged as `nextPageToken` or `pageToken` (both at once is `400`; a token that is not valid is `400`) |
 | GET | `/workflows/status` | Yes | Workflow detail with the id in the query: `?id=<workflow id>` (needed, else `400`), `runId?` |
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
