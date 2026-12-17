@@ -126,6 +126,15 @@ describe('scrub(): must scrub', () => {
     expect(out).toBe('saw [redacted] [redacted] [redacted]')
   })
 
+  // PAIR_HINT skips the pair scan when no separator could start a match: the
+  // longest separator tail (8 blanks, 8 backslashes, a quote) must still be scrubbed.
+  it.each([
+    ['longest separator tail', 'token:' + ' '.repeat(8) + '\\'.repeat(8) + '"abcd1234'],
+    ['tab then =', 'api_key=\tabcd1234'],
+  ])('a pair with the %s', (_name, text) => {
+    expect(scrub(text)).toMatch(/\[redacted\]$/)
+  })
+
   it('a token cut in half by the length limit leaves none of its body', () => {
     const token = 'ghp_FAKEFAKEFAKEFAKE1234'
     const text = 'x'.repeat(MAX_SCRUB_CHARS - 7) + ' ' + token + ' tail'

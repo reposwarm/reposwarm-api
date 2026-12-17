@@ -1,4 +1,5 @@
 import type { Request } from 'express'
+import { isUtf8 } from 'node:buffer'
 
 const REDACTED = '[redacted]'
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
@@ -61,6 +62,10 @@ function secretName(name: string): boolean {
 // Only the first 4 value chars are matched; a secret value is extended to the end
 // of its run by hand, so a skipped value is never scanned twice.
 const PAIR = /([\w-]{1,64})(\\{0,8}["']?[ \t]{0,8}[:=][ \t]{0,8}\\{0,8}["']?)[^\s"'\\,;&}]{4}/g
+// Text with no match of this has no PAIR match: every PAIR match holds `[:=]`, then at most
+// 17 chars of [ \t\\"'], then 4 value chars. A quick test, so long runs with no
+// separator (base64) skip the PAIR scan, whose start positions each try 64 name chars.
+const PAIR_HINT = /[:=][ \t\\"']{0,17}[^\s"'\\,;&}]{4}/
 // What ends a token-like run, for the cut below.
 const RUN_END = /[\s"'\\,;&}]/
 
@@ -71,6 +76,7 @@ const RUN_END = /[\s"'\\,;&}]/
  * Linear: each start position costs at most the 64-char name plus the separator.
  */
 function scrubPairs(text: string): string {
+  if (!PAIR_HINT.test(text)) return text
   let out = ''
   let last = 0
   PAIR.lastIndex = 0
@@ -189,4 +195,120 @@ function walk(err: unknown, ctx: { secrets: string[]; left: number; chars: numbe
   if (entries.length > MAX_WIDTH) out.truncated = `${entries.length - MAX_WIDTH} more keys`
   if (err instanceof Error && err.cause !== undefined) out.cause = walk(err.cause, ctx, depth + 1)
   return out
+}
+
+// === Answers that carry Temporal payloads ===
+
+// Base64 as Temporal's HTTP API (protojson) sends bytes, or URL-safe; padding optional.
+const BASE64 = /^(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}$/
+// Levels of objects, arrays and decoded payloads kept in one answer; deeper is '[truncated]'.
+// Base64 inside base64 is decoded at every level: each level is 3/4 the size
+// of the one above, so all levels together cost at most 4x the outer string.
+const MAX_ANSWER_DEPTH = 64
+// Strings (decoded ones too) and characters one answer scrubs; past either, a string is
+// '[truncated]', so no answer can make the scrub slow.
+const MAX_ANSWER_STRINGS = 200_000
+const MAX_ANSWER_CHARS = 32 * 1024 * 1024
+
+interface AnswerCtx { clean: (s: string) => string; window: number; changed: boolean; left: { strings: number; chars: number } }
+
+/**
+ * A copy of `value` (a JSON answer built from Temporal data) with the scrub()
+ * rule applied to every string and key, also inside payloads: a base64 string
+ * at any depth (a payload's `data`, metadata, memo, header, search attribute,
+ * failure details) is decoded, the decoded text (or each string and key of it,
+ * when it is JSON) gets the same rule, and a payload that changed is encoded
+ * again in its own alphabet, so readers that decode it still can. A scalar
+ * under a secret-named key (`token`, `password`, ...) is '[redacted]', as
+ * scrub() hides `"token": "x"` in plain text. A string longer than
+ * MAX_SCRUB_CHARS comes back whole when nothing in it is hidden, else cut (cleanAll).
+ * Values nested deeper than MAX_ANSWER_DEPTH, and strings past MAX_ANSWER_STRINGS or
+ * MAX_ANSWER_CHARS, are '[truncated]'.
+ */
+export function scrubAnswer<T>(value: T, req?: Request): T {
+  const secrets = secretsFor(req)
+  // One answer repeats the same short strings (keys, types, metadata): each is cleaned once.
+  const seen = new Map<string, string>()
+  const clean = (t: string) => {
+    const hit = seen.get(t)
+    if (hit !== undefined) return hit
+    const out = scrubDecoded(t, s => scrubWith(s, secrets))
+    if (t.length <= 256 && seen.size < 10_000) seen.set(t, out)
+    return out
+  }
+  const window = MAX_SCRUB_CHARS - Math.max(MAX_SCRUB_CHARS / 2, secrets[0]?.length ?? 0)
+  const left = { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS }
+  return answerValue(value, { clean, window: Math.max(window, 1024), changed: false, left }, 0) as T
+}
+
+function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
+  if (typeof value === 'string') return answerString(value, ctx, depth)
+  if (value === null || typeof value !== 'object') return value
+  if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
+  if (Array.isArray(value)) return value.map(v => answerValue(v, ctx, depth + 1))
+  const out: Record<string, unknown> = {}
+  for (const [key, v] of Object.entries(value)) {
+    const name = answerString(key, ctx, depth)
+    if (secretName(key) && (typeof v === 'number' || (typeof v === 'string' && v !== ''))) {
+      out[name] = REDACTED
+      ctx.changed = true
+    } else {
+      out[name] = answerValue(v, ctx, depth + 1)
+    }
+  }
+  return out
+}
+
+/**
+ * The rule, for a string of any length: scrub() cuts text at MAX_SCRUB_CHARS, so a longer
+ * string is checked in windows of that size, each overlapping the next by half (or by
+ * the longest secret value). A long string with nothing to hide comes back whole; one
+ * with something comes back as scrub() gives it (masked, and cut).
+ */
+function cleanAll(s: string, ctx: AnswerCtx): string {
+  if (s.length <= MAX_SCRUB_CHARS) return ctx.clean(s)
+  for (let i = 0; i < s.length; i += ctx.window) {
+    const part = s.slice(i, i + MAX_SCRUB_CHARS)
+    if (ctx.clean(part) !== part) return ctx.clean(s)
+  }
+  return s
+}
+
+function answerString(s: string, ctx: AnswerCtx, depth: number): string {
+  if (--ctx.left.strings < 0 || (ctx.left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
+  const plain = cleanAll(s, ctx)
+  if (s.length < 4 || s.length % 4 === 1 || !BASE64.test(s)) {
+    if (plain !== s) ctx.changed = true
+    return plain
+  }
+  // Base64-shaped: the string as text and the bytes it encodes both get the rule.
+  const hit = plain !== s
+  const urlSafe = /[-_]/.test(s)
+  const bytes = Buffer.from(s, urlSafe ? 'base64url' : 'base64')
+  const utf8 = isUtf8(bytes)
+  const text = bytes.toString(utf8 ? 'utf8' : 'latin1')
+  const inner: AnswerCtx = { ...ctx, changed: false }
+  const masked = answerText(text, inner, depth + 1)
+  if (!hit && !inner.changed) return s
+  ctx.changed = true
+  // A secret in the text and one in the bytes: neither form is safe to send.
+  if (hit && inner.changed) return REDACTED
+  if (hit) return plain
+  let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
+  if (urlSafe) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
+  if (!s.endsWith('=')) encoded = encoded.replace(/=+$/, '')
+  return encoded
+}
+
+/** Decoded payload text: JSON gets the rule per string and key (and stays JSON), other text as a whole. */
+function answerText(text: string, ctx: AnswerCtx, depth: number): string {
+  if (/^\s*[[{"]/.test(text)) {
+    let parsed: unknown, ok = true
+    try { parsed = JSON.parse(text) } catch { ok = false }
+    if (ok) {
+      const out = answerValue(parsed, ctx, depth)
+      return ctx.changed ? JSON.stringify(out) : text
+    }
+  }
+  return answerString(text, ctx, depth)
 }

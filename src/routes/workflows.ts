@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import * as temporal from '../services/temporal.js'
+import { scrubAnswer } from '../middleware/scrub.js'
 
 const router = Router()
 
@@ -20,7 +21,8 @@ router.get('/workflows', async (req, res) => {
     res.status(400).json({ error: 'nextPageToken is not valid: pass back the nextPageToken of an earlier answer, unchanged' }); return
   }
   const result = await temporal.listWorkflows(limit, enrichFailed, token)
-  res.json({ data: result })
+  // nextPageToken is Temporal's own cursor (no run data), sent back unchanged.
+  res.json({ data: { ...result, executions: scrubAnswer(result.executions, req) } })
 })
 
 router.get('/workflows/status', async (req, res) => {
@@ -29,20 +31,21 @@ router.get('/workflows/status', async (req, res) => {
   const runId = req.query.runId as string | undefined
   const workflow = await temporal.getWorkflow(id, runId)
   if (!workflow) { res.status(404).json({ error: 'Workflow not found' }); return }
-  res.json({ data: workflow })
+  res.json({ data: scrubAnswer(workflow, req) })
 })
 
 router.get('/workflows/:id', async (req, res) => {
   const runId = req.query.runId as string | undefined
   const workflow = await temporal.getWorkflow(req.params.id, runId)
   if (!workflow) { res.status(404).json({ error: 'Workflow not found' }); return }
-  res.json({ data: workflow })
+  res.json({ data: scrubAnswer(workflow, req) })
 })
 
 router.get('/workflows/:id/history', async (req, res) => {
   const runId = req.query.runId as string | undefined
   const history = await temporal.getWorkflowHistory(req.params.id, runId)
-  res.json({ data: history })
+  // Temporal payloads hold the run's input (a repo URL with its password): masked here.
+  res.json({ data: scrubAnswer(history, req) })
 })
 
 router.post('/workflows/:id/terminate', async (req, res) => {
