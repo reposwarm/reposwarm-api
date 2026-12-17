@@ -539,11 +539,16 @@ describe('round 3: write key and read key agree for every scheme and port', () =
     'http://git.corp:443/team/app', 'https://git.corp:80/team/app', 'http://git.corp:8080/team/app', 'https://git.corp:8443/Team/App',
     'http://git.corp/team/app', 'https://git.corp:443/team/app', 'http://git.corp:80/team/app',
     'ssh://git@git.corp/team/app', 'ssh://git@git.corp:22/team/app', 'ssh://git@git.corp:2222/team/app', 'ssh://git@git.corp:443/team/app',
-    'ssh://git@bücher.example:2222/t/a', 'https://bücher.example/t/a', 'https://[::1]:8443/t/a', 'http://localhost:3000/o/r',
+    'ssh://git@xn--bcher-kva.example:2222/t/a', 'https://bücher.example/t/a', 'https://[::1]:8443/t/a', 'http://localhost:3000/o/r',
   ]
   it.each(ROUND_TRIP)('%s: nameKey(docRepoName) is its docKey, and the name rule takes the pair', (url) => {
     expect(nameKey(docRepoName(url))).toBe(docKey(url))
     expect(nameRuleError(docRepoName(url), url)).toBeUndefined()
+  })
+
+  it('an ssh URL with a non-ASCII host (git sends it as typed, not as punycode): the "~" name of its punycode key is refused', () => {
+    const url = 'ssh://git@bücher.example:2222/t/a'
+    expect(nameRuleError(docRepoName(url), url)).toMatch(/must name the same repository/)
   })
 
   it.each([['http://h:443/t/a', 'h/t/a'], ['https://h:80/t/a', 'h/t/a'], ['ssh://h:22/t/a', 'h/t/a'], ['http://h:8080/t/a', 'h:8080/t/a'], ['ssh://h:2222/t/a', 'h:2222/t/a']])('docKey(%s) is %s', (url, key) => {

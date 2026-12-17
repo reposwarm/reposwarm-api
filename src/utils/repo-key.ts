@@ -104,9 +104,9 @@ const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
  * (user, host and port too) before it splits it, then sends the path as
  * typed: ssh://github.com%2F@evil.com/o/r is host github.com, path
  * /@evil.com/o/r, and h%3A2222 is port 2222, while the parser drops that
- * userinfo and keeps that host. So ssh-family text with a '%' or '\\' in
- * the user or host part, a raw '?' or '#', a space or a control character
- * (the parser drops or strips them), a '.' or '..' path part after
+ * userinfo and keeps that host. So ssh-family text with a '%', '\\' or a
+ * non-ASCII character in the user or host part, a raw '?' or '#', a space
+ * or a control character (the parser drops or strips them), a '.' or '..' path part after
  * %-decoding (the parser resolves it), or no host gets the raw-text key:
  * such a name meets only the same text.
  * Rows keep docKey for their own URL, so rows stored with such a URL open
@@ -119,11 +119,15 @@ function nameDocKey(text: string): string {
   const slash = rest.indexOf('/')
   const authority = slash < 0 ? rest : rest.slice(0, slash)
   const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '')
-  if (SSH_LITERAL.test(rest) || /[%\\]/.test(authority) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
+  if (SSH_LITERAL.test(rest) || SSH_AUTHORITY_LITERAL.test(authority) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
   return docKey(text)
 }
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
 const SSH_LITERAL = /[?#\u0000-\u0020\u007f]/
+// In the user or host part: a '%' or '\\' (git decodes or keeps them), or any
+// non-ASCII character (git sends the host as typed; the parser maps it to
+// ASCII, so ssh://ｇｉｔｈｕｂ.com would read as github.com).
+const SSH_AUTHORITY_LITERAL = /[%\\\u0080-\u{10ffff}]/u
 
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no
 // scheme, so a scheme-free rule is the only one both sides can share.

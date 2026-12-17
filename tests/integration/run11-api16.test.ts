@@ -360,3 +360,25 @@ describe('a listed legacy ssh row name (userinfo left out by GET /wiki) opens th
     expect(JSON.stringify((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/hl_overview').set(AUTH)).body)).not.toContain('FAKEPW')
   })
 })
+
+describe('round 2, blind helper finds', () => {
+  it('docs saved under an ssh name stay its own even when a row with that name plus a user part is listed under it', async () => {
+    row('ssh://git@h.example/o/r', 'https://other.example/x/y')
+    doc('ssh://h.example/o/r', 'LEGACY-LITERAL')
+    doc('ssh://git@h.example/o/r', 'ROW-DOCS')
+    expect(await content('ssh://h.example/o/r')).toBe('LEGACY-LITERAL')
+    expect(await content('ssh://git@h.example/o/r')).toBe('ROW-DOCS')
+  })
+
+  it.each(['ssh://ｇｉｔｈｕｂ.com/o/r', 'ssh://git­hub.com/o/r', 'ssh://git@bücher.example/o/r', 'ssh://gït@github.com/o/r'])('a non-ASCII user or host part (git sends it as typed): %s gets the raw-text key', async (name) => {
+    expect(nameKey(name)).toBe(`raw ${name}`)
+    expect(nameRuleError(name, 'https://github.com/o/r')).toMatch(/must name the same repository/)
+    row('gh', 'https://github.com/o/r')
+    doc('gh', 'GH DOCS')
+    expect(await content(name)).toBe(404)
+  })
+
+  it('a non-ASCII path keeps its key (only the user and host part are checked)', () => {
+    expect(nameKey('ssh://git@h.example/o/é')).toBe(docKey('https://h.example/o/é'))
+  })
+})

@@ -204,23 +204,21 @@ export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
 
 export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   const reg = await registry()
-  // GET /wiki lists an ssh-named row whose name holds userinfo without it
-  // (ssh://git@h/o/r as ssh://h/o/r): that listed name opens that row (first
-  // by name order), never the repo the name points at.
-  if (uncheckedKeyName(asked) && !reg.names.has(asked)) {
-    const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
-    if (row !== undefined) asked = row
-  }
   let shown = shownNames(asked, reg)
-  // An unregistered ssh URL name opens its repo key's docs, as the https URL
-  // does. Docs saved under that very name before (unchecked, see
-  // uncheckedKeyName) stay its own: when there are any, it opens those only.
+  // An unregistered ssh URL name (unchecked, see uncheckedKeyName):
+  // 1. docs saved under that very name before stay its own: when there are
+  //    any, or its key is raw text (no host), it opens those only;
+  // 2. else, when GET /wiki lists a row under it (an ssh row name with
+  //    userinfo is listed without it: ssh://git@h/o/r as ssh://h/o/r), it
+  //    opens that row (first by name order), never the repo the name points at;
+  // 3. else it opens its repo key's docs, as the https URL does.
   const sshKey = uncheckedKeyName(asked) && !reg.names.has(asked) ? nameKey(asked) : undefined
   if (sshKey !== undefined) {
     const own = { name: asked, prefixes: [`_result_${asked}_`], reg }
-    // A raw-text key names no host: only the docs saved under the name itself.
     if (isRawKey(sshKey) || (await wikiItems(own)).length > 0) return own
-    shown = shownForKey(sshKey, reg)
+    const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    if (row !== undefined) { asked = row; shown = shownNames(row, reg) }
+    else shown = shownForKey(sshKey, reg)
   }
   // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
   if (shown.length === 0) return { name: docKeyName(asked), prefixes: [], reg }
