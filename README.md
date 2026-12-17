@@ -33,8 +33,8 @@ npm start       # Production
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
 | POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
-| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?`, `force?`) |
-| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`), or one run per repo with `repos` |
+| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?` 100–21000, `force?`). `chunk_size` is accepted but not used here; the answer then names it in `ignored`. `warnings` in the answer says when the `model` asked for was changed or not sent to the worker |
+| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?` 0.1–168, default 24; `chunk_size?` 1–20, default 10; `model?`; `max_tokens?` 100–21000; `force?`), or one run per repo with `repos` (at most 50 names). With `repos`, `sleep_hours` and `chunk_size` are accepted but not used, and the answer names them in `ignored`. `warnings` as for `/investigate/single` |
 | GET | `/wiki` | Yes | List documented repos |
 | GET | `/wiki/:repo` | Yes | List sections |
 | GET | `/wiki/:repo/raw` | Yes | All sections of the repo as one markdown text (`text/markdown`) |
