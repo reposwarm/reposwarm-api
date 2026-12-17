@@ -186,7 +186,7 @@ What it can act on, when on:
 ## Auth
 
 Send `Authorization: Bearer <token>` with either:
-- A valid Cognito JWT (from `us-east-1_XgaUUc0TG`)
+- A valid Cognito JWT (from the user pool named in `COGNITO_USER_POOL_ID`)
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 
 - The bearer token is compared as two SHA-256 digests with `crypto.timingSafeEqual`, so the compare takes the same time for any wrong token. With `API_BEARER_TOKEN` empty or unset, no bearer value matches it.
