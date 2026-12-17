@@ -382,3 +382,26 @@ describe('round 2, blind helper finds', () => {
     expect(nameKey('ssh://git@h.example/o/é')).toBe(docKey('https://h.example/o/é'))
   })
 })
+
+describe('round 2, third blind pass: brackets in the user part, a NUL in the path', () => {
+  // git (2.50) reads '[' after the scheme or an '@' as a bracketed host and cuts the rest of the authority.
+  it.each([
+    ['ssh://[evil.com]@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://u@[evil.com]@github.com/o/r', 'https://github.com/o/r'],
+    ['git+ssh://git@[evil.com]@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://[git@evil.com]@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://u@[evil.com:2222]@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://h.example/o/r%00x', 'https://h.example/o/r%00x'],
+    ['ssh://h.example/o/r%0ax', 'https://h.example/o/r%0ax'],
+  ])('the name %s gets the raw-text key and is refused with %s', async (name, url) => {
+    expect(nameKey(name)).toBe(`raw ${name}`)
+    expect(nameRuleError(name, url)).toMatch(/must name the same repository/)
+    row('gh', 'https://github.com/o/r')
+    doc('gh', 'GH DOCS')
+    expect(await content(name)).toBe(404)
+  })
+
+  it('an IPv6 host in brackets still reads as that host', () => {
+    expect(nameKey('ssh://git@[::1]:2222/o/r')).toBe(docKey('https://[::1]:2222/o/r'))
+  })
+})

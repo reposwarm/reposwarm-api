@@ -105,10 +105,12 @@ const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
  * typed: ssh://github.com%2F@evil.com/o/r is host github.com, path
  * /@evil.com/o/r, and h%3A2222 is port 2222, while the parser drops that
  * userinfo and keeps that host. So ssh-family text with a '%', '\\' or a
- * non-ASCII character in the user or host part, a raw '?' or '#', a space
- * or a control character (the parser drops or strips them), a '.' or '..' path part after
- * %-decoding (the parser resolves it), or no host gets the raw-text key:
- * such a name meets only the same text.
+ * non-ASCII character in the user or host part, a '[' or ']' in the user
+ * part, a raw '?', '#', space or control character (the parser drops or
+ * strips them), a '.' or '..' part or a control character in the path
+ * after %-decoding (the parser resolves the first; git does not decode
+ * %00), or no host gets the raw-text key: such a name meets only the same
+ * text.
  * Rows keep docKey for their own URL, so rows stored with such a URL open
  * the docs they opened before.
  * shortcut: such a row URL still shares the key of the path the parser reads; a stricter row key would take its old docs away.
@@ -119,7 +121,10 @@ function nameDocKey(text: string): string {
   const slash = rest.indexOf('/')
   const authority = slash < 0 ? rest : rest.slice(0, slash)
   const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '')
-  if (SSH_LITERAL.test(rest) || SSH_AUTHORITY_LITERAL.test(authority) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
+  // git reads '[' in the user part as the start of a bracketed host (ssh://[evil.com]@github.com is evil.com).
+  const user = authority.slice(0, Math.max(authority.lastIndexOf('@'), 0))
+  if (SSH_LITERAL.test(rest) || SSH_AUTHORITY_LITERAL.test(authority) || /[[\]]/.test(user) || !host ||
+    (slash >= 0 && SSH_DECODED_PATH_LITERAL.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
   return docKey(text)
 }
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
@@ -127,6 +132,9 @@ const SSH_LITERAL = /[?#\u0000-\u0020\u007f]/
 // In the user or host part: a '%' or '\\' (git decodes or keeps them), or any
 // non-ASCII character (git sends the host as typed; the parser maps it to
 // ASCII, so ssh://ｇｉｔｈｕｂ.com would read as github.com).
+// In the %-decoded path: a '.' or '..' part, or a control character (git keeps %00 as typed).
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const SSH_DECODED_PATH_LITERAL = /\/\.\.?(\/|$)|[\u0000-\u001f\u007f]/
 const SSH_AUTHORITY_LITERAL = /[%\\\u0080-\u{10ffff}]/u
 
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no
