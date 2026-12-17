@@ -239,9 +239,10 @@ Or build locally:
 
 ```bash
 docker build -t reposwarm-api .
-docker run -p 4000:4000 \
+docker run -p 3000:3000 \
   -e API_BEARER_TOKEN=your-token \
-  -e TEMPORAL_ADDRESS=temporal:7233 \
+  -e TEMPORAL_SERVER_URL=temporal:7233 \
+  -e TEMPORAL_HTTP_URL=http://temporal-ui:8080 \
   ghcr.io/reposwarm/api:latest
 ```
 
