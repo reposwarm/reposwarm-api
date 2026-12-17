@@ -294,3 +294,69 @@ describe('rows stored with such an ssh URL open the docs they opened before', ()
     expect(await wikiNames()).toEqual(['keeper'])
   })
 })
+
+describe('ssh names whose user, host or port part git reads otherwise (round 2)', () => {
+  // git (2.50) %-decodes the whole ssh URL before it splits it: a '%2F' in the
+  // user or host part moves the path, '%3A' sets the port.
+  it.each([
+    ['ssh://github.com%2F@evil.com/o/r', 'https://evil.com/o/r'],
+    ['ssh://u:p%2Fss@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://github.com%2F@github.com/org/repo-b', 'https://github.com/org/repo-b'],
+    ['ssh://u:pw%2Forg%2Frepo-b@github.com/org/repo-a', 'https://github.com/org/repo-a'],
+    ['ssh://git@github.com%2Fx/o/r', 'https://github.com/x/o/r'],
+    ['ssh://git@h.example%3A2222/o/r', 'https://h.example:2222/o/r'],
+    ['ssh://a%5Cb@h.example/o/r', 'https://h.example/o/r'],
+    ['ssh://a%3Fb@h.example/o/r', 'https://h.example/o/r'],
+    ['ssh://github.com%252F@evil.com/o/r', 'https://evil.com/o/r'],
+    ['ssh://git@git\thub.com/o/r', 'https://github.com/o/r'],
+    ['ssh://git@github.com\n/o/r', 'https://github.com/o/r'],
+    ['ssh://u p@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://g\tit@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://a\\b@github.com/o/r', 'https://github.com/o/r'],
+    ['ssh://git@h.example%2Eexample/o/r', 'https://h.example.example/o/r'],
+  ])('the name %s gets the raw-text key, never the key of %s', (name, url) => {
+    expect(nameKey(name)).toBe(`raw ${name}`)
+    expect(nameRuleError(name, url)).toMatch(/must name the same repository/)
+  })
+
+  it('the scp form is not %-decoded by git, and keeps the raw-text key for a "%" as before', () => {
+    expect(nameKey('git@github.com%2F:o/r')).toBe('raw git@github.com%2F:o/r')
+  })
+
+  it('GET /wiki by such a name opens no other repo\'s docs', async () => {
+    row('repo-b', 'https://github.com/org/repo-b')
+    doc('repo-b', 'REPO-B')
+    doc('evil.com~o~r', 'EVIL')
+    for (const name of ['ssh://github.com%2F@github.com/org/repo-b', 'ssh://github.com%2F@evil.com/o/r', 'ssh://u:pw%2Forg%2Frepo-b@github.com/org/repo-a'])
+      expect(await content(name)).toBe(404)
+    expect(await content('ssh://git@github.com/org/repo-b')).toBe('REPO-B')
+  })
+})
+
+describe('a listed legacy ssh row name (userinfo left out by GET /wiki) opens that row', () => {
+  it('row ssh://git@github.com/org/repo-a with URL repo-b: its listed name opens its own docs, never repo-a\'s', async () => {
+    row('ssh://git@github.com/org/repo-a', 'https://github.com/org/repo-b')
+    doc('ssh://git@github.com/org/repo-a', 'ROW-NAMED-A-URL-B')
+    doc('github.com~org~repo-a', 'A-TILDE')
+    const listed = await wikiNames()
+    expect(listed).toContain('ssh://github.com/org/repo-a')
+    expect(await content('ssh://github.com/org/repo-a')).toBe('ROW-NAMED-A-URL-B')
+    expect((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/raw').set(AUTH)).text).not.toContain('A-TILDE')
+  })
+
+  it('the same row with no docs: the listed name is 404, not repo-a\'s docs', async () => {
+    row('ssh://git@github.com/org/repo-a', 'https://github.com/org/repo-b')
+    doc('github.com~org~repo-a', 'A-TILDE')
+    expect(await content('ssh://github.com/org/repo-a')).toBe(404)
+  })
+
+  it('a row name with a password: the answer never carries it', async () => {
+    row('ssh://u:FAKEPW-zz9@github.com/org/repo-a', 'https://github.com/org/repo-b')
+    doc('ssh://u:FAKEPW-zz9@github.com/org/repo-a', 'ROW DOCS')
+    const res = await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a').set(AUTH)
+    expect(res.status).toBe(200)
+    expect(JSON.stringify(res.body)).not.toContain('FAKEPW')
+    expect((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/raw').set(AUTH)).text).not.toContain('FAKEPW')
+    expect(JSON.stringify((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/hl_overview').set(AUTH)).body)).not.toContain('FAKEPW')
+  })
+})

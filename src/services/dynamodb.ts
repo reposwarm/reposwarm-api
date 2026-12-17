@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -204,6 +204,13 @@ export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
 
 export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   const reg = await registry()
+  // GET /wiki lists an ssh-named row whose name holds userinfo without it
+  // (ssh://git@h/o/r as ssh://h/o/r): that listed name opens that row (first
+  // by name order), never the repo the name points at.
+  if (uncheckedKeyName(asked) && !reg.names.has(asked)) {
+    const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    if (row !== undefined) asked = row
+  }
   let shown = shownNames(asked, reg)
   // An unregistered ssh URL name opens its repo key's docs, as the https URL
   // does. Docs saved under that very name before (unchecked, see

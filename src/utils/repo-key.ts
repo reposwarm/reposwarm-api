@@ -100,11 +100,15 @@ const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
 /**
  * docKey for a name (nameKey) and for the URL a key-shaped name goes with
  * (nameRuleError). The same as docKey, except for ssh-family text git does
- * not read the way the URL parser does: git sends an ssh:// path to the
- * server %-decoded but otherwise as typed, so a raw '?' or '#', a space or a
- * control character (the parser drops or strips them), a '.' or '..' part
- * after %-decoding (the parser resolves it), or no host: such text gets the
- * raw-text key, so a name never joins another path through it.
+ * not read the way the URL parser does. git %-decodes the whole ssh URL
+ * (user, host and port too) before it splits it, then sends the path as
+ * typed: ssh://github.com%2F@evil.com/o/r is host github.com, path
+ * /@evil.com/o/r, and h%3A2222 is port 2222, while the parser drops that
+ * userinfo and keeps that host. So ssh-family text with a '%' or '\\' in
+ * the user or host part, a raw '?' or '#', a space or a control character
+ * (the parser drops or strips them), a '.' or '..' path part after
+ * %-decoding (the parser resolves it), or no host gets the raw-text key:
+ * such a name meets only the same text.
  * Rows keep docKey for their own URL, so rows stored with such a URL open
  * the docs they opened before.
  * shortcut: such a row URL still shares the key of the path the parser reads; a stricter row key would take its old docs away.
@@ -115,7 +119,7 @@ function nameDocKey(text: string): string {
   const slash = rest.indexOf('/')
   const authority = slash < 0 ? rest : rest.slice(0, slash)
   const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '')
-  if (SSH_LITERAL.test(rest) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
+  if (SSH_LITERAL.test(rest) || /[%\\]/.test(authority) || !host || (slash >= 0 && /\/\.\.?(\/|$)/.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
   return docKey(text)
 }
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
