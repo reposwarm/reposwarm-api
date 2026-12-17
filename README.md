@@ -229,7 +229,7 @@ Workflow data is not an error answer: `GET /workflows/:id` and its history still
 
 The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev --ignore-scripts`) plus the built `dist/`.
 
-Pre-built images are published on every push to `main`:
+Pre-built images are published on every push to `main` that changes code (a change to docs alone publishes nothing):
 
 ```bash
 docker pull ghcr.io/reposwarm/api:latest
@@ -270,7 +270,7 @@ The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub,
 | [reposwarm-cli](https://github.com/reposwarm/reposwarm-cli) | — (binary install) |
 | [reposwarm-askbox](https://github.com/reposwarm/reposwarm-askbox) | `ghcr.io/reposwarm/askbox:latest` |
 
-All images are multi-arch (`linux/amd64` + `linux/arm64`), published automatically on every push to `main`.
+All images are multi-arch (`linux/amd64` + `linux/arm64`), published automatically on every push to `main` that changes code (a change to docs alone publishes nothing).
 
 ## License
 
