@@ -107,7 +107,7 @@ const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
  * userinfo and keeps that host. So ssh-family text with a '%', '\\' or a
  * non-ASCII character in the user or host part, a '[' or ']' in the user
  * part, a raw '?', '#', space or control character (the parser drops or
- * strips them), a '.' or '..' part or a control character in the path
+ * strips them), a '.' or '..' part, a '[' or ']' or a control character in the path
  * after %-decoding (the parser resolves the first; git does not decode
  * %00), or no host gets the raw-text key: such a name meets only the same
  * text.
@@ -132,9 +132,10 @@ const SSH_LITERAL = /[?#\u0000-\u0020\u007f]/
 // In the user or host part: a '%' or '\\' (git decodes or keeps them), or any
 // non-ASCII character (git sends the host as typed; the parser maps it to
 // ASCII, so ssh://ｇｉｔｈｕｂ.com would read as github.com).
-// In the %-decoded path: a '.' or '..' part, or a control character (git keeps %00 as typed).
+// In the %-decoded path: a '.' or '..' part, a control character (git keeps %00 as typed), or a
+// '[' or ']' (git reads '@[' anywhere as a bracketed host: ssh://github.com/x@[evil.com]/o/r is evil.com).
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
-const SSH_DECODED_PATH_LITERAL = /\/\.\.?(\/|$)|[\u0000-\u001f\u007f]/
+const SSH_DECODED_PATH_LITERAL = /\/\.\.?(\/|$)|[[\]\u0000-\u001f\u007f]/
 const SSH_AUTHORITY_LITERAL = /[%\\\u0080-\u{10ffff}]/u
 
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no

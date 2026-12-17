@@ -392,6 +392,10 @@ describe('round 2, third blind pass: brackets in the user part, a NUL in the pat
     ['ssh://[git@evil.com]@github.com/o/r', 'https://github.com/o/r'],
     ['ssh://u@[evil.com:2222]@github.com/o/r', 'https://github.com/o/r'],
     ['ssh://h.example/o/r%00x', 'https://h.example/o/r%00x'],
+    ['ssh://github.com/x@[evil.com]/o/r', 'https://github.com/x@[evil.com]/o/r'],
+    ['git+ssh://github.com/x@[evil.com]/o/r', 'https://github.com/x@[evil.com]/o/r'],
+    ['ssh://github.com/x%40%5Bevil.com%5D/o/r', 'https://github.com/x%40%5Bevil.com%5D/o/r'],
+    ['ssh://h.example/o@[x/y]/r', 'https://h.example/o@[x/y]/r'],
     ['ssh://h.example/o/r%0ax', 'https://h.example/o/r%0ax'],
   ])('the name %s gets the raw-text key and is refused with %s', async (name, url) => {
     expect(nameKey(name)).toBe(`raw ${name}`)
