@@ -9,6 +9,8 @@ const { AUTH_TOKEN, mockFetch } = vi.hoisted(() => {
   process.env.API_BEARER_TOKEN = 'api17-test-bearer-0123456789'
   process.env.LOG_LEVEL = 'silent'
   process.env.API17_FAKE_TOKEN = 'envsecret-api17-abcdef'
+  process.env.API17_NUM_TOKEN = '98765432109876543210'
+  process.env.API17_SAFE_NUM_TOKEN = '4503599627370497'
   // A secret value that is itself base64 of a URL with a password.
   process.env.API17_B64_SECRET = Buffer.from('https://u:FakePw-api17-0123456789@git.invalid/org/r.git').toString('base64')
   return { AUTH_TOKEN: 'api17-test-bearer-0123456789', mockFetch: vi.fn() }
@@ -44,14 +46,25 @@ function readable(body: unknown): string[] {
   const texts: string[] = [JSON.stringify(body)]
   const visit = (s: string, n: number) => {
     texts.push(s)
-    try { texts.push(decodeURIComponent(s.replace(/%(?![0-9a-f]{2})/gi, '%25'))) } catch { /* not %-text */ }
     if (n > 6) return
-    // The whole string and every base64 run in it, decoded.
-    for (const m of new Set([s, ...(s.match(/[A-Za-z0-9+/_-]{8,}={0,2}/g) ?? [])])) {
+    try {
+      const p = decodeURIComponent(s.replace(/%(?![0-9a-f]{2})/gi, '%25'))
+      if (p !== s) visit(p, n + 1)
+    } catch { /* not %-text */ }
+    // JSON escapes undone, as JSON.parse would.
+    const u = s.replace(/\\u([0-9a-fA-F]{4})/g, (_m, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\([\\/"])/g, '$1')
+    if (u !== s) visit(u, n + 1)
+    // The whole string (also without blanks and line breaks) and every base64 run in it,
+    // decoded at each of the 4 offsets.
+    const compact = s.replace(/\s+/g, '')
+    for (const m of new Set([s, compact, ...(s.match(/[A-Za-z0-9+/_-]{8,}={0,2}/g) ?? [])])) {
       if (!/^[A-Za-z0-9+/_-]{4,}={0,2}$/.test(m)) continue
-      const d = Buffer.from(m, /[-_]/.test(m) ? 'base64url' : 'base64').toString('latin1')
-      texts.push(d)
-      for (const r of d.match(/[A-Za-z0-9+/_-]{8,}={0,2}/g) ?? []) visit(r, n + 1)
+      for (let k = 0; k < 4; k++) {
+        const d = Buffer.from(m.slice(k), /[-_]/.test(m) ? 'base64url' : 'base64').toString('latin1')
+        texts.push(d)
+        // eslint-disable-next-line no-control-regex
+        if (k === 0 || !/[\x00-\x08\x0e-\x1f]/.test(d)) for (const r of d.match(/[A-Za-z0-9+/_-]{8,}={0,2}/g) ?? []) visit(r, n + 1)
+      }
     }
   }
   const walk = (v: unknown) => {
@@ -61,7 +74,7 @@ function readable(body: unknown): string[] {
   walk(body)
   return texts
 }
-const NEEDLES = [PW, GHP, 'envsecret-api17-abcdef', AUTH_TOKEN, 'AKIAFAKEAPI17ABCDEFG', 'shortpw1']
+const NEEDLES = [PW, 'FakePw2-api17-9876543210', 'FakePw3?>?~api17', GHP, 'envsecret-api17-abcdef', AUTH_TOKEN, 'AKIAFAKEAPI17ABCDEFG', 'shortpw1', '98765432109876543210', '4503599627370497']
 /** Every needle found in any readable form of the answer. */
 const leaks = (body: unknown, needles = NEEDLES) => [...new Set(readable(body).flatMap(t => needles.filter(n => t.includes(n))))]
 
@@ -200,7 +213,8 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
   it('a base64 string that is a secret value and decodes to a URL with a password: wholly [redacted]', async () => {
     const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [{ metadata: JSON_META, data: process.env.API17_B64_SECRET }] }, note: `x ${process.env.API17_B64_SECRET} y` }))
     expect(data.events[0].details.input.payloads[0].data).toBe('[redacted]')
-    expect(data.events[0].details.note).toBe('x [redacted] y')
+    // The note holds a base64 run that decodes to the URL: the whole note is hidden.
+    expect(data.events[0].details.note).toBe('[redacted]')
     expect(leaks(data)).toEqual([])
   })
 
@@ -264,6 +278,51 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
   })
 })
 
+// Found by a blind helper probe of the first version: base64 a reader can still decode.
+describe('R12-1: base64 and text a reader can still decode', () => {
+  // Not URL_PW: API17_B64_SECRET is base64 of it, so the env rule alone would hide it.
+  const PW2 = 'FakePw2-api17-9876543210'
+  const URL2 = `https://v:${PW2}@git.invalid/o/r.git`
+  // Its base64 has '/' and '+' inside the password part, so %- or JSON-escaping splits it there.
+  const URL3 = 'https://v:FakePw3?>?~api17@git.invalid/r.git'
+  const pl = (data: string) => ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [{ metadata: JSON_META, data }] } })
+  const mime = (t: string, every: number, br: string) => b64(t).replace(new RegExp(`(.{${every}})`, 'g'), `$1${br}`)
+  it.each([
+    ['a base64 run inside a longer string', { message: `failed decoding payload ${b64(URL2)} here` }],
+    ['a data: URI', { message: `data:application/json;base64,${b64({ u: URL2 })}` }],
+    ['a base64 run after one odd char', { message: `Q${b64(URL2)}` }],
+    ['a %-encoded base64 run (padding as %3D)', { m: 'see ' + encodeURIComponent(b64(URL2 + '?a')) }],
+    ['JSON-escaped slashes in plain text', { message: JSON.stringify({ u: URL2 }).replace(/\//g, '\\/') }],
+    ['a \\u0040 for @ in plain text', { message: '{"u":"https://u:' + PW2 + '\\u0040git.invalid/r"}' }],
+    ['a value that is not a scalar under a secret-named key', pl(b64({ password: [PW], token: { value: PW } }))],
+    ['a number that is a secret value (digits past 2^53)', pl(b64('{"x":98765432109876543210}'))],
+    ['a number that is a secret value, plain', { x: 4503599627370497 }],
+    ['MIME base64, LF every 76', pl(mime(JSON.stringify({ repo_url: URL2, pad: 'x'.repeat(80) }), 76, '\n'))],
+    ['MIME base64, CRLF every 20', pl(mime(JSON.stringify({ repo_url: URL2 }), 20, '\r\n'))],
+    ['base64 with a blank every 4', pl(mime(URL2, 4, ' '))],
+    ['base64 plus one junk char (length % 4 == 1)', pl(b64({ repo_url: URL2 }) + 'A')],
+    ['two base64 runs, padding between', pl(b64('x') + b64(URL2))],
+    ['two chars in front of base64 (length % 4 == 2)', pl('QQ' + b64(URL2))],
+    ['Python NaN in the JSON, base64 inside', pl(b64('{"blob":"' + b64(URL2) + '","x":NaN}'))],
+    ['Python Infinity in the JSON, \\u0040 for @', pl(b64('{"u":"https://u:' + PW2 + '\\u0040git.invalid/","x":Infinity}'))],
+    ['a BOM before the JSON', pl(b64('\uFEFF{"u":"https://u:' + PW2 + '\\u0040git.invalid/"}'))],
+    ['cut-off JSON', pl(b64('{"u":"https://u:' + PW2 + '\\u0040git.invalid/o"'))],
+    ['base64 of base64 with a trailing newline', pl(b64(b64(URL2) + '\n'))],
+    ['base64 of text holding a base64 run', pl(b64('value is ' + b64(URL2) + ' ok'))],
+    ['a URL with a password as a key, outside any payload', { [URL2]: 'row' }],
+    ['a token across the first 8192-char window edge', { m: 'a '.repeat(4095) + GHP + ' tail' + ' b'.repeat(5000) }],
+    ['a base64 run that decodes to bytes (not UTF-8) holding the URL', { m: 'see ' + Buffer.concat([Buffer.from([0xff, 0xfe, 0x80]), Buffer.from(URL2)]).toString('base64') + ' end' }],
+    ['%-encoding that splits a base64 run inside the password', { m: 'see ' + encodeURIComponent(b64(URL3)) }],
+    ['JSON-escaped slashes that split a base64 run', { m: JSON.stringify({ d: b64(URL3) }).replace(/\//g, '\\/') }],
+    ['a BOM before JSON with a list under a secret-named key', pl(b64('\uFEFF' + JSON.stringify({ password: ['shortpw1'] })))],
+    ['a short base64 run (12-59 chars) inside text', { m: 'x ' + b64('https://u:shortpw1@h') + ' y' }],
+    ['userinfo longer than the window overlap', { m: 'x'.repeat(8000) + 'https://' + 'u'.repeat(5000) + ':' + PW2 + '@git.invalid/' }],
+  ])('%s', async (_name, attrs) => {
+    const data = 'eventId' in (attrs as any) ? await getHistory(attrs) : await getHistory(ev('1', 'E', 'workflowExecutionFailedEventAttributes', attrs))
+    expect(leaks(data)).toEqual([])
+  })
+})
+
 describe('R12-1: the other workflow answers use the same rule', () => {
   const info = (extra: any = {}) => ({ ok: true, status: 200, json: async () => ({
     workflowExecutionInfo: { execution: { workflowId: 'w1', runId: 'r1' }, type: { name: 'T' }, status: 'WORKFLOW_EXECUTION_STATUS_FAILED', startTime: '2026-12-17T10:00:00Z',
@@ -299,18 +358,25 @@ describe('R12-1: the other workflow answers use the same rule', () => {
 })
 
 describe('scrubAnswer(): cost stays bounded', () => {
-  it('past 32 MiB of strings the rest is [truncated]', () => {
-    const big = 'a '.repeat(2_500_000)
-    const out = scrubAnswer(Array.from({ length: 8 }, () => big))
-    expect(out[5]).toBe(big)
-    expect(out[7]).toBe('[truncated]')
+  it('past 8 MiB of strings the rest is [truncated]', () => {
+    const big = 'a, '.repeat(1_000_000)
+    const out = scrubAnswer(Array.from({ length: 4 }, () => big))
+    expect(out[1]).toBe(big)
+    expect(out[3]).toBe('[truncated]')
   }, 20_000)
 
-  it('past 200k strings the rest is [truncated], not scrubbed', () => {
-    const out = scrubAnswer(Array.from({ length: 250_000 }, (_, i) => `${URL_PW}?${i}`))
-    expect(out[0]).toBe('https://[redacted]@git.invalid/org/r.git?0')
-    expect(out[249_999]).toBe('[truncated]')
-    expect(leaks(out.slice(199_990, 200_010))).toEqual([])
+  it('a base64 run past the 8 MiB budget counts as a secret', () => {
+    const big = 'a, '.repeat(2_796_169)
+    const out = scrubAnswer([big, 'see: ' + b64(URL_PW + '?zz')])
+    expect(out[0]).toBe(big)
+    expect(out[1]).toBe('[redacted]')
+  }, 20_000)
+
+  it('past 100k strings the rest is [truncated], not scrubbed', () => {
+    const out = scrubAnswer(Array.from({ length: 150_000 }, (_, i) => i === 0 ? URL_PW : `w.${i}`))
+    expect(out[0]).toBe('https://[redacted]@git.invalid/org/r.git')
+    expect(out[99_000]).toBe("w.99000")
+    expect(out[149_999]).toBe('[truncated]')
   }, 20_000)
 
   // Timings are printed for the PR body; the bounds are loose so a slow CI box passes.

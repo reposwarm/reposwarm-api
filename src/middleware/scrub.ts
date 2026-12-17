@@ -57,39 +57,76 @@ function secretName(name: string): boolean {
   return SECRET_WORD.test(name.split(/[_-]+|(?<=[a-z0-9])(?=[A-Z])/).filter(p => !BENIGN_PART.has(p.toLowerCase())).join(''))
 }
 
-// `name<sep>value`, every repeat in the name and separator bounded.
-// `\\{0,8}` before each quote: the pair may sit inside an escaped JSON string (\", \\\", ...).
+// `name<sep>value`: name `[\w-]{1,64}`, separator `\\{0,8}["']?[ \t]{0,8}[:=][ \t]{0,8}\\{0,8}["']?`,
+// then 4 value chars `[^\s"'\\,;&}]`. `\\{0,8}` before each quote: the pair may sit inside an
+// escaped JSON string (\", \\\", ...). Found from each `:` or `=` (nextPair), not by a regex
+// that tries a 64-char name at every start position.
 // Only the first 4 value chars are matched; a secret value is extended to the end
 // of its run by hand, so a skipped value is never scanned twice.
-const PAIR = /([\w-]{1,64})(\\{0,8}["']?[ \t]{0,8}[:=][ \t]{0,8}\\{0,8}["']?)[^\s"'\\,;&}]{4}/g
-// Text with no match of this has no PAIR match: every PAIR match holds `[:=]`, then at most
-// 17 chars of [ \t\\"'], then 4 value chars. A quick test, so long runs with no
-// separator (base64) skip the PAIR scan, whose start positions each try 64 name chars.
-const PAIR_HINT = /[:=][ \t\\"']{0,17}[^\s"'\\,;&}]{4}/
+const NAME_CHAR = /[\w-]/
+const VALUE_CHAR = /[^\s"'\\,;&}]/
+const SEP_MARK = /[:=]/g
 // What ends a token-like run, for the cut below.
 const RUN_END = /[\s"'\\,;&}]/
+
+const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
+const isQuote = (c: string | undefined) => c === '"' || c === "'"
+
+/**
+ * The first `name<sep>value` pair whose name starts at `from` or later, as the regex
+ * /([\w-]{1,64})(\\{0,8}["']?[ \t]{0,8}[:=][ \t]{0,8}\\{0,8}["']?)[^\s"'\\,;&}]{4}/ run from
+ * `from` finds it. The pieces of a separator use disjoint characters, so each `:`/`=` has
+ * at most one way to match: blanks, a quote and backslashes before it, the name before
+ * those (its last 64 chars, not before `from`), blanks, backslashes and a quote after it.
+ * A later mark's name starts after an earlier mark, so the first mark that matches is
+ * the leftmost match. Each mark costs at most 17 + 64 + 17 + 4 steps.
+ */
+function nextPair(text: string, from: number): { index: number; name: string; sep: string } | null {
+  SEP_MARK.lastIndex = from
+  for (let m = SEP_MARK.exec(text); m; m = SEP_MARK.exec(text)) {
+    const mark = m.index
+    let k = mark, n = 0
+    while (n <= 8 && isBlank(text[k - 1])) { k--; n++ }
+    if (n > 8) continue
+    if (isQuote(text[k - 1])) k--
+    n = 0
+    while (n <= 8 && text[k - 1] === '\\') { k--; n++ }
+    if (n > 8) continue
+    const nameEnd = k
+    while (k > from && nameEnd - k < 64 && NAME_CHAR.test(text[k - 1])) k--
+    if (k === nameEnd) continue
+    let e = mark + 1
+    n = 0
+    while (n < 8 && isBlank(text[e])) { e++; n++ }
+    n = 0
+    while (n < 8 && text[e] === '\\') { e++; n++ }
+    if (isQuote(text[e])) e++
+    let v = 0
+    while (v < 4 && e + v < text.length && VALUE_CHAR.test(text[e + v])) v++
+    if (v < 4) continue
+    return { index: k, name: text.slice(k, nameEnd), sep: text.slice(nameEnd, e) }
+  }
+  return null
+}
 
 /**
  * Hide the value of every secret-named pair. A non-secret pair (`message=…`, `url=…`)
  * is skipped by its name and separator only, so the scan goes on inside its value and
  * still finds `token=x` there. A secret value is hidden to the end of its run.
- * Linear: each start position costs at most the 64-char name plus the separator.
  */
-function scrubPairs(text: string): string {
-  if (!PAIR_HINT.test(text)) return text
+export function scrubPairs(text: string): string {
   let out = ''
   let last = 0
-  PAIR.lastIndex = 0
-  for (let m = PAIR.exec(text); m; m = PAIR.exec(text)) {
-    const [, name, sep] = m
+  for (let m = nextPair(text, 0); m; ) {
+    const { index, name, sep } = m
     if (secretName(name)) {
-      let end = m.index + name.length + sep.length
+      let end = index + name.length + sep.length
       while (end < text.length && !RUN_END.test(text[end])) end++
-      out += text.slice(last, m.index) + name + sep + REDACTED
+      out += text.slice(last, index) + name + sep + REDACTED
       last = end
-      PAIR.lastIndex = end
+      m = nextPair(text, end)
     } else {
-      PAIR.lastIndex = m.index + name.length + sep.length
+      m = nextPair(text, index + name.length + sep.length)
     }
   }
   return out + text.slice(last)
@@ -116,13 +153,15 @@ export function scrub(text: string, req?: Request, env?: Record<string, string |
   return scrubWith(text, secretsFor(req, env))
 }
 
+// userinfo with or without a password (`//user:pw@`, `//token@`), up to the
+// last '@' before the host (a password may hold '@'); one run per `//`, linear.
+const USERINFO = /\/\/[^\s/]+@/g
+
 function scrubWith(text: string, secrets: string[]): string {
   let out = cut(text)
   for (const secret of secrets) out = out.split(secret).join(REDACTED)
   out = out
-    // userinfo with or without a password (`//user:pw@`, `//token@`), up to the
-    // last '@' before the host (a password may hold '@'); one run per `//`, linear.
-    .replace(/\/\/[^\s/]+@/g, `//${REDACTED}@`)
+    .replace(USERINFO, `//${REDACTED}@`)
     .replace(/\b(Bearer|Basic)[ \t]{1,8}[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
   return scrubPairs(out)
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)
@@ -199,57 +238,79 @@ function walk(err: unknown, ctx: { secrets: string[]; left: number; chars: numbe
 
 // === Answers that carry Temporal payloads ===
 
-// Base64 as Temporal's HTTP API (protojson) sends bytes, or URL-safe; padding optional.
+// A whole string in base64 as Temporal's HTTP API (protojson) sends bytes, or URL-safe.
 const BASE64 = /^(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}$/
+// A base64 run inside other text, 12 chars (9 bytes) or more: the shortest URL with a
+// password (`//u:p@h`) and the shortest secret pair (`pat=abcd`) fit in 9 bytes.
+const MIN_RUN = 12
+const BASE64_RUN = /[A-Za-z0-9+/_-]{12,}={0,2}/g
+// Text a reader would take for text: no control chars but tab, CR, LF.
+// eslint-disable-next-line no-control-regex
+const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/
 // Levels of objects, arrays and decoded payloads kept in one answer; deeper is '[truncated]'.
-// Base64 inside base64 is decoded at every level: each level is 3/4 the size
-// of the one above, so all levels together cost at most 4x the outer string.
 const MAX_ANSWER_DEPTH = 64
-// Strings (decoded ones too) and characters one answer scrubs; past either, a string is
-// '[truncated]', so no answer can make the scrub slow.
-const MAX_ANSWER_STRINGS = 200_000
-const MAX_ANSWER_CHARS = 32 * 1024 * 1024
+// Strings and characters (decoded ones too) one answer scrubs; past either, a string is
+// '[truncated]' and a base64 run not yet checked counts as a secret. This also bounds
+// the decoding of base64 inside base64.
+const MAX_ANSWER_STRINGS = 100_000
+const MAX_ANSWER_CHARS = 8 * 1024 * 1024
 
-interface AnswerCtx { clean: (s: string) => string; window: number; changed: boolean; left: { strings: number; chars: number } }
+interface AnswerCtx {
+  clean: (s: string) => string
+  secrets: string[]
+  window: number
+  changed: boolean
+  left: { strings: number; chars: number }
+  seen: Map<string, { out: string; changed: boolean }>
+}
 
 /**
- * A copy of `value` (a JSON answer built from Temporal data) with the scrub()
- * rule applied to every string and key, also inside payloads: a base64 string
- * at any depth (a payload's `data`, metadata, memo, header, search attribute,
- * failure details) is decoded, the decoded text (or each string and key of it,
- * when it is JSON) gets the same rule, and a payload that changed is encoded
- * again in its own alphabet, so readers that decode it still can. A scalar
- * under a secret-named key (`token`, `password`, ...) is '[redacted]', as
- * scrub() hides `"token": "x"` in plain text. A string longer than
- * MAX_SCRUB_CHARS comes back whole when nothing in it is hidden, else cut (cleanAll).
- * Values nested deeper than MAX_ANSWER_DEPTH, and strings past MAX_ANSWER_STRINGS or
- * MAX_ANSWER_CHARS, are '[truncated]'.
+ * A copy of `value` (a JSON answer built from Temporal data) where the scrub() rule
+ * hides secrets also in forms a reader can decode:
+ * - every string and key gets the rule, also its JSON-unescaped form (`\/`, `@`);
+ * - a string that is wholly base64 (a payload's `data`, metadata, memo, header, search
+ *   attribute, failure details) is decoded; the decoded text, or each string and key of
+ *   it when it is JSON, gets this same treatment; a payload that changed is encoded
+ *   again in its own alphabet, so readers that decode it still can;
+ * - a string of base64 with blanks or line breaks (MIME) is checked without them;
+ * - a base64 run of 12 chars or more inside other text (also after %-decoding and JSON
+ *   unescaping, and at each of the 4 offsets) is decoded and checked; a string with a
+ *   secret in such a run, or in MIME base64, is '[redacted]' as a whole;
+ * - a number whose digits the rule hides, and any value but true/false/null under a
+ *   secret-named key (`token`, `password`, ...), is '[redacted]', as scrub() hides
+ *   `"token": "x"` in plain text.
+ * A string longer than MAX_SCRUB_CHARS comes back whole when nothing in it is hidden,
+ * else as scrub() gives it (masked, cut). Values nested deeper than MAX_ANSWER_DEPTH,
+ * and strings past MAX_ANSWER_STRINGS or MAX_ANSWER_CHARS, are '[truncated]'.
  */
 export function scrubAnswer<T>(value: T, req?: Request): T {
   const secrets = secretsFor(req)
-  // One answer repeats the same short strings (keys, types, metadata): each is cleaned once.
-  const seen = new Map<string, string>()
-  const clean = (t: string) => {
-    const hit = seen.get(t)
-    if (hit !== undefined) return hit
-    const out = scrubDecoded(t, s => scrubWith(s, secrets))
-    if (t.length <= 256 && seen.size < 10_000) seen.set(t, out)
-    return out
-  }
   const window = MAX_SCRUB_CHARS - Math.max(MAX_SCRUB_CHARS / 2, secrets[0]?.length ?? 0)
-  const left = { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS }
-  return answerValue(value, { clean, window: Math.max(window, 1024), changed: false, left }, 0) as T
+  const ctx: AnswerCtx = {
+    clean: t => scrubDecoded(t, s => scrubWith(s, secrets)),
+    secrets,
+    window: Math.max(window, 1024),
+    changed: false,
+    left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
+    seen: new Map(),
+  }
+  return answerValue(value, ctx, 0) as T
 }
 
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (typeof value === 'string') return answerString(value, ctx, depth)
+  if (typeof value === 'number') {
+    if (ctx.clean(String(value)) === String(value)) return value
+    ctx.changed = true
+    return REDACTED
+  }
   if (value === null || typeof value !== 'object') return value
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
   if (Array.isArray(value)) return value.map(v => answerValue(v, ctx, depth + 1))
   const out: Record<string, unknown> = {}
   for (const [key, v] of Object.entries(value)) {
     const name = answerString(key, ctx, depth)
-    if (secretName(key) && (typeof v === 'number' || (typeof v === 'string' && v !== ''))) {
+    if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
       out[name] = REDACTED
       ctx.changed = true
     } else {
@@ -260,13 +321,16 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
 }
 
 /**
- * The rule, for a string of any length: scrub() cuts text at MAX_SCRUB_CHARS, so a longer
- * string is checked in windows of that size, each overlapping the next by half (or by
- * the longest secret value). A long string with nothing to hide comes back whole; one
- * with something comes back as scrub() gives it (masked, and cut).
+ * The rule, for a string of any length: scrub() cuts text at MAX_SCRUB_CHARS, so a
+ * longer string is checked whole for userinfo and secret values, and in windows of
+ * that size (each overlapping the next by half, or by the longest secret value) for
+ * the other shapes. A long string with nothing to hide comes back whole; one with
+ * something comes back as scrub() gives it (masked, and cut).
  */
 function cleanAll(s: string, ctx: AnswerCtx): string {
   if (s.length <= MAX_SCRUB_CHARS) return ctx.clean(s)
+  USERINFO.lastIndex = 0
+  if (USERINFO.test(s) || ctx.secrets.some(secret => s.includes(secret))) return ctx.clean(s)
   for (let i = 0; i < s.length; i += ctx.window) {
     const part = s.slice(i, i + MAX_SCRUB_CHARS)
     if (ctx.clean(part) !== part) return ctx.clean(s)
@@ -275,39 +339,105 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
 }
 
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
+  const known = s.length <= 256 ? ctx.seen.get(s) : undefined
+  if (known) { if (known.changed) ctx.changed = true; return known.out }
   if (--ctx.left.strings < 0 || (ctx.left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
-  const plain = cleanAll(s, ctx)
-  if (s.length < 4 || s.length % 4 === 1 || !BASE64.test(s)) {
-    if (plain !== s) ctx.changed = true
-    return plain
-  }
-  // Base64-shaped: the string as text and the bytes it encodes both get the rule.
-  const hit = plain !== s
-  const urlSafe = /[-_]/.test(s)
-  const bytes = Buffer.from(s, urlSafe ? 'base64url' : 'base64')
-  const utf8 = isUtf8(bytes)
-  const text = bytes.toString(utf8 ? 'utf8' : 'latin1')
   const inner: AnswerCtx = { ...ctx, changed: false }
-  const masked = answerText(text, inner, depth + 1)
-  if (!hit && !inner.changed) return s
+  let out: string
+  if (s.length >= 4 && s.length % 4 !== 1 && BASE64.test(s)) out = wholeBase64(s, inner, depth)
+  else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
+    // Base64 with line breaks or blanks (MIME): checked without them, hidden whole.
+    const compact = s.replace(/\s+/g, '')
+    out = compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth) !== compact ? REDACTED : plainText(s, inner, depth)
+    if (out === REDACTED) inner.changed = true
+  } else out = plainText(s, inner, depth)
+  if (inner.changed) ctx.changed = true
+  if (s.length <= 256 && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
+  return out
+}
+
+const decodeAt = (run: string, offset: number) => Buffer.from(run.slice(offset), /[-_]/.test(run) ? 'base64url' : 'base64')
+const asText = (bytes: Buffer) => isUtf8(bytes) ? bytes.toString('utf8') : bytes.toString('latin1')
+
+/** A string that is wholly base64: masked inside and encoded again, or '[redacted]'. */
+function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
+  const plain = cleanAll(s, ctx)
+  const bytes = decodeAt(s, 0)
+  const utf8 = isUtf8(bytes)
+  const inner: AnswerCtx = { ...ctx, changed: false }
+  const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
+  if (plain === s && !inner.changed) {
+    // Its bytes at another offset (a string with a char in front) hide nothing either.
+    if (!offsetHit(s, ctx, depth)) return s
+    ctx.changed = true
+    return REDACTED
+  }
   ctx.changed = true
   // A secret in the text and one in the bytes: neither form is safe to send.
-  if (hit && inner.changed) return REDACTED
-  if (hit) return plain
+  if (plain !== s && inner.changed) return REDACTED
+  if (plain !== s) return plain
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
-  if (urlSafe) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
+  if (/[-_]/.test(s)) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
   if (!s.endsWith('=')) encoded = encoded.replace(/=+$/, '')
   return encoded
 }
 
+function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
+  if (run.length < MIN_RUN) return false
+  for (let k = 1; k < 4; k++) if (bytesHit(decodeAt(run, k), ctx, depth)) return true
+  return false
+}
+
+/** Decoded bytes hold something the rule hides: as text (recursively) when they read as text, else byte for byte. */
+function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
+  if (bytes.length < 6) return false
+  if ((ctx.left.chars -= bytes.length) < 0) return true
+  const inner: AnswerCtx = { ...ctx, changed: false }
+  const text = asText(bytes)
+  if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
+  else if (cleanAll(text, inner) !== text) return true
+  return inner.changed
+}
+
+/** JSON string escapes undone (`\/`, `\"`, `\\`, `\uXXXX`), so `https:\/\/u:p@h` reads as a URL. */
+function unescapeJson(s: string): string {
+  return s.replace(/\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g, (_m, hex, c) =>
+    hex ? String.fromCharCode(parseInt(hex, 16)) : ({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' } as Record<string, string>)[c] ?? c)
+}
+
+/** Text that is not wholly base64. */
+function plainText(s: string, ctx: AnswerCtx, depth: number): string {
+  // Base64 runs, also after %-decoding and JSON unescaping, at every offset.
+  const views = new Set([s])
+  if (s.includes('%')) views.add(decodeRuns(s))
+  if (s.includes('\\')) views.add(unescapeJson(s))
+  for (const view of views) {
+    for (const run of view.match(BASE64_RUN) ?? []) {
+      if (bytesHit(decodeAt(run, 0), ctx, depth) || offsetHit(run, ctx, depth)) { ctx.changed = true; return REDACTED }
+    }
+  }
+  let out = cleanAll(s, ctx)
+  if (out === s && s.includes('\\')) {
+    const plain = unescapeJson(s)
+    const masked = cleanAll(plain, ctx)
+    if (masked !== plain) out = masked
+  }
+  if (out !== s) ctx.changed = true
+  return out
+}
+
 /** Decoded payload text: JSON gets the rule per string and key (and stays JSON), other text as a whole. */
 function answerText(text: string, ctx: AnswerCtx, depth: number): string {
-  if (/^\s*[[{"]/.test(text)) {
+  const body = text.replace(/^\uFEFF/, '')
+  if (/^\s*[[{"]/.test(body)) {
     let parsed: unknown, ok = true
-    try { parsed = JSON.parse(text) } catch { ok = false }
+    try { parsed = JSON.parse(body) } catch { ok = false }
     if (ok) {
-      const out = answerValue(parsed, ctx, depth)
-      return ctx.changed ? JSON.stringify(out) : text
+      const inner: AnswerCtx = { ...ctx, changed: false }
+      const out = answerValue(parsed, inner, depth)
+      if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
+      // What parsing loses (a number past 2^53, an escape) is checked on the text itself.
+      if (cleanAll(body, ctx) === body) return text
     }
   }
   return answerString(text, ctx, depth)
