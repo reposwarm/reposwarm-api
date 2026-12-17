@@ -9,6 +9,7 @@ const { AUTH_TOKEN, mockFetch } = vi.hoisted(() => {
   process.env.API_BEARER_TOKEN = 'api17-test-bearer-0123456789'
   process.env.LOG_LEVEL = 'silent'
   process.env.API17_FAKE_TOKEN = 'envsecret-api17-abcdef'
+  process.env.API17_B64CHARS_TOKEN = 'envsecretapi17abcdef12'
   process.env.API17_NUM_TOKEN = '98765432109876543210'
   process.env.API17_SAFE_NUM_TOKEN = '4503599627370497'
   // A secret value that is itself base64 of a URL with a password.
@@ -74,7 +75,7 @@ function readable(body: unknown): string[] {
   walk(body)
   return texts
 }
-const NEEDLES = [PW, 'FakePw2-api17-9876543210', 'FakePw3?>?~api17', GHP, 'envsecret-api17-abcdef', AUTH_TOKEN, 'AKIAFAKEAPI17ABCDEFG', 'shortpw1', '98765432109876543210', '4503599627370497']
+const NEEDLES = [PW, 'FakePw2-api17-9876543210', 'FakePw3?>?~api17', GHP, 'envsecret-api17-abcdef', AUTH_TOKEN, 'AKIAFAKEAPI17ABCDEFG', 'shortpw1', '98765432109876543210', '4503599627370497', 'envsecretapi17abcdef12']
 /** Every needle found in any readable form of the answer. */
 const leaks = (body: unknown, needles = NEEDLES) => [...new Set(readable(body).flatMap(t => needles.filter(n => t.includes(n))))]
 
@@ -218,9 +219,9 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
     expect(leaks(data)).toEqual([])
   })
 
-  it('a long plain string with a secret past the first 8192 chars is cut there', async () => {
+  it('a long plain string with a secret past the first 8192 chars is hidden whole', async () => {
     const data = await getHistory(ev('1', 'E', 'workflowExecutionFailedEventAttributes', { failure: { message: 'm', stackTrace: 'at x (a.js:1)\n'.repeat(2000) + URL_PW } }))
-    expect(data.events[0].details.failure.stackTrace).toMatch(/…\[truncated \d+ chars\]$/)
+    expect(data.events[0].details.failure.stackTrace).toBe('[redacted]')
     expect(leaks(data)).toEqual([])
   })
 
@@ -264,14 +265,13 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
     expect(leaks(data)).toEqual([])
   })
 
-  it('a long JSON payload stays JSON; a long string comes back whole, or cut when it holds a secret', async () => {
+  it('a long JSON payload stays JSON; a long string comes back whole, or hidden whole when it holds a secret', async () => {
     const big = { step_name: 's', prompt: 'p'.repeat(20_000) + ' ' + URL_PW, clean: 'word '.repeat(5000), plainWord: 'p'.repeat(20_000), tail: URL_PW }
     const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [payload(big)] } }))
     const out = JSON.parse(decoded(data.events[0].details.input.payloads[0].data))
     expect(out.step_name).toBe('s')
     expect(out.tail).toBe('https://[redacted]@git.invalid/org/r.git')
-    // scrub()'s cut: at most MAX_SCRUB_CHARS (8192), a run cut in half is dropped back up to 256 chars.
-    expect(out.prompt).toMatch(/^p{7936,8192}…\[truncated \d+ chars\]$/)
+    expect(out.prompt).toBe('[redacted]')
     expect(out.clean).toBe(big.clean)
     expect(out.plainWord).toBe(big.plainWord)
     expect(leaks(data)).toEqual([])
@@ -316,6 +316,11 @@ describe('R12-1: base64 and text a reader can still decode', () => {
     ['JSON-escaped slashes that split a base64 run', { m: JSON.stringify({ d: b64(URL3) }).replace(/\//g, '\\/') }],
     ['a BOM before JSON with a list under a secret-named key', pl(b64('\uFEFF' + JSON.stringify({ password: ['shortpw1'] })))],
     ['a short base64 run (12-59 chars) inside text', { m: 'x ' + b64('https://u:shortpw1@h') + ' y' }],
+    ['a duplicate key in decoded JSON hides a base64 run', pl(b64('{"a":"' + b64(URL2) + '","a":"x"}'))],
+    ['an env secret made of base64 chars, then base64 at another offset', pl('envsecretapi17abcdef12' + b64(URL2 + 'abc').replace(/=+$/, ''))],
+    ['base64 inside bytes that are not text, in a run', { message: 'see ' + Buffer.concat([Buffer.from([1, 2, 3]), Buffer.from(' ' + b64(URL2) + ' ')]).toString('base64') + ' end' }],
+    ['%-encoded JSON escapes', { message: `clone https:%5C/%5C/v:${PW2}@git.invalid/x failed` }],
+    ['a long password cut at 8192 chars', { m: 'x '.repeat(3900) + 'https://oauth2:' + PW2 + 'A'.repeat(600) + '@gitlab.invalid/x' }],
     ['userinfo longer than the window overlap', { m: 'x'.repeat(8000) + 'https://' + 'u'.repeat(5000) + ':' + PW2 + '@git.invalid/' }],
   ])('%s', async (_name, attrs) => {
     const data = 'eventId' in (attrs as any) ? await getHistory(attrs) : await getHistory(ev('1', 'E', 'workflowExecutionFailedEventAttributes', attrs))
@@ -400,6 +405,10 @@ describe('scrubAnswer(): cost stays bounded', () => {
     ['3 MB of "%25" (nested %-decoding)', () => '%25'.repeat(1_000_000)],
     ['3 MB of "Bearer "', () => 'Bearer '.repeat(430_000)],
     ['3 MB of "//" + 8000 chars with no @', () => ('//' + 'a'.repeat(8000) + ' ').repeat(375)],
+    ['2M zeros in a plain array', () => new Array(2_000_000).fill(0)],
+    ['700k distinct numbers', () => Array.from({ length: 700_000 }, (_, i) => i * 1.5)],
+    ['4 MB of "="', () => '='.repeat(4_000_000)],
+    ['4 MB of "a="', () => 'a='.repeat(2_000_000)],
     ['a JSON payload with 40k keys', () => ({ data: b64(Object.fromEntries(Array.from({ length: 40_000 }, (_, i) => ['a'.repeat(50) + i, 'a'.repeat(20) + ':,']))) })],
   ])('%s', (name, make) => {
     expect(time(name, make())).toBeLessThan(10_000)

@@ -63,9 +63,14 @@ function secretName(name: string): boolean {
 // that tries a 64-char name at every start position.
 // Only the first 4 value chars are matched; a secret value is extended to the end
 // of its run by hand, so a skipped value is never scanned twice.
-const NAME_CHAR = /[\w-]/
-const VALUE_CHAR = /[^\s"'\\,;&}]/
-const SEP_MARK = /[:=]/g
+// [\w-] and [^\s"'\\,;&}] by char code (a regex test per char is slow on long runs).
+const isNameChar = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 45
+const VALUE_STOP = /[\s"'\\,;&}]/
+const isValueChar = (text: string, i: number) => {
+  const c = text.charCodeAt(i)
+  if (c > 32 && c < 127) return c !== 34 && c !== 39 && c !== 92 && c !== 44 && c !== 59 && c !== 38 && c !== 125
+  return !VALUE_STOP.test(text[i])
+}
 // What ends a token-like run, for the cut below.
 const RUN_END = /[\s"'\\,;&}]/
 
@@ -82,9 +87,9 @@ const isQuote = (c: string | undefined) => c === '"' || c === "'"
  * the leftmost match. Each mark costs at most 17 + 64 + 17 + 4 steps.
  */
 function nextPair(text: string, from: number): { index: number; name: string; sep: string } | null {
-  SEP_MARK.lastIndex = from
-  for (let m = SEP_MARK.exec(text); m; m = SEP_MARK.exec(text)) {
-    const mark = m.index
+  for (let mark = from; mark < text.length; mark++) {
+    const c = text.charCodeAt(mark)
+    if (c !== 58 && c !== 61) continue // ':' '='
     let k = mark, n = 0
     while (n <= 8 && isBlank(text[k - 1])) { k--; n++ }
     if (n > 8) continue
@@ -93,7 +98,7 @@ function nextPair(text: string, from: number): { index: number; name: string; se
     while (n <= 8 && text[k - 1] === '\\') { k--; n++ }
     if (n > 8) continue
     const nameEnd = k
-    while (k > from && nameEnd - k < 64 && NAME_CHAR.test(text[k - 1])) k--
+    while (k > from && nameEnd - k < 64 && isNameChar(text.charCodeAt(k - 1))) k--
     if (k === nameEnd) continue
     let e = mark + 1
     n = 0
@@ -102,7 +107,7 @@ function nextPair(text: string, from: number): { index: number; name: string; se
     while (n < 8 && text[e] === '\\') { e++; n++ }
     if (isQuote(text[e])) e++
     let v = 0
-    while (v < 4 && e + v < text.length && VALUE_CHAR.test(text[e + v])) v++
+    while (v < 4 && e + v < text.length && isValueChar(text, e + v)) v++
     if (v < 4) continue
     return { index: k, name: text.slice(k, nameEnd), sep: text.slice(nameEnd, e) }
   }
@@ -300,7 +305,9 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (typeof value === 'string') return answerString(value, ctx, depth)
   if (typeof value === 'number') {
-    if (ctx.clean(String(value)) === String(value)) return value
+    const digits = String(value)
+    // Through answerString, so numbers share its memo and its budget.
+    if (answerString(digits, ctx, depth) === digits) return value
     ctx.changed = true
     return REDACTED
   }
@@ -330,10 +337,11 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
 function cleanAll(s: string, ctx: AnswerCtx): string {
   if (s.length <= MAX_SCRUB_CHARS) return ctx.clean(s)
   USERINFO.lastIndex = 0
-  if (USERINFO.test(s) || ctx.secrets.some(secret => s.includes(secret))) return ctx.clean(s)
+  // scrub() would cut it, and a cut can land inside a long password: hidden whole.
+  if (USERINFO.test(s) || ctx.secrets.some(secret => s.includes(secret))) return REDACTED
   for (let i = 0; i < s.length; i += ctx.window) {
     const part = s.slice(i, i + MAX_SCRUB_CHARS)
-    if (ctx.clean(part) !== part) return ctx.clean(s)
+    if (ctx.clean(part) !== part) return REDACTED
   }
   return s
 }
@@ -373,9 +381,9 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
     return REDACTED
   }
   ctx.changed = true
-  // A secret in the text and one in the bytes: neither form is safe to send.
-  if (plain !== s && inner.changed) return REDACTED
-  if (plain !== s) return plain
+  // A secret in the base64 text itself: what is left of it may still decode (at
+  // another offset), so it is hidden whole.
+  if (plain !== s) return REDACTED
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
   if (/[-_]/.test(s)) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
   if (!s.endsWith('=')) encoded = encoded.replace(/=+$/, '')
@@ -395,7 +403,7 @@ function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   const inner: AnswerCtx = { ...ctx, changed: false }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
-  else if (cleanAll(text, inner) !== text) return true
+  else plainText(text, inner, depth + 1)
   return inner.changed
 }
 
@@ -410,17 +418,18 @@ function plainText(s: string, ctx: AnswerCtx, depth: number): string {
   // Base64 runs, also after %-decoding and JSON unescaping, at every offset.
   const views = new Set([s])
   if (s.includes('%')) views.add(decodeRuns(s))
-  if (s.includes('\\')) views.add(unescapeJson(s))
+  for (const v of [...views]) if (v.includes('\\')) views.add(unescapeJson(v))
   for (const view of views) {
     for (const run of view.match(BASE64_RUN) ?? []) {
       if (bytesHit(decodeAt(run, 0), ctx, depth) || offsetHit(run, ctx, depth)) { ctx.changed = true; return REDACTED }
     }
   }
   let out = cleanAll(s, ctx)
-  if (out === s && s.includes('\\')) {
-    const plain = unescapeJson(s)
-    const masked = cleanAll(plain, ctx)
-    if (masked !== plain) out = masked
+  // The rule %-decodes by itself; an escape (also one under %-encoding) is undone here.
+  for (const v of views) {
+    if (out !== s || v === s) continue
+    const masked = cleanAll(v, ctx)
+    if (masked !== v) out = masked
   }
   if (out !== s) ctx.changed = true
   return out
@@ -436,8 +445,10 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       const inner: AnswerCtx = { ...ctx, changed: false }
       const out = answerValue(parsed, inner, depth)
       if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
-      // What parsing loses (a number past 2^53, an escape) is checked on the text itself.
-      if (cleanAll(body, ctx) === body) return text
+      // What parsing loses (a number past 2^53, a duplicate key) is checked on the text itself.
+      const raw: AnswerCtx = { ...ctx, changed: false }
+      plainText(body, raw, depth)
+      if (!raw.changed) return text
     }
   }
   return answerString(text, ctx, depth)

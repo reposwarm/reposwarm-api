@@ -31,13 +31,13 @@ const isSecretName = (n: string) => scrubPairs(`${n}=abcd`) !== `${n}=abcd`
 
 let seed = 17
 const rand = (n: number) => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n }
-const PIECES = ['a', 'b', 'Z', '9', '_', '-', 'token', 'key', 'pat', 'path', 'monkey', 'max_tokens', ':', '=', ' ', '\t', '"', "'", '\\', ',', ';', '&', '}', '@', '/', '.', 'x'.repeat(70), 'secret', '\n']
+const PIECES = ['a', 'b', 'Z', '9', '_', '-', 'token', 'key', 'pat', 'path', 'monkey', 'max_tokens', ':', '=', ' ', '\t', '"', "'", '\\', ',', ';', '&', '}', '@', '/', '.', 'x'.repeat(70), 'secret', '\n', '\u00a0', '\u2028', '\x01', '\x7f', 'é', 'K', '\r']
 
 describe('scrubPairs matches the earlier regex scan', () => {
-  it('on 20000 random texts', () => {
+  it('on 50000 random texts', () => {
     expect(SECRET_WORD.test('token')).toBe(true)
     let diffs = 0
-    for (let i = 0; i < 20_000; i++) {
+    for (let i = 0; i < 50_000; i++) {
       let t = ''
       const len = 1 + rand(40)
       for (let j = 0; j < len; j++) t += PIECES[rand(PIECES.length)]
@@ -57,6 +57,9 @@ describe('scrubPairs matches the earlier regex scan', () => {
     ['value of 3', 'token=abc'],
     ['pair in a value', 'message=token=abcd1234'],
     ['two pairs', 'api_key=abcd1234 password: "efgh5678"'],
+    ['a secret word just past the 64-char name', 'token' + 'x'.repeat(70) + '=abcd'],
+    ['a single quote inside the first 4 value chars', "token=ab'cd"],
+    ['a double quote inside the first 4 value chars', 'token=ab"cd'],
   ])('%s', (_name, t) => {
     expect(scrubPairs(t)).toBe(reference(t, isSecretName))
   })
