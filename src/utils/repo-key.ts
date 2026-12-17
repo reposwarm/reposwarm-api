@@ -97,6 +97,47 @@ const RAW_KEY = 'raw '
 // eslint-disable-next-line no-control-regex -- matching control characters is the point
 const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
 
+/**
+ * docKey for a name (nameKey) and for the URL a key-shaped name goes with
+ * (nameRuleError). The same as docKey, except for ssh-family text git does
+ * not read the way the URL parser does. git %-decodes the whole ssh URL
+ * (user, host and port too) before it splits it, then sends the path as
+ * typed: ssh://github.com%2F@evil.com/o/r is host github.com, path
+ * /@evil.com/o/r, and h%3A2222 is port 2222, while the parser drops that
+ * userinfo and keeps that host. So ssh-family text with a '%', '\\' or a
+ * non-ASCII character in the user or host part, a '[' or ']' in the user
+ * part, a raw '?', '#', space or control character (the parser drops or
+ * strips them), a '.' or '..' part, a '[' or ']' or a control character in the path
+ * after %-decoding (the parser resolves the first; git does not decode
+ * %00), or no host gets the raw-text key: such a name meets only the same
+ * text.
+ * Rows keep docKey for their own URL, so rows stored with such a URL open
+ * the docs they opened before.
+ * shortcut: such a row URL still shares the key of the path the parser reads; a stricter row key would take its old docs away.
+ */
+function nameDocKey(text: string): string {
+  if (!SSH_URL.test(text)) return docKey(text)
+  const rest = text.replace(SCHEME_URL, '')
+  const slash = rest.indexOf('/')
+  const authority = slash < 0 ? rest : rest.slice(0, slash)
+  const host = authority.slice(authority.lastIndexOf('@') + 1).replace(/:\d*$/, '')
+  // git reads '[' in the user part as the start of a bracketed host (ssh://[evil.com]@github.com is evil.com).
+  const user = authority.slice(0, Math.max(authority.lastIndexOf('@'), 0))
+  if (SSH_LITERAL.test(rest) || SSH_AUTHORITY_LITERAL.test(authority) || /[[\]]/.test(user) || !host ||
+    (slash >= 0 && SSH_DECODED_PATH_LITERAL.test(decodeURIComponentSafe(rest.slice(slash))))) return RAW_KEY + text
+  return docKey(text)
+}
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const SSH_LITERAL = /[?#\u0000-\u0020\u007f]/
+// In the user or host part: a '%' or '\\' (git decodes or keeps them), or any
+// non-ASCII character (git sends the host as typed; the parser maps it to
+// ASCII, so ssh://ｇｉｔｈｕｂ.com would read as github.com).
+// In the %-decoded path: a '.' or '..' part, a control character (git keeps %00 as typed), or a
+// '[' or ']' (git reads '@[' anywhere as a bracketed host: ssh://github.com/x@[evil.com]/o/r is evil.com).
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const SSH_DECODED_PATH_LITERAL = /\/\.\.?(\/|$)|[[\]\u0000-\u001f\u007f]/
+const SSH_AUTHORITY_LITERAL = /[%\\\u0080-\u{10ffff}]/u
+
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no
 // scheme, so a scheme-free rule is the only one both sides can share.
 const DEFAULT_PORTS = new Set(['', '22', '80', '443'])
@@ -118,7 +159,7 @@ export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
 // ─── The one rule for names that stand for a repository ────────────────
 //
-// A name is key-shaped when it is a URL (http(s)://), an scp-style URL
+// A name is key-shaped when it is a URL (http(s)://, ssh://), an scp-style URL
 // (git@host:path), or a '~' name whose first part looks like a host (holds a
 // dot, is an IP, or has a port): github.com~o~r, 10.0.1.253~c-late. A
 // key-shaped name stands for the repo key it normalizes to (nameKey), the
@@ -131,9 +172,20 @@ export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
 const HOST_LIKE = /\.|^\[[0-9a-f:.]+\]$|:\d+$/i
 
+// ssh URLs as git writes them (ssh://, git+ssh://, ssh+git://, any case).
+const SSH_URL = /^(ssh|git\+ssh|ssh\+git):\/\//i
+
+/**
+ * True for a name that is key-shaped now but was a plain name until ssh URL
+ * names became key-shaped: docs and rows saved under such a name were never
+ * checked against a URL, so the wiki keeps them under the name itself and
+ * never folds them into its key's repo (shownNames).
+ */
+export const uncheckedKeyName = (name: string) => SSH_URL.test(name)
+
 /** The repo key a key-shaped name stands for, or undefined for a plain name. */
 export function nameKey(name: string): string | undefined {
-  if (/^https?:\/\//i.test(name)) return docKey(name)
+  if (/^https?:\/\//i.test(name) || SSH_URL.test(name)) return nameDocKey(name)
   // An scp-shaped name is key-shaped only with the git user (a@b:c stays plain).
   if (SCP.test(name) && name.toLowerCase().startsWith('git@')) return docKey(name)
   if (name.includes('~') && !name.includes('/')) {
@@ -160,7 +212,7 @@ export function nameRuleError(name: string, url: unknown): string | undefined {
   const key = nameKey(name)
   if (key === undefined) return undefined
   if (typeof url !== 'string' || !url) return 'a repo name shaped like a URL or a repo key (host~owner~repo) needs a URL'
-  return docKey(url) === key ? undefined : 'a repo name shaped like a URL or a repo key (host~owner~repo) must name the same repository as its URL'
+  return nameDocKey(url) === key ? undefined : 'a repo name shaped like a URL or a repo key (host~owner~repo) must name the same repository as its URL'
 }
 
 function safeDecode(s: string): string {

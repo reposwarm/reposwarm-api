@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -152,7 +152,8 @@ async function registry(registered?: Repository[]): Promise<Registry> {
  *   row (POST/PUT/PATCH /repos now refuse such names) to show them.
  */
 export function shownNames(name: string, reg: Registry): string[] {
-  const key = nameKey(name)
+  // An ssh URL name: plain here, as before it was key-shaped (uncheckedKeyName).
+  const key = uncheckedKeyName(name) ? undefined : nameKey(name)
   if (reg.names.has(name)) {
     if (key === undefined) return [name]
     // A URL-shaped row whose own URL is another repo: its docs may come from a
@@ -166,6 +167,11 @@ export function shownNames(name: string, reg: Registry): string[] {
     return reg.byKey.get(key) ?? [name]
   }
   if (key === undefined) return [name]
+  return shownForKey(key, reg)
+}
+
+/** Where an unregistered key-shaped name's docs show: the rows of its key, else its '~' form (hidden: none). */
+function shownForKey(key: string, reg: Registry): string[] {
   const owners = reg.byKey.get(key)
   if (owners !== undefined) return owners
   const fallback = keyDocName(key)
@@ -198,7 +204,22 @@ export interface WikiRepo { name: string; prefixes: string[]; reg: Registry }
 
 export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   const reg = await registry()
-  const shown = shownNames(asked, reg)
+  let shown = shownNames(asked, reg)
+  // An unregistered ssh URL name (unchecked, see uncheckedKeyName):
+  // 1. docs saved under that very name before stay its own: when there are
+  //    any, or its key is raw text (no host), it opens those only;
+  // 2. else, when GET /wiki lists a row under it (an ssh row name with
+  //    userinfo is listed without it: ssh://git@h/o/r as ssh://h/o/r), it
+  //    opens that row (first by name order), never the repo the name points at;
+  // 3. else it opens its repo key's docs, as the https URL does.
+  const sshKey = uncheckedKeyName(asked) && !reg.names.has(asked) ? nameKey(asked) : undefined
+  if (sshKey !== undefined) {
+    const own = { name: asked, prefixes: [`_result_${asked}_`], reg }
+    if (isRawKey(sshKey) || (await wikiItems(own)).length > 0) return own
+    const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    if (row !== undefined) { asked = row; shown = shownNames(row, reg) }
+    else shown = shownForKey(sshKey, reg)
+  }
   // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
   if (shown.length === 0) return { name: docKeyName(asked), prefixes: [], reg }
   // Asked by a registered name: that row; else the first row the docs show under.
