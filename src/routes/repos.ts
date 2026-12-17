@@ -3,7 +3,7 @@ import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
 import type { Repository } from '../types/index.js'
-import { nameRuleError, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
+import { nameRuleError, withoutUserinfo, hasUserinfo, sourceLabel } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -14,13 +14,20 @@ const router = Router()
 
 // Every repo these routes answer with goes through shown(): a URL (or a URL
 // name) can hold a password or token in its userinfo; the table keeps it as
-// given (the worker clones with it), answers never carry it.
+// given (the worker clones with it), answers never carry it. The source
+// label is the URL host's (sourceLabel), the same rule putRepo stores, so
+// rows stored with the old 'GitHub' default answer right too.
 function shown<T extends Record<string, any>>(repo: T): T {
   return {
     ...repo,
     ...(typeof repo.name === 'string' ? { name: withoutUserinfo(repo.name) } : {}),
-    ...(typeof repo.url === 'string' ? { url: withoutUserinfo(repo.url) } : {}),
+    ...(typeof repo.url === 'string' ? { url: withoutUserinfo(repo.url), source: sourceLabel(repo.url, repo.source) } : {}),
   }
+}
+/** `body`, plus the new URL's own source label when it changes the URL and sends no source. */
+function newUrlLabel(repo: Repository, body: Record<string, any>): Record<string, any> {
+  if (!body || body.url === undefined || body.url === repo.url || body.source !== undefined) return body
+  return { ...body, source: sourceLabel(body.url) }
 }
 // A name is shown in lists, the wiki and logs: it must not hold a credential.
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
@@ -57,7 +64,7 @@ router.post('/repos', async (req, res) => {
   const ruleError = typeof name === 'string' ? (hasUserinfo(name) ? NAME_USERINFO : nameRuleError(name, url)) : undefined
   if (ruleError) { res.status(400).json({ error: ruleError }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
-  res.status(201).json({ data: shown({ name, url, source: source || 'GitHub', enabled: enabled !== false }) })
+  res.status(201).json({ data: shown({ name, url, source, enabled: enabled !== false }) })
 })
 
 router.get('/repos/:name', async (req, res) => {
@@ -78,15 +85,17 @@ router.put('/repos/:name', async (req, res) => {
     const ruleError = nameRuleError(req.params.name, req.body.url)
     if (ruleError) { res.status(400).json({ error: ruleError }); return }
   }
-  await dynamodb.updateRepo(req.params.name, req.body)
-  res.json({ data: shown({ ...repo, ...req.body }) })
+  // A new URL with no source sent: the label of the new URL's host, not the old one's.
+  const updates = newUrlLabel(repo, req.body)
+  await dynamodb.updateRepo(req.params.name, updates)
+  res.json({ data: shown({ ...repo, ...updates }) })
 })
 
 router.patch('/repos/:name', async (req, res) => {
   const { name } = req.params
   const existing = await dynamodb.getRepo(name)
   if (!existing) return res.status(404).json({ error: `Repo '${withoutUserinfo(name)}' not found` })
-  const updated = { ...existing, ...req.body }
+  const updated = { ...existing, ...newUrlLabel(existing, req.body) }
   // The rule applies when the name or the URL changes (see PUT).
   if (updated.name !== existing.name || updated.url !== existing.url) {
     const ruleError = typeof updated.name !== 'string' ? 'name must be a string'

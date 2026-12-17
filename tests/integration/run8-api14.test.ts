@@ -146,6 +146,8 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
     ['path case (scp row)', 'git@git.corp:Team/App.git', 'https://git.corp/team/app'],
     ['path case (scp doc)', 'https://git.corp/team/app', 'git@git.corp:Team/App.git'],
     ['scp path that looks like a port', 'git@git.corp:8443/team/app.git', 'https://git.corp:8443/team/app'],
+    // API-15: git reads u:pw@h:p as ssh host 'u' (the text before the first ':').
+    ['a user:password before the @ (ssh host bob)', 'bob:fake-pw@git.corp:team/app.git', 'https://git.corp/team/app'],
   ])('%s: a row of one never shows the docs a start of the other wrote', async (_l, mine, other) => {
     repo('a', mine)
     doc(docRepoName(other), 'hl_overview', 'OTHER REPO')
@@ -155,7 +157,6 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
 
   it.each([
     ['github.com scp, mixed case', 'git@github.com:Chalk/Strip-Ansi.git', 'https://github.com/chalk/strip-ansi'],
-    ['scp with a password', 'bob:fake-pw@git.corp:team/app.git', 'https://git.corp/team/app'],
     ['scp with a leading /', 'git@git.corp:/team/app.git', 'https://git.corp/team/app'],
   ])('%s: an scp row and an https start of the same repo share docs', async (_l, mine, other) => {
     repo('a', mine)
@@ -184,7 +185,7 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
   it.each(LITERAL_SCP)('%s: write key (row URL) equals read key (URL as name), and joins no https/ssh key', (url) => {
     expect(nameKey(url)).toBe(docKey(url))
     // The raw-text key, as on main: no host, so no https/ssh row of git.corp (with or without a path).
-    expect(docKey(url).startsWith('git@')).toBe(true)
+    expect(docKey(url).startsWith('raw git@')).toBe(true)
     for (const o of OTHER_SPELLINGS) {
       expect(docKey(url), o).not.toBe(docKey(o))
       // No start writes under an scp doc name (starts take http(s) only); its key joins none either.
@@ -201,10 +202,12 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
   it.each([
     ['https:user@git.corp:8443/t/a', 'git.corp:8443/t/a'], ['http:user@git.corp:8443/t/a', 'git.corp:8443/t/a'],
     ['HTTPS:user@git.corp/t/a', 'git.corp/t/a'], ['HTTPS:user@git.corp:8443/t/a', 'git.corp:8443/t/a'], ['ssh:user@git.corp:t/a', ''], ['git:user@git.corp:t/a', ''],
-  ])('%s: a known scheme and a colon is never read as scp (key as on main)', (url, mainKey) => {
-    // main read these with the URL parser; where it found no host the key is the raw text.
-    expect(docKey(url)).toBe(mainKey || url.replace(/^[a-z]+:/i, ''))
+  ])('%s: a known scheme and a colon is never read as scp', (url) => {
+    // API-15: with no '//' git reads it as ssh to host 'https' (or 'ssh', ...),
+    // so it is not read as a URL either: the raw-text key, with no host.
+    expect(docKey(url)).toBe(`raw ${url}`)
     expect(docKey(url)).not.toBe(docKey('https://git.corp/8443/t/a'))
+    expect(docKey(url)).not.toBe(docKey('https://git.corp:8443/t/a'))
   })
 
   it.each([
@@ -214,8 +217,7 @@ describe('S1: one doc key on write and read for every scheme, port, case, slash 
   })
 
   it.each([
-    ['u:pw@git.corp:team/app', 'git.corp/team/app'], ['bob@git.corp:team/app.git', 'git.corp/team/app'],
-    ['httpx:pw@git.corp:team/app', 'git.corp/team/app'], ['git@git.corp:team..x/a...b', 'git.corp/team..x/a...b'],
+    ['bob@git.corp:team/app.git', 'git.corp/team/app'], ['git@git.corp:team..x/a...b', 'git.corp/team..x/a...b'],
   ])('%s stays scp', (url, key) => {
     expect(docKey(url)).toBe(key)
   })

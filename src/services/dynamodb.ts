@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -58,7 +58,7 @@ export async function putRepo(repo: Partial<Repository> & { name: string }): Pro
       repository_name: repo.name,
       analysis_timestamp: 0,
       url: repo.url || '',
-      source: repo.source || 'GitHub',
+      source: sourceLabel(repo.url, repo.source),
       enabled: repo.enabled !== false,
       status: repo.status || 'active',
       ...(repo.lastAnalyzed && { lastAnalyzed: repo.lastAnalyzed })
@@ -455,25 +455,44 @@ export async function getPromptType(type: string): Promise<any> {
 
 // === Config ===
 
+const CONFIG_DEFAULTS: RepoSwarmConfig = {
+  defaultModel: 'claude-sonnet-5-5',
+  chunkSize: 10, sleepDuration: 2000, parallelLimit: 3, tokenLimit: 200000,
+  scheduleExpression: 'rate(6 hours)'
+}
+const CONFIG_KEY = { repository_name: '_config', analysis_timestamp: 0 }
+
+/** The type a setting's value must have. */
+export const configType = (key: keyof RepoSwarmConfig) => typeof CONFIG_DEFAULTS[key] as 'number' | 'string'
+/** True when `value` has the type of setting `key` (a number must be finite). */
+export function configValueOk(key: keyof RepoSwarmConfig, value: unknown): boolean {
+  return typeof value === configType(key) && (typeof value !== 'number' || Number.isFinite(value))
+}
+
+async function getConfigItem(): Promise<Record<string, any> | undefined> {
+  const res = await docClient.send(new GetCommand({ TableName: TABLE, Key: CONFIG_KEY }))
+  return res.Item
+}
+
+/**
+ * The settings, one shape whether or not the record exists: each setting
+ * from the record, else its default. Never the record's own key fields
+ * (repository_name, analysis_timestamp) or other stored fields.
+ */
 export async function getConfig(): Promise<RepoSwarmConfig> {
-  const res = await docClient.send(new GetCommand({
-    TableName: TABLE, Key: { repository_name: '_config', analysis_timestamp: 0 }
-  }))
-  if (!res.Item) {
-    return {
-      defaultModel: 'claude-sonnet-5-5',
-      chunkSize: 10, sleepDuration: 2000, parallelLimit: 3, tokenLimit: 200000,
-      scheduleExpression: 'rate(6 hours)'
-    }
-  }
-  return res.Item as unknown as RepoSwarmConfig
+  const item = await getConfigItem() || {}
+  const cfg = { ...CONFIG_DEFAULTS }
+  // A stored value of another type (an old write) reads as the default.
+  for (const k of Object.keys(cfg) as (keyof RepoSwarmConfig)[]) if (configValueOk(k, item[k])) (cfg as any)[k] = item[k]
+  return cfg
 }
 
 export async function putConfig(cfg: Partial<RepoSwarmConfig>): Promise<void> {
-  const current = await getConfig()
+  // Other fields already in the record are kept as they are.
+  const current = await getConfigItem() || CONFIG_DEFAULTS
   await docClient.send(new PutCommand({
     TableName: TABLE,
-    Item: { repository_name: '_config', analysis_timestamp: 0, ...current, ...cfg }
+    Item: { ...current, ...cfg, ...CONFIG_KEY }
   }))
 }
 
