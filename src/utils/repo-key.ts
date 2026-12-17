@@ -59,11 +59,17 @@ export function docKey(url: string): string {
   // The scp form (user@host:path, no scheme) is ssh to host:22 with that
   // path. Read here, so a row's scp URL (the write side: registry) and an scp
   // name (the read side: nameKey) get one key. git sends an scp path to ssh
-  // as typed, so one holding '?', '#', '%' or a '..' part (or such a host) is
-  // not given URL meaning: it keeps the raw-text key, with no host, as on main.
-  const scp = KNOWN_SCHEME.test(url) ? null : SCP.exec(url)
+  // as typed, so one holding '?', '#', '%', a '.' or '..' part, a space or a
+  // control character (or such a host) is not given URL meaning (the URL
+  // parser would drop or resolve it): it keeps the raw-text key (the text
+  // as typed, no host).
+  const scp = SCP.exec(url)
   if (scp && !SCP_LITERAL.test(`${scp[1]}:${scp[2]}`)) url = `ssh://${scp[1]}/${scp[2]}` // a leading '/' in path: docKeyOf folds the '//'
   try {
+    // Only scheme://... text is read as a URL. The URL parser also reads
+    // https:h/p or https:user@h:8443/p (no '//') as a host; git does not
+    // (it is ssh to host 'https'), so such text keeps the raw-text key.
+    if (!SCHEME_URL.test(url)) throw new Error('not scheme://')
     const u = new URL(url)
     // A non-special scheme (ssh://) leaves the host as typed (%-escaped, no
     // IDNA); read it as https does, the way nameKey reads a '~' name's host.
@@ -71,18 +77,25 @@ export function docKey(url: string): string {
     try { hostname = new URL(`https://${u.hostname}/`).hostname } catch { /* keep it */ }
     return docKeyOf(hostname, u.port, u.pathname)
   } catch {
-    return docKeyOf('', '', url)
+    // Not a URL git or the parser agree on: the text itself, as typed (no
+    // decoding or folding, so two such texts meet only when they are equal),
+    // after RAW_KEY: github.com/o/r with no scheme is a local path to git,
+    // and must not meet https://github.com/o/r.
+    return RAW_KEY + url
   }
 }
 
-// user@host:path with no scheme ('/' before '@' means a scheme URL's userinfo).
-const SCP = /^[^@/\s]+@([^:/\s]+):(.+)$/
-// Text that starts with a known scheme and ':' (https:user@h:8443/t/a) is a
-// URL, never scp. shortcut: so an scp user named http, https, ssh or git with
-// a password (git:pw@h:p) is read as a URL too (no host), as on main.
-const KNOWN_SCHEME = /^(https?|ssh|git):/i
+// user@host:path with no scheme. git takes the text before the first ':' as
+// the ssh host, so a ':' or '/' before the '@' is not this form: u:pw@h:p and
+// https:user@h:8443/t/a go to ssh host 'u' / 'https', never to h.
+const SCP = /^[^@/:\s]+@([^:/\s]+):(.+)$/
+const SCHEME_URL = /^[a-z][a-z0-9+.-]*:\/\//i
+// Starts every raw-text key. A host never holds a space, so no key with a
+// host (or a hostless '/path' key) starts with it.
+const RAW_KEY = 'raw '
 // host:path text an scp key must not read with URL rules.
-const SCP_LITERAL = /[?#%]|(^|[:/])\.\.(\/|$)/
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const SCP_LITERAL = /[?#%\u0000-\u0020\u007f]|(^|[:/])\.\.?(\/|$)/
 
 // Dropped from the key whatever the scheme (see docKey). A '~' name has no
 // scheme, so a scheme-free rule is the only one both sides can share.
@@ -172,6 +185,9 @@ export function keyDocName(key: string): string {
   return `${HOST_LIKE.test(host) || !host ? host : `${host}.`}${escaped}`.replace(/\//g, '~')
 }
 
+/** True when `key` (a docKey) is a raw-text key: the text had no host the API reads. */
+export const isRawKey = (key: string) => key.startsWith(RAW_KEY)
+
 export function docRepoName(url: string): string {
   return keyDocName(docKey(url))
 }
@@ -228,3 +244,50 @@ export function hasUserinfo(text: string): boolean {
   return withoutUserinfo(text) !== text
 }
 
+/**
+ * The `source` label of a repository row: what its URL's host is. GitHub,
+ * GitLab, Bitbucket, AzureDevOps and CodeCommit for their own hosts (the
+ * names discover and the CLI use), else the caller's own label (a
+ * self-hosted GitLab may be called GitLab), else 'Git'. 'GitHub' only for
+ * github.com: it was the old default for every row, so a stored or sent
+ * 'GitHub' on any other host reads as 'Git'.
+ * shortcut: GitHub Enterprise on its own host shows as 'Git'; the URL cannot tell.
+ */
+export function sourceLabel(url: unknown, given?: unknown): string {
+  const known = typeof url === 'string' ? knownHostLabel(url) : undefined
+  if (known) return known
+  if (typeof given === 'string' && given.trim() && given.trim().toLowerCase() !== 'github') return given
+  return 'Git'
+}
+
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const NO_HOST_TEXT = /[\u0000-\u0020\u007f\\]/
+// [user@]host:path, the CLI's scpURL pattern (reposwarm-cli repos.go): the
+// user is optional, and a ':' before any '@' ends the host (u:pw@h:p is host
+// u), as git reads it. The label only; docKey keeps SCP (a user is needed).
+const LABEL_SCP = /^(?:[^@/:]+@)?([^@/:[\]]+):./
+
+function knownHostLabel(url: string): string | undefined {
+  if (/^codecommit:/i.test(url)) return 'CodeCommit' // git-remote-codecommit (codecommit::region://repo)
+  // Text with no '://' is read as the CLI reads it: the scp form, else no host.
+  let host: string
+  if (!url.includes('://')) {
+    const scp = LABEL_SCP.exec(url)
+    if (!scp) return undefined
+    host = scp[1]
+  } else {
+    // scheme://host only. The URL parser drops tabs and newlines, reads '\\'
+    // as '/' and decodes '%' in a host; curl refuses control characters and
+    // does neither. So text with any of them is read for no host.
+    if (!SCHEME_URL.test(url) || NO_HOST_TEXT.test(url) || url.replace(SCHEME_URL, '').split(/[/?#]/)[0].includes('%')) return undefined
+    try { host = new URL(url).hostname } catch { return undefined }
+  }
+  host = host.toLowerCase().replace(/\.$/, '')
+  const is = (domain: string) => host === domain || host.endsWith(`.${domain}`)
+  if (is('github.com')) return 'GitHub'
+  if (is('gitlab.com')) return 'GitLab'
+  if (is('bitbucket.org')) return 'Bitbucket'
+  if (is('dev.azure.com') || is('visualstudio.com')) return 'AzureDevOps'
+  if (/^git-codecommit(-fips)?\./.test(host) && /\.amazonaws\.com(\.cn)?$/.test(host)) return 'CodeCommit'
+  return undefined
+}

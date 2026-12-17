@@ -24,7 +24,7 @@ npm start       # Production
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/health` | No | Health check. Top-level `status` (and `api`) is `healthy` when DynamoDB and Temporal answer, else `degraded`; it does not look at workers. For workers read `worker.status`: `healthy` (at least one worker polled Temporal in the last 90 s; `worker.count` says how many), `stopped` (Temporal lists no worker), `unknown` (workers listed but none polled lately, or Temporal could not be read). A monitor that must see a dead worker fleet should alert on `worker.status` other than `healthy` |
-| GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given |
+| GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given. `source` names the URL's host: `GitHub` (github.com), `GitLab` (gitlab.com), `Bitbucket` (bitbucket.org), `AzureDevOps` (dev.azure.com, visualstudio.com), `CodeCommit`; any other host is the label sent with the repo (a sent `GitHub` is replaced), or `Git` |
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo. `GET` carries `hasDocs` with the same value as that row in `GET /repos` (left out when the doc scan fails) |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
 | GET | `/workflows` | Yes | List workflows |
@@ -43,7 +43,7 @@ npm start       # Production
 | PUT | `/prompts/:name/context` | Yes | Context deps |
 | GET | `/prompts/:name/versions` | Yes | Version history |
 | POST | `/prompts/:name/rollback` | Yes | Rollback version |
-| GET/PUT | `/config` | Yes | Configuration |
+| GET/PUT | `/config` | Yes | Configuration: always the six settings (`defaultModel`, `chunkSize`, `sleepDuration`, `parallelLimit`, `tokenLimit`, `scheduleExpression`), each stored value or its default |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
 | GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible. A worker is `healthy` only with a poll in the last 90 s; one Temporal still lists without that is `unknown` |

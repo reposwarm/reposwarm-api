@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -501,6 +501,9 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // ('~' for '/'), not the name as typed, so the wiki finds them (R5-3).
   let docName = repo
   if (nameKey(repo) !== undefined) {
+    // A URL with no host the API can read has no '~' doc name a row could
+    // not also take as a plain name: such a URL runs by a plain name only.
+    if (isRawKey(docKey(url))) return { repo: shown(repo), status: 'rejected', error: 'repo_url has no host the API can read (e.g. a port out of range); start it by a plain repo name' }
     docName = docRepoName(url)
     // A repo registered under that very name (another URL) owns those docs.
     const owner = await tableGetRepo(docName)
