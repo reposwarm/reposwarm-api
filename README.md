@@ -26,24 +26,34 @@ npm start       # Production
 | GET | `/health` | No | Health check. Top-level `status` (and `api`) is `healthy` when DynamoDB and Temporal answer, else `degraded`; it does not look at workers. For workers read `worker.status`: `healthy` (at least one worker polled Temporal in the last 90 s; `worker.count` says how many), `stopped` (Temporal lists no worker), `unknown` (workers listed but none polled lately, or Temporal could not be read). A monitor that must see a dead worker fleet should alert on `worker.status` other than `healthy` |
 | GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given. `source` names the URL's host: `GitHub` (github.com), `GitLab` (gitlab.com), `Bitbucket` (bitbucket.org), `AzureDevOps` (dev.azure.com, visualstudio.com), `CodeCommit`; any other host is the label sent with the repo (a sent `GitHub` is replaced), or `Git` |
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo. `GET` carries `hasDocs` with the same value as that row in `GET /repos` (left out when the doc scan fails) |
+| PATCH | `/repos/:name` | Yes | Change only the fields sent; the others stay |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
-| GET | `/workflows` | Yes | List workflows |
+| GET | `/workflows` | Yes | List workflows. Paging: when there are more rows the answer has `nextPageToken`; send it back unchanged as `nextPageToken` or `pageToken` (both at once is `400`; a token that is not valid is `400`) |
+| GET | `/workflows/status` | Yes | Workflow detail with the id in the query: `?id=<workflow id>` (needed, else `400`), `runId?` |
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
 | POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
-| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?`, `force?`) |
-| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`), or one run per repo with `repos` |
+| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?` 100–21000, `force?`). `chunk_size` is accepted but not used here; the answer then names it in `ignored`. `warnings` in the answer says when the `model` asked for was changed or not sent to the worker |
+| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?` 0.1–168, default 24; `chunk_size?` 1–20, default 10; `model?`; `max_tokens?` 100–21000; `force?`), or one run per repo with `repos` (at most 50 names). With `repos`, `sleep_hours` and `chunk_size` are accepted but not used, and the answer names them in `ignored`. `warnings` as for `/investigate/single` |
 | GET | `/wiki` | Yes | List documented repos |
-| GET | `/wiki/:repo` | Yes | List sections |
+| GET | `/wiki/:repo` | Yes | List sections. `:repo` is a registered repo name, a `host~owner~repo` name (`github.com~chalk~strip-ansi`) or the repo's URL (`https://…`, `git@host:owner/repo`, `ssh://…`). Rows registered with the same URL share their docs |
+| GET | `/wiki/:repo/raw` | Yes | All sections of the repo as one markdown text (`text/markdown`) |
 | GET | `/wiki/:repo/:section` | Yes | Get content |
 | GET/POST | `/prompts` | Yes | List/create prompts |
+| GET | `/prompts/types` | Yes | List repo types |
+| GET | `/prompts/types/:type` | Yes | One repo type |
+| POST | `/prompts/export` | Yes | All prompts, types and prompt versions as one JSON answer |
+| POST | `/prompts/import` | Yes | Save each prompt in `prompts` (body `{ prompts: [...] }`) |
 | GET/PUT/DELETE | `/prompts/:name` | Yes | CRUD prompt |
 | PUT | `/prompts/:name/order` | Yes | Reorder |
 | PUT | `/prompts/:name/toggle` | Yes | Enable/disable |
 | PUT | `/prompts/:name/context` | Yes | Context deps |
 | GET | `/prompts/:name/versions` | Yes | Version history |
-| POST | `/prompts/:name/rollback` | Yes | Rollback version |
+| GET | `/prompts/:name/versions/:version` | Yes | One version |
+| POST/PUT | `/prompts/:name/rollback` | Yes | Rollback version |
 | GET/PUT | `/config` | Yes | Configuration: always the six settings (`defaultModel`, `chunkSize`, `sleepDuration`, `parallelLimit`, `tokenLimit`, `scheduleExpression`), each stored value or its default |
+| GET/POST | `/tokens` | Yes | List API tokens (no token values) / create one (`label?`). The answer to `POST` shows the new token once; it is not shown again |
+| DELETE | `/tokens/:id` | Yes | Revoke an API token |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
 | GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible. A worker is `healthy` only with a poll in the last 90 s; one Temporal still lists without that is `unknown` |
@@ -59,6 +69,7 @@ npm start       # Production
 | POST | `/services/:name/start` | Yes | Start a service (host control) |
 | POST | `/services/:name/stop` | Yes | Stop a service (host control) |
 | POST | `/services/:name/upgrade` | Yes | Upgrade service (git pull + build + restart) (host control) |
+| GET | `/infrastructure` | Yes | ECS services of the cluster named in `ECS_CLUSTER_NAME`. Without that env var: `{ services: [], source: "unavailable" }` |
 
 ## One run per repository
 
@@ -256,6 +267,7 @@ The API serves as the gateway for architecture queries powered by the [askbox](h
 |--------|------|------|-------------|
 | POST | `/ask` | Yes | Quick Q&A about RepoSwarm usage |
 | POST | `/ask/arch` | Yes | Submit architecture question to askbox. Optional `model` (a model alias or ID, at most 200 characters, one line) is passed to askbox unchanged; a model askbox does not run answers `400` |
+| GET | `/ask/arch` | Yes | List the questions askbox holds |
 | GET | `/ask/arch/:id` | Yes | Poll askbox result; `model` is the model asked for, then the one that answered |
 
 The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub, using the Claude Agent SDK to reason across `.arch.md` files.
