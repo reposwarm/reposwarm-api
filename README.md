@@ -270,7 +270,7 @@ The API serves as the gateway for architecture queries powered by the [askbox](h
 | GET | `/ask/arch` | Yes | List the questions askbox holds |
 | GET | `/ask/arch/:id` | Yes | Poll askbox result; `model` is the model asked for, then the one that answered |
 
-The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub, using the Claude Agent SDK to reason across `.arch.md` files.
+The `/ask/arch` endpoints do not start askbox: the API passes each request on to an askbox server that is already running at `ASKBOX_URL` (default `http://localhost:8082`). Askbox reads your arch-hub and uses the Claude Agent SDK to reason across `.arch.md` files.
 
 ## Ecosystem
 
