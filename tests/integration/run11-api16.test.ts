@@ -4,10 +4,10 @@
 // without it.
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
-const { table, AUTH_TOKEN } = vi.hoisted(() => {
+const { table, scanCount, AUTH_TOKEN } = vi.hoisted(() => {
   process.env.API_BEARER_TOKEN = 'api16-test-bearer-0123456789'
   process.env.LOG_LEVEL = 'silent'
-  return { table: [] as Record<string, any>[], AUTH_TOKEN: 'api16-test-bearer-0123456789' }
+  return { table: [] as Record<string, any>[], scanCount: { n: 0 }, AUTH_TOKEN: 'api16-test-bearer-0123456789' }
 })
 
 vi.mock('aws-jwt-verify', () => ({
@@ -30,7 +30,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => {
     return { Items: rows.map(r => ({ ...r })) }
   }
   const send = async (cmd: any) => {
-    if (cmd._type === 'Scan') return scan(cmd)
+    if (cmd._type === 'Scan') { scanCount.n++; return scan(cmd) }
     if (cmd._type === 'Get') { const i = find(cmd.Key); return { Item: i < 0 ? undefined : { ...table[i] } } }
     if (cmd._type === 'Put') { const i = find(cmd.Item); if (i >= 0) table.splice(i, 1); table.push({ ...cmd.Item }); return {} }
     if (cmd._type === 'Update') {
@@ -358,6 +358,108 @@ describe('a listed legacy ssh row name (userinfo left out by GET /wiki) opens th
     expect(JSON.stringify(res.body)).not.toContain('FAKEPW')
     expect((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/raw').set(AUTH)).text).not.toContain('FAKEPW')
     expect(JSON.stringify((await request.get('/v1/wiki/ssh%3A%2F%2Fgithub.com%2Forg%2Frepo-a/hl_overview').set(AUTH)).body)).not.toContain('FAKEPW')
+  })
+})
+
+// AUD-API-10: docs saved under an ssh name with a user part and no row. GET /wiki
+// lists them without the user part; that listed name must open those docs.
+describe('a listed legacy ssh doc name (no row, userinfo left out by GET /wiki) opens its own docs', () => {
+  const LISTED = 'ssh://github.com/org/legacy'
+  const index = () => request.get(`/v1/wiki/${encodeURIComponent(LISTED)}`).set(AUTH)
+  const raw = () => request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/raw`).set(AUTH)
+
+  it('the listed name opens its own docs, not the docs of the repo key', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    doc('github.com~org~legacy', 'OTHER-KEY-DOCS')
+    expect(await wikiNames()).toEqual(expect.arrayContaining([LISTED, 'github.com~org~legacy']))
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect((await raw()).text).not.toContain('OTHER-KEY-DOCS')
+    expect(await content('github.com~org~legacy')).toBe('OTHER-KEY-DOCS')
+    expect(await content('ssh://git@github.com/org/legacy')).toBe('LEGACY') // the stored name, as before
+  })
+
+  it('with only that doc in the table the listed name is not 404', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    expect(await wikiNames()).toEqual([LISTED])
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect((await index()).body.data.sections.map((s: any) => s.id)).toEqual(['hl_overview'])
+  })
+
+  it('a row of the same repository does not take the listed name', async () => {
+    row('legacy', 'https://github.com/org/legacy')
+    doc('legacy', 'ROW-DOCS')
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect(await content('legacy')).toBe('ROW-DOCS')
+  })
+
+  it('two stored names listed under one name: the first by name order opens; each still opens by its stored name', async () => {
+    doc('ssh://git@github.com/org/legacy', 'GIT-USER')
+    doc('ssh://bob@github.com/org/legacy', 'BOB-USER')
+    expect(await content(LISTED)).toBe('BOB-USER')
+    expect((await raw()).text).not.toContain('GIT-USER')
+    expect(await content('ssh://git@github.com/org/legacy')).toBe('GIT-USER')
+    expect(await content('ssh://bob@github.com/org/legacy')).toBe('BOB-USER')
+  })
+
+  it('docs saved under the listed name itself come first', async () => {
+    doc(LISTED, 'LITERAL')
+    doc('ssh://git@github.com/org/legacy', 'WITH-USER')
+    expect(await content(LISTED)).toBe('LITERAL')
+  })
+
+  it('a stored name with a password: no answer carries it', async () => {
+    doc('ssh://u:FAKEPW-zz9@github.com/org/legacy', 'LEGACY')
+    const idx = await index()
+    expect(idx.status).toBe(200)
+    const section = await request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/hl_overview`).set(AUTH)
+    expect(section.body.data.content).toBe('LEGACY')
+    for (const text of [JSON.stringify(idx.body), (await raw()).text, JSON.stringify(section.body), JSON.stringify((await request.get('/v1/wiki').set(AUTH)).body)])
+      expect(text).not.toContain('FAKEPW')
+    const missing = await request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/no_such_step`).set(AUTH)
+    expect(missing.status).toBe(404)
+    expect(JSON.stringify(missing.body)).not.toContain('FAKEPW')
+  })
+
+  it.each(['u:FAKEPW/zz9', 'u:FAKEPW zz9', 'u:FAKEPW\tzz9', 'FAKEPW', 'u:FAKEPW@zz9', 'u:FAKEPW%2Fzz9'])('a stored name with the user part "%s": no answer carries it, and `repo` is the listed name', async (userinfo) => {
+    doc(`ssh://${userinfo}@github.com/org/legacy`, 'LEGACY')
+    expect(await wikiNames()).toEqual([LISTED])
+    const idx = await index()
+    expect(idx.body.data.repo).toBe(LISTED)
+    const section = await request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/hl_overview`).set(AUTH)
+    expect(section.body.data).toEqual({ repo: LISTED, section: 'hl_overview', content: 'LEGACY' })
+    const rawText = (await raw()).text
+    expect(rawText).toContain(`# ${LISTED} `)
+    for (const text of [JSON.stringify(idx.body), JSON.stringify(section.body), rawText]) {
+      expect(text).not.toContain('FAKEPW')
+      expect(text).not.toContain('zz9')
+    }
+  })
+
+  it('a row listed under the name keeps it, as before: stored doc names come after rows', async () => {
+    row('ssh://git@github.com/org/legacy', 'https://github.com/org/legacy')
+    doc('ssh://git@github.com/org/legacy', 'GIT-ROW')
+    doc('ssh://bob@github.com/org/legacy', 'BOB-NO-ROW')
+    expect(await content(LISTED)).toBe('GIT-ROW')
+    expect(await content('ssh://bob@github.com/org/legacy')).toBe('BOB-NO-ROW')
+  })
+
+  it('a name that has a user part itself is never a listed name: no extra table scan', async () => {
+    doc('github.com~org~legacy', 'KEY-DOCS')
+    const scans = async (name: string) => { scanCount.n = 0; await content(name); return scanCount.n }
+    expect(await scans('ssh://git@github.com/org/legacy')).toBe(await scans('https://github.com/org/legacy') + 1)
+  })
+
+  it('a listed name with no host (port out of range) opens its own docs too', async () => {
+    doc('ssh://git@h.example:99999/r', 'NO-HOST')
+    expect(await wikiNames()).toEqual(['ssh://h.example:99999/r'])
+    expect(await content('ssh://h.example:99999/r')).toBe('NO-HOST')
+  })
+
+  it('a name that only looks alike opens nothing of it', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    for (const name of ['ssh://github.com/org/legac', 'ssh://github.com/org/legacy-x', 'SSH://github.com/org/legacy', 'ssh://github.com/org/legacy.git', 'git+ssh://github.com/org/legacy'])
+      expect(await content(name)).toBe(404)
   })
 })
 

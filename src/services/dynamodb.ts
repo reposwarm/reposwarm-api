@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -207,17 +207,24 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   let shown = shownNames(asked, reg)
   // An unregistered ssh URL name (unchecked, see uncheckedKeyName):
   // 1. docs saved under that very name before stay its own: when there are
-  //    any, or its key is raw text (no host), it opens those only;
-  // 2. else, when GET /wiki lists a row under it (an ssh row name with
-  //    userinfo is listed without it: ssh://git@h/o/r as ssh://h/o/r), it
-  //    opens that row (first by name order), never the repo the name points at;
-  // 3. else it opens its repo key's docs, as the https URL does.
+  //    any, it opens those only;
+  // 2. else, when its key is not raw text and GET /wiki lists a row under it
+  //    (an ssh name with userinfo is listed without it: ssh://git@h/o/r as
+  //    ssh://h/o/r), it opens that row (first by name order), never the repo
+  //    the name points at;
+  // 3. else, when GET /wiki lists docs with no row under it (saved under
+  //    the name plus userinfo), it opens those (first name by name order);
+  // 4. else, when its key is raw text (no host), it opens nothing;
+  // 5. else it opens its repo key's docs, as the https URL does.
   const sshKey = uncheckedKeyName(asked) && !reg.names.has(asked) ? nameKey(asked) : undefined
   if (sshKey !== undefined) {
     const own = { name: asked, prefixes: [`_result_${asked}_`], reg }
-    if (isRawKey(sshKey) || (await wikiItems(own)).length > 0) return own
-    const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
-    if (row !== undefined) { asked = row; shown = shownNames(row, reg) }
+    if ((await wikiItems(own)).length > 0) return own
+    const row = isRawKey(sshKey) ? undefined : [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    // A listed name holds no userinfo, so a name that does needs no look.
+    const listed = row ?? (hasUserinfo(asked) ? undefined : (await docNamesListedAs(asked))[0])
+    if (listed !== undefined) { asked = listed; shown = shownNames(listed, reg) }
+    else if (isRawKey(sshKey)) return own
     else shown = shownForKey(sshKey, reg)
   }
   // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
@@ -235,6 +242,27 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
     for (const other of reg.byKey.get(key) ?? []) prefixes.add(`_result_${other}_`)
   }
   return { name, prefixes: [...prefixes], reg }
+}
+
+/**
+ * The doc names (in name order) that GET /wiki lists as `listed`: names saved
+ * with URL userinfo, which the list leaves out. `listed` has none itself.
+ */
+async function docNamesListedAs(listed: string): Promise<string[]> {
+  // Userinfo comes right after '//', so such a name starts as `listed` does up to there.
+  const start = listed.slice(0, listed.indexOf('//') + 2)
+  const items = await paginatedScan({
+    TableName: TABLE,
+    FilterExpression: 'begins_with(repository_name, :prefix)',
+    ExpressionAttributeValues: { ':prefix': `_result_${start}` },
+    ProjectionExpression: 'repository_name, step_name',
+  })
+  const names = new Set<string>()
+  for (const item of items) {
+    const name = docItemRepo(String(item.repository_name ?? ''), item.step_name)
+    if (name !== null && name !== listed && withoutUserinfo(name) === listed) names.add(name)
+  }
+  return [...names].sort()
 }
 
 async function wikiItems(repo: WikiRepo, extra: { step?: string; content?: boolean } = {}): Promise<Record<string, any>[]> {
