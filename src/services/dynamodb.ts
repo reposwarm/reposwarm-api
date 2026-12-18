@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -208,20 +208,23 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
   // An unregistered ssh URL name (unchecked, see uncheckedKeyName):
   // 1. docs saved under that very name before stay its own: when there are
   //    any, it opens those only;
-  // 2. else, when GET /wiki lists docs or a row under it (an ssh name with
-  //    userinfo is listed without it: ssh://git@h/o/r as ssh://h/o/r), it
-  //    opens that name: the first with docs by name order, else the first
-  //    row, never the repo the name points at;
-  // 3. else, when its key is raw text (no host), it opens nothing;
-  // 4. else it opens its repo key's docs, as the https URL does.
+  // 2. else, when its key is not raw text and GET /wiki lists a row under it
+  //    (an ssh name with userinfo is listed without it: ssh://git@h/o/r as
+  //    ssh://h/o/r), it opens that row (first by name order), never the repo
+  //    the name points at;
+  // 3. else, when GET /wiki lists docs with no row under it (saved under
+  //    the name plus userinfo), it opens those (first name by name order);
+  // 4. else, when its key is raw text (no host), it opens nothing;
+  // 5. else it opens its repo key's docs, as the https URL does.
   const sshKey = uncheckedKeyName(asked) && !reg.names.has(asked) ? nameKey(asked) : undefined
   if (sshKey !== undefined) {
     const own = { name: asked, prefixes: [`_result_${asked}_`], reg }
     if ((await wikiItems(own)).length > 0) return own
-    const withDocs = (await docNamesListedAs(asked))[0]
-    if (withDocs === undefined && isRawKey(sshKey)) return own
-    const listed = withDocs ?? [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    const row = isRawKey(sshKey) ? undefined : [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+    // A listed name holds no userinfo, so a name that does needs no look.
+    const listed = row ?? (hasUserinfo(asked) ? undefined : (await docNamesListedAs(asked))[0])
     if (listed !== undefined) { asked = listed; shown = shownNames(listed, reg) }
+    else if (isRawKey(sshKey)) return own
     else shown = shownForKey(sshKey, reg)
   }
   // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
