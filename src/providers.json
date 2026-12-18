@@ -135,7 +135,7 @@
       "label": "Azure DevOps",
       "envVars": [
         { "key": "AZURE_DEVOPS_PAT", "desc": "Azure DevOps personal access token", "required": true, "secret": true },
-        { "key": "AZURE_DEVOPS_ORG", "desc": "Azure DevOps organization URL", "required": true }
+        { "key": "AZURE_DEVOPS_ORG", "desc": "Organization name (for example `myorg`)", "required": true }
       ],
       "hint": "Create at https://dev.azure.com/{org}/_usersSettings/tokens (scope: Code Read)"
     },
