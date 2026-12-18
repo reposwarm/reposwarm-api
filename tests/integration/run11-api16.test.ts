@@ -361,6 +361,79 @@ describe('a listed legacy ssh row name (userinfo left out by GET /wiki) opens th
   })
 })
 
+// AUD-API-10: docs saved under an ssh name with a user part and no row. GET /wiki
+// lists them without the user part; that listed name must open those docs.
+describe('a listed legacy ssh doc name (no row, userinfo left out by GET /wiki) opens its own docs', () => {
+  const LISTED = 'ssh://github.com/org/legacy'
+  const index = () => request.get(`/v1/wiki/${encodeURIComponent(LISTED)}`).set(AUTH)
+  const raw = () => request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/raw`).set(AUTH)
+
+  it('the listed name opens its own docs, not the docs of the repo key', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    doc('github.com~org~legacy', 'OTHER-KEY-DOCS')
+    expect(await wikiNames()).toEqual(expect.arrayContaining([LISTED, 'github.com~org~legacy']))
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect((await raw()).text).not.toContain('OTHER-KEY-DOCS')
+    expect(await content('github.com~org~legacy')).toBe('OTHER-KEY-DOCS')
+    expect(await content('ssh://git@github.com/org/legacy')).toBe('LEGACY') // the stored name, as before
+  })
+
+  it('with only that doc in the table the listed name is not 404', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    expect(await wikiNames()).toEqual([LISTED])
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect((await index()).body.data.sections.map((s: any) => s.id)).toEqual(['hl_overview'])
+  })
+
+  it('a row of the same repository does not take the listed name', async () => {
+    row('legacy', 'https://github.com/org/legacy')
+    doc('legacy', 'ROW-DOCS')
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    expect(await content(LISTED)).toBe('LEGACY')
+    expect(await content('legacy')).toBe('ROW-DOCS')
+  })
+
+  it('two stored names listed under one name: the first by name order opens; each still opens by its stored name', async () => {
+    doc('ssh://git@github.com/org/legacy', 'GIT-USER')
+    doc('ssh://bob@github.com/org/legacy', 'BOB-USER')
+    expect(await content(LISTED)).toBe('BOB-USER')
+    expect((await raw()).text).not.toContain('GIT-USER')
+    expect(await content('ssh://git@github.com/org/legacy')).toBe('GIT-USER')
+    expect(await content('ssh://bob@github.com/org/legacy')).toBe('BOB-USER')
+  })
+
+  it('docs saved under the listed name itself come first', async () => {
+    doc(LISTED, 'LITERAL')
+    doc('ssh://git@github.com/org/legacy', 'WITH-USER')
+    expect(await content(LISTED)).toBe('LITERAL')
+  })
+
+  it('a stored name with a password: no answer carries it', async () => {
+    doc('ssh://u:FAKEPW-zz9@github.com/org/legacy', 'LEGACY')
+    const idx = await index()
+    expect(idx.status).toBe(200)
+    const section = await request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/hl_overview`).set(AUTH)
+    expect(section.body.data.content).toBe('LEGACY')
+    for (const text of [JSON.stringify(idx.body), (await raw()).text, JSON.stringify(section.body), JSON.stringify((await request.get('/v1/wiki').set(AUTH)).body)])
+      expect(text).not.toContain('FAKEPW')
+    const missing = await request.get(`/v1/wiki/${encodeURIComponent(LISTED)}/no_such_step`).set(AUTH)
+    expect(missing.status).toBe(404)
+    expect(JSON.stringify(missing.body)).not.toContain('FAKEPW')
+  })
+
+  it('a listed name with no host (port out of range) opens its own docs too', async () => {
+    doc('ssh://git@h.example:99999/r', 'NO-HOST')
+    expect(await wikiNames()).toEqual(['ssh://h.example:99999/r'])
+    expect(await content('ssh://h.example:99999/r')).toBe('NO-HOST')
+  })
+
+  it('a name that only looks alike opens nothing of it', async () => {
+    doc('ssh://git@github.com/org/legacy', 'LEGACY')
+    for (const name of ['ssh://github.com/org/legac', 'ssh://github.com/org/legacy-x', 'SSH://github.com/org/legacy', 'ssh://github.com/org/legacy.git', 'git+ssh://github.com/org/legacy'])
+      expect(await content(name)).toBe(404)
+  })
+})
+
 describe('round 2, blind helper finds', () => {
   it('docs saved under an ssh name stay its own even when a row with that name plus a user part is listed under it', async () => {
     row('ssh://git@h.example/o/r', 'https://other.example/x/y')
