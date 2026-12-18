@@ -80,7 +80,7 @@ npm start       # Production
 - `/investigate/daily` without `repos` allows one open batch loop; a second answers 409 the same way.
 - `force` only means re-run even if cached. It does not skip this check.
 - A token pasted into `repo_name` is scrubbed before the name becomes part of the workflow id, and from the 409 text.
-- A `repo_url` (given, or found by name) over 1000 bytes (UTF-8), or whose repository key is, answers `400` "repo_url must be at most 1000 bytes" before any table call. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
+- A repository URL over 1000 bytes (UTF-8), or whose repository key is, answers `400`. The text names where the URL came from: "repo_url must be at most 1000 bytes" (sent as `repo_url`), "repo_name must be at most 1000 bytes" (no `repo_url`, and `repo_name` is the URL) or "the URL registered for '<name>' must be at most 1000 bytes" (found by name). A URL sent in the request is refused before any table call; a URL found by name is refused after the read of its row. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
 
 How it holds, with one API process or several (tasks or pods sharing one table and one Temporal):
 
