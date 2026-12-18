@@ -26,7 +26,7 @@ npm start       # Production
 | GET | `/health` | No | Health check. Top-level `status` (and `api`) is `healthy` when DynamoDB and Temporal answer, else `degraded`; it does not look at workers. For workers read `worker.status`: `healthy` (at least one worker polled Temporal in the last 90 s; `worker.count` says how many), `stopped` (Temporal lists no worker), `unknown` (workers listed but none polled lately, or Temporal could not be read). A monitor that must see a dead worker fleet should alert on `worker.status` other than `healthy` |
 | GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given. `source` names the URL's host: `GitHub` (github.com), `GitLab` (gitlab.com), `Bitbucket` (bitbucket.org), `AzureDevOps` (dev.azure.com, visualstudio.com), `CodeCommit`; any other host is the label sent with the repo (a sent `GitHub` is replaced), or `Git` |
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo. `GET` carries `hasDocs` with the same value as that row in `GET /repos` (left out when the doc scan fails) |
-| PATCH | `/repos/:name` | Yes | Change only the fields sent; the others stay |
+| PATCH | `/repos/:name` | Yes | Change the fields sent. The row is written again with `url`, `source`, `enabled`, `status` and `lastAnalyzed` only. `url`, `enabled`, `status` and `lastAnalyzed` stay when not sent; `source` is set again from the URL's host, as for `/repos` above. Any other stored field (`lastCommit`, a field added with `PUT`) is dropped (the answer to the `PATCH` still shows `lastCommit`). A sent `name` writes the row under that name, over a row already there, and leaves the old row in place |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
 | GET | `/workflows` | Yes | List workflows. Paging: when there are more rows the answer has `nextPageToken`; send it back unchanged as `nextPageToken` or `pageToken` (both at once is `400`; a token that is not valid is `400`) |
 | GET | `/workflows/status` | Yes | Workflow detail with the id in the query: `?id=<workflow id>` (needed, else `400`), `runId?` |
@@ -80,7 +80,7 @@ npm start       # Production
 - `/investigate/daily` without `repos` allows one open batch loop; a second answers 409 the same way.
 - `force` only means re-run even if cached. It does not skip this check.
 - A token pasted into `repo_name` is scrubbed before the name becomes part of the workflow id, and from the 409 text.
-- A `repo_url` (given, or found by name) over 1000 bytes (UTF-8), or whose repository key is, answers `400` "repo_url must be at most 1000 bytes" before any table call. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
+- A repository URL over 1000 bytes (UTF-8), or whose repository key is, answers `400`. The text names where the URL came from: "repo_url must be at most 1000 bytes" (sent as `repo_url`), "repo_name must be at most 1000 bytes" (no `repo_url`, and `repo_name` is the URL) or "the URL registered for '<name>' must be at most 1000 bytes" (found by name). A URL sent in the request is refused before any table call; a URL found by name is refused after the read of its row. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
 
 How it holds, with one API process or several (tasks or pods sharing one table and one Temporal):
 
