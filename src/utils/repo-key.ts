@@ -306,26 +306,28 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * True when `text` reads as a URL whose user or password part holds a raw
  * '/', '?' or '#' that withoutUserinfo cannot cut out. The URL parser, git
  * and curl end the host at the first '/', '?' or '#' behind '//', so in
- * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the secret
- * reads as path or query: it would stay in answers, repo keys, doc names
- * and workflow ids. Two signs:
- * - after withoutUserinfo an '@' is still left behind the host: behind a
- *   '?' or '#' that ends the host, or in the path with a '/' after it;
+ * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the start of
+ * the credential reads as the host and the secret as path or query: it
+ * would stay in answers, repo keys, doc names and workflow ids. Two signs:
+ * - after withoutUserinfo, the text read as the host holds no dot (tok, u,
+ *   u:22; not an IPv6 host in brackets) and an '@' is left behind it: in the
+ *   path, or anywhere when a '?' or '#' ends the host;
  * - the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
  *   that '//' on is cut).
  * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
  * the caller must percent-encode the password.
- * Not refused: an '@' in the last part of a path (https://host/o/r@v1), and
- * a URL that does not parse (https://u:pw/x@host/o/r): withoutUserinfo cuts
- * that one whole.
- * shortcut: a path '@' with a '/' after it (https://host/a@b/r) is refused too, no rule can tell it from a password; it can be sent as %40.
+ * Not refused: an '@' behind a host with a dot (https://github.com/o/r@v1,
+ * https://git.example/~jo@corp.com/r), and a URL that does not parse
+ * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole.
+ * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first can be sent as %40.
  */
 export function hasRawCredential(text: unknown): boolean {
   if (typeof text !== 'string') return false
-  if (/\/\/[^/?#]*@/.test(afterHost(text).split(/[?#]/)[0])) return true
-  const left = afterHost(withoutUserinfo(text))
-  const at = left.indexOf('@')
-  return at >= 0 && (left[0] !== '/' || left.includes('/', at))
+  const path = (t: string) => afterHost(t).split(/[?#]/)[0]
+  if (/\/\/[^/?#]*@/.test(path(text))) return true
+  const shown = withoutUserinfo(text)
+  if (!shown.includes('//') || /[.[]/.test(readHost(shown))) return false
+  return afterHost(shown).startsWith('/') ? path(shown).includes('@') : afterHost(shown).includes('@')
 }
 
 /** `text` from the first '/', '?' or '#' behind its first '//' on; '' when it has none. */
@@ -333,6 +335,12 @@ function afterHost(text: string): string {
   const rest = text.includes('//') ? text.slice(text.indexOf('//') + 2) : ''
   const end = rest.search(/[/?#]/)
   return end < 0 ? '' : rest.slice(end)
+}
+
+/** What the URL parser, git and curl read as the host of `text`: from its first '//' to the first '/', '?' or '#', with no user part. */
+function readHost(text: string): string {
+  const authority = text.slice(text.indexOf('//') + 2).split(/[/?#]/)[0]
+  return authority.slice(authority.lastIndexOf('@') + 1)
 }
 
 /** What a 400 says after the name of the field that hasRawCredential refused. */
