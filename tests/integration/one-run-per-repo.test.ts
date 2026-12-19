@@ -1950,6 +1950,24 @@ describe('a start whose URL or name holds a credential the API cannot cut out is
     expect(second.body.error).toBe("an investigation of 'tagged' is already running (investigate-single-github.com_org_repo@v1-1797328800)")
   })
 
+  it.each([
+    ['https://github.com/org/repo@v1/', 'github.com_org_repo@v1'],
+    ['https://bitbucket.example/scm/~jo@corp.com/repo.git', 'bitbucket.example_scm_~jo@corp.com_repo'],
+    ['https://github.com/@org/repo', 'github.com_@org_repo'],
+  ])('an "@" in the path behind a host that is read right (%s): started as before', async (url, idPart) => {
+    const res = await single({ repo_name: url })
+    expect(res.status).toBe(202)
+    expect(res.body.data.workflowId).toBe(`investigate-single-${idPart}-1797328800`)
+    expect((await single({ repo_name: 'by-name', repo_url: url })).status).toBe(409)
+  })
+
+  it('no path behind the real host: refused as well', async () => {
+    const res = await single({ repo_name: 'https://u:22/SEKRETSEKRET@github.com' })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/percent-encode/)
+    nothingStartedOrSaid(res)
+  })
+
   it('a percent-encoded password still starts, and is in no answer', async () => {
     const url = 'https://u:pa%2FSEKRETSEKRET@github.com/org/enc'
     const first = await single({ repo_name: url })

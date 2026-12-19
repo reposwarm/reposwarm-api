@@ -72,6 +72,9 @@ const RAW_CREDENTIAL_URLS = [
   'https://user#SEKRET99@github.com/org/repo',
   'https://u:12345/SEKRET99@git-codecommit.us-east-1.amazonaws.com/v1/repos/x',
   'HTTPS://tok/SEKRET99@github.com/org/repo',
+  // No path behind the real host.
+  'https://u:22/SEKRET99@github.com',
+  'https://tok/SEKRET99@github.com/',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
@@ -121,6 +124,34 @@ describe('URLs that were accepted and shown safely before are still accepted and
     expect((await patch('other', { url: `${url}.2` })).body.data.url).toBe(`${url}.2`)
     // As a name of its own URL, as before.
     expect((await post({ name: url, url })).status).toBe(201)
+  })
+
+  // The host is read right (it holds a dot), so an '@' behind it is path, query or fragment text.
+  it.each([
+    'https://github.com/org/repo@v1/',
+    'https://github.com/org/repo@v1.git/',
+    'https://github.com/org/repo@v1/tree/main',
+    'https://github.com/org/repo@v1?path=a/b',
+    'https://github.com/org/repo?x=a@b/c',
+    'https://github.com/org/repo#a@b/c',
+    'https://github.com?x=a@b',
+    'https://bitbucket.example/scm/~jo@corp.com/repo.git',
+    'https://gitlab.com/group/sub@x/repo.git',
+    'https://github.com/@org/repo',
+    'ssh://git.example:2222/~user@corp.com/repo',
+    'https://[::1]:8443/org/repo@v1/x',
+  ])('%s holds no credential: stored and answered unchanged', async (url) => {
+    const made = await post({ name: 'r', url })
+    expect(made.status).toBe(201)
+    expect(made.body.data.url).toBe(url)
+    expect((await put('r', { url: `${url}2` })).body.data.url).toBe(`${url}2`)
+    expect((await patch('r', { url })).body.data.url).toBe(url)
+  })
+
+  it('such a path behind userinfo that can be cut: accepted, the userinfo cut as before', async () => {
+    const made = await post({ name: 'r', url: 'https://u:SEKRET99@bitbucket.example/scm/~jo@corp.com/repo.git' })
+    expect(made.status).toBe(201)
+    expect(made.body.data.url).toBe('https://bitbucket.example/scm/~jo@corp.com/repo.git')
   })
 
   it.each([
