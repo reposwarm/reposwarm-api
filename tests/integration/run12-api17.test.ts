@@ -643,6 +643,13 @@ describe('R12-1: a sentence of words and blanks is not a split token', () => {
     'ASIA DATACENTER01 UNREACHABLE',
     'sk-learn-pipeline-1797692000 Terminated',
     'sk-learn Pipeline 2 failed',
+    // Found by the fresh breaker of the mend: a name, then an id.
+    'Cloned repo sk-api 3f220296-3fa6-1457-9405-263267b0c583 on worker',
+    'sk-learn 9fceb02d0ae598e95dc970b74767f19372d61af8',
+    'sk-learn-pipeline 2026-12-19T10-54-07Z',
+    'sk-api-v2 3f220296-3fa6-1457-9405-263267b0c583',
+    'REGION ASIA 0A1B2C3D4E5F6789',
+    'ASIAPAC 1797692000123',
   ]
   it.each(TEXTS)('%j stays whole, also inside a payload', text => {
     expect(scrubAnswer({ failure: { message: text }, memo: { note: text } })).toEqual({ failure: { message: text }, memo: { note: text } })
@@ -653,6 +660,12 @@ describe('R12-1: a sentence of words and blanks is not a split token', () => {
   it('two such keys stay two keys', () => {
     const memo = { 'task-queue Worker 1': 'a', 'disk-usage Report 2': 'b' }
     expect(scrubAnswer({ memo })).toEqual({ memo })
+  })
+
+  it('words that, joined, spell a cookie value stay whole; a made-up secret cut by a blank is hidden', () => {
+    const req = { headers: { cookie: 'theme=darkmode' } } as any
+    expect(scrubAnswer({ note: 'switch to dark mode now' }, req)).toEqual({ note: 'switch to dark mode now' })
+    expect(JSON.stringify(scrubAnswer({ note: 'value envsecret-api17 -abcdef' }))).not.toContain('envsecret-api17')
   })
 
   it('the history route sends such a failure text whole', async () => {
