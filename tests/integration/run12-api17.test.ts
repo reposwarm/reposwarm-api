@@ -414,3 +414,51 @@ describe('scrubAnswer(): cost stays bounded', () => {
     expect(time(name, make())).toBeLessThan(10_000)
   }, 20_000)
 })
+
+// Review of 2026-12-19: the rule hid harmless ids and text that the answers sent whole before.
+describe('R12-1: a workflow id comes back whole', () => {
+  const IDS = [
+    'investigate-single-sk-learn-pipeline-1797692000',
+    'investigate-single-repo-sk-api-gateway',
+    'task-sk-learn-pipeline-run',
+    'investigate-single-ghp_abcdefgh12345678-1797692000',
+    'investigate-single-token=abcd1234-key:abcd1234',
+    'investigate-single-ssh://git@github.com/o/r-1797692000',
+  ]
+  const info = (workflowId: string) => ({ ok: true, status: 200, json: async () => ({
+    workflowExecutionInfo: { execution: { workflowId, runId: 'r1' }, type: { name: 'T' }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: '2026-12-17T10:00:00Z' },
+  }) })
+
+  it.each(IDS)('GET /v1/workflows: %s', async (workflowId) => {
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ executions: [{ execution: { workflowId, runId: 'r1' }, type: { name: 'T' }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: '2026-12-17T10:00:00Z' }] }) })
+    const res = await request.get('/v1/workflows').set(AUTH)
+    expect(res.body.data.executions[0].workflowId).toBe(workflowId)
+  })
+
+  it.each(IDS)('GET /v1/workflows/:id and /status: %s', async (workflowId) => {
+    mockFetch.mockResolvedValue(info(workflowId))
+    const byId = await request.get(`/v1/workflows/${encodeURIComponent(workflowId)}`).set(AUTH)
+    expect(byId.body.data.workflowId).toBe(workflowId)
+    const status = await request.get(`/v1/workflows/status?id=${encodeURIComponent(workflowId)}`).set(AUTH)
+    expect(status.body.data.workflowId).toBe(workflowId)
+  })
+
+  it.each(IDS)('GET /v1/workflows/:id/history: %s', async (workflowId) => {
+    const attrs = { workflowId, workflowExecution: { workflowId, runId: 'r1' }, parentWorkflowExecution: { workflowId, runId: 'r0' } }
+    const data = await getHistory(ev('1', 'E', 'startChildWorkflowExecutionInitiatedEventAttributes', attrs))
+    expect(data.events[0].details).toEqual(attrs)
+  })
+
+  it('an id that holds a URL password comes back without it', async () => {
+    const workflowId = `investigate-single-${URL_PW}-1797692000`
+    mockFetch.mockResolvedValue(info(workflowId))
+    const res = await request.get('/v1/workflows/w1').set(AUTH)
+    expect(res.body.data.workflowId).toBe('investigate-single-https://[redacted]@git.invalid/org/r.git-1797692000')
+    expect(leaks(res.body)).toEqual([])
+  })
+
+  it('a workflowId key inside a payload gets the whole rule', async () => {
+    const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [payload({ workflowId: GHP })] } }))
+    expect(leaks(data)).toEqual([])
+  })
+})

@@ -161,6 +161,8 @@ export function scrub(text: string, req?: Request, env?: Record<string, string |
 // userinfo with or without a password (`//user:pw@`, `//token@`), up to the
 // last '@' before the host (a password may hold '@'); one run per `//`, linear.
 const USERINFO = /\/\/[^\s/]+@/g
+// In an answer `//git@` stays: the user name of an ssh remote, with no password.
+const hideUserinfo = (text: string) => text.replace(USERINFO, m => m === '//git@' ? m : `//${REDACTED}@`)
 
 function scrubWith(text: string, secrets: string[]): string {
   let out = cut(text)
@@ -259,12 +261,17 @@ const MAX_ANSWER_DEPTH = 64
 // the decoding of base64 inside base64.
 const MAX_ANSWER_STRINGS = 100_000
 const MAX_ANSWER_CHARS = 8 * 1024 * 1024
+// The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
+// it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
+const ID_KEY = 'workflowId'
 
 interface AnswerCtx {
   clean: (s: string) => string
   secrets: string[]
   window: number
   changed: boolean
+  /** Inside a decoded payload: a `workflowId` key there is the run's own data, not Temporal's id. */
+  decoded: boolean
   left: { strings: number; chars: number }
   seen: Map<string, { out: string; changed: boolean }>
 }
@@ -296,6 +303,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     secrets,
     window: Math.max(window, 1024),
     changed: false,
+    decoded: false,
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
     seen: new Map(),
   }
@@ -317,7 +325,10 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   const out: Record<string, unknown> = {}
   for (const [key, v] of Object.entries(value)) {
     const name = answerString(key, ctx, depth)
-    if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
+    if (key === ID_KEY && typeof v === 'string' && !ctx.decoded) {
+      out[name] = hideUserinfo(v)
+      if (out[name] !== v) ctx.changed = true
+    } else if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
       out[name] = REDACTED
       ctx.changed = true
     } else {
@@ -372,7 +383,7 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
   const plain = cleanAll(s, ctx)
   const bytes = decodeAt(s, 0)
   const utf8 = isUtf8(bytes)
-  const inner: AnswerCtx = { ...ctx, changed: false }
+  const inner: AnswerCtx = { ...ctx, changed: false, decoded: true }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
   if (plain === s && !inner.changed) {
     // Its bytes at another offset (a string with a char in front) hide nothing either.
@@ -400,7 +411,7 @@ function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
 function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   if (bytes.length < 6) return false
   if ((ctx.left.chars -= bytes.length) < 0) return true
-  const inner: AnswerCtx = { ...ctx, changed: false }
+  const inner: AnswerCtx = { ...ctx, changed: false, decoded: true }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
   else plainText(text, inner, depth + 1)
