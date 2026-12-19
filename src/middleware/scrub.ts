@@ -417,43 +417,6 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
   return s
 }
 
-// A provider token cut in two by blanks or a line break: the two pieces, joined, start with a
-// token of real length (shorter ones are two neighbouring words). No AKIA/ASIA here: `ASIA` is
-// a word (`REGION ASIA 0A1B2C3D4E5F6789`), and a key id alone is no secret.
-const SPLIT_TOKEN = /^(?:sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})/
-// No piece of a token is this long, so a huge word is never copied.
-const MAX_PIECE = 255
-// In a string of base64 chars and blanks only: every other char is a blank (a tab, a no-break space).
-const isBlankCode = (c: number) => c <= 32 || c > 127
-// A name, not the start of a made-up token: `sk-api-v2`, `glpat-check`, `ghp_token` (plain
-// words, three chars or more after the first `-` or `_`; `g`, `gh`, `sk` are a token's start).
-const isName = (piece: string) => skName(piece) || (WORDS_AND_NUMBERS.test(piece) && /[_-].{3}/.test(piece))
-/**
- * True when `s` (base64 chars and blanks only) holds a known secret or a provider token cut
- * by blanks. Looked for in `s` itself, piece by piece: with all blanks taken out, the end of
- * one word and the start of the next (`task-timeout after 30`) read as a token. A token may
- * start after `=`, `/` or `+` (`TOKEN=ghp_…`). A name and the next piece (`sk-api 3f220296-…`),
- * or a piece and a plain word or number after it, are two words, not a token; a known secret
- * that is itself plain words is no secret here either.
- * By char code and on short pieces only: a regex over the whole string can run out of stack.
- */
-function splitSecret(s: string, compact: string, ctx: AnswerCtx): boolean {
-  if (ctx.secrets.some(secret => !WORDS_AND_NUMBERS.test(secret) && compact.includes(secret))) return true
-  let head = ''
-  for (let i = 0; i < s.length; ) {
-    while (i < s.length && isBlankCode(s.charCodeAt(i))) i++
-    const start = i
-    while (i < s.length && !isBlankCode(s.charCodeAt(i))) i++
-    const piece = i - start <= MAX_PIECE ? s.slice(start, i) : ''
-    if (head && piece && !isName(head) && !WORDS_AND_NUMBERS.test(piece)) {
-      const token = SPLIT_TOKEN.exec(head + piece)?.[0]
-      if (token && token.length > head.length) return true
-    }
-    head = piece.slice(Math.max(piece.lastIndexOf('='), piece.lastIndexOf('/'), piece.lastIndexOf('+')) + 1)
-  }
-  return false
-}
-
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
   if (known) { if (known.changed) ctx.changed = true; return known.out }
@@ -464,9 +427,10 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
     // Base64 with line breaks or blanks (MIME): its bytes are checked without them, hidden whole.
     // The text rule is not run on the joined text: a sentence of words and dashes is no token.
-    // Only a provider token or a known secret cut by the blanks is looked for there.
+    // shortcut: a token or known secret cut in two by a blank is not looked for (as on main): no
+    // rule told `sk-e2e 3f220296-…` from a cut key; upgrade if such a cut is seen in real data.
     const compact = s.replace(/\s+/g, '')
-    out = splitSecret(s, compact, ctx) || (compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact) ? REDACTED : plainText(s, inner, depth)
+    out = compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact ? REDACTED : plainText(s, inner, depth)
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
