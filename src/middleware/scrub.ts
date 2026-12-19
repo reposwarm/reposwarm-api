@@ -416,12 +416,35 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
   return s
 }
 
-// A provider token in text whose blanks were taken out. No word edge is left to go by, so an
-// `sk-` run counts only with a capital, a small letter and a digit in it, as a made-up key has.
-const JOINED_TOKEN = /gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,}|sk-[A-Za-z0-9_-]{8,}/g
-const splitSecret = (joined: string, ctx: AnswerCtx) =>
-  ctx.secrets.some(secret => joined.includes(secret)) ||
-  (joined.match(JOINED_TOKEN) ?? []).some(m => !m.startsWith('sk-') || (/[A-Z]/.test(m) && /[a-z]/.test(m) && /[0-9]/.test(m)))
+// A provider token cut in two by blanks or a line break: the two pieces, joined, start with a
+// token of real length (shorter ones are two neighbouring words: `ASIA DATACENTER01`).
+const SPLIT_TOKEN = /^(?:sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|A[KS]IA[A-Z0-9]{16}(?![A-Z0-9]))/
+// No piece of a token is this long, so a huge word is never copied.
+const MAX_PIECE = 255
+const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13)
+/**
+ * True when `s` (base64 chars and blanks only) holds a known secret or a provider token cut
+ * by blanks. Looked for in `s` itself, piece by piece: with all blanks taken out, the end of
+ * one word and the start of the next (`task-timeout after 30`) read as a token. The second
+ * piece must not be a plain word or number, as the next word of a sentence is.
+ * By char code and on short pieces only: a regex over the whole string can run out of stack.
+ */
+function splitSecret(s: string, compact: string, ctx: AnswerCtx): boolean {
+  if (ctx.secrets.some(secret => compact.includes(secret))) return true
+  let first = ''
+  for (let i = 0; i < s.length; ) {
+    while (i < s.length && isSpace(s.charCodeAt(i))) i++
+    const start = i
+    while (i < s.length && !isSpace(s.charCodeAt(i))) i++
+    const piece = i - start <= MAX_PIECE ? s.slice(start, i) : ''
+    if (first && piece && !WORDS_AND_NUMBERS.test(piece)) {
+      const token = SPLIT_TOKEN.exec(first + piece)?.[0]
+      if (token && token.length > first.length && !skName(token)) return true
+    }
+    first = piece
+  }
+  return false
+}
 
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
@@ -435,7 +458,7 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
     // The text rule is not run on the joined text: a sentence of words and dashes is no token.
     // Only a provider token or a known secret cut by the blanks is looked for there.
     const compact = s.replace(/\s+/g, '')
-    out = splitSecret(compact, ctx) || (compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact) ? REDACTED : plainText(s, inner, depth)
+    out = splitSecret(s, compact, ctx) || (compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact) ? REDACTED : plainText(s, inner, depth)
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
