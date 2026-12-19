@@ -7,7 +7,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 const { table, scanCount, AUTH_TOKEN } = vi.hoisted(() => {
   process.env.API_BEARER_TOKEN = 'api16-test-bearer-0123456789'
   process.env.LOG_LEVEL = 'silent'
-  return { table: [] as Record<string, any>[], scanCount: { n: 0 }, AUTH_TOKEN: 'api16-test-bearer-0123456789' }
+  return { table: [] as Record<string, any>[], scanCount: { n: 0, onScan: undefined as undefined | ((p: any) => void) }, AUTH_TOKEN: 'api16-test-bearer-0123456789' }
 })
 
 vi.mock('aws-jwt-verify', () => ({
@@ -30,7 +30,7 @@ vi.mock('@aws-sdk/lib-dynamodb', () => {
     return { Items: rows.map(r => ({ ...r })) }
   }
   const send = async (cmd: any) => {
-    if (cmd._type === 'Scan') { scanCount.n++; return scan(cmd) }
+    if (cmd._type === 'Scan') { scanCount.n++; scanCount.onScan?.(cmd); return scan(cmd) }
     if (cmd._type === 'Get') { const i = find(cmd.Key); return { Item: i < 0 ? undefined : { ...table[i] } } }
     if (cmd._type === 'Put') { const i = find(cmd.Item); if (i >= 0) table.splice(i, 1); table.push({ ...cmd.Item }); return {} }
     if (cmd._type === 'Update') {
@@ -460,6 +460,96 @@ describe('a listed legacy ssh doc name (no row, userinfo left out by GET /wiki) 
     doc('ssh://git@github.com/org/legacy', 'LEGACY')
     for (const name of ['ssh://github.com/org/legac', 'ssh://github.com/org/legacy-x', 'SSH://github.com/org/legacy', 'ssh://github.com/org/legacy.git', 'git+ssh://github.com/org/legacy'])
       expect(await content(name)).toBe(404)
+  })
+})
+
+// AUD-API-15: the same for every other name GET /wiki lists without its user
+// part: a URL name of a scheme that is not ssh or http(s), the scp form with
+// a password, and a plain name holding '//...@'.
+describe('a listed legacy doc name that is no ssh URL (userinfo left out by GET /wiki) opens its own docs', () => {
+  const NAMES = [
+    ['git://u:FAKEPW-zz9@host/o/r', 'git://host/o/r'],
+    ['sftp://git@host/o/r', 'sftp://host/o/r'],
+    ['u:FAKEPW-zz9@host:o/r', 'u@host:o/r'],
+    ['plain//x@y', 'plain//y'],
+  ]
+  const routes = (name: string) => ['', '/raw', '/hl_overview'].map(tail => request.get(`/v1/wiki/${encodeURIComponent(name)}${tail}`).set(AUTH))
+  const scans = async (name: string) => { scanCount.n = 0; await content(name); return scanCount.n }
+
+  it.each(NAMES)('docs under %s and no row: listed as %s, and that name opens them on all three routes', async (stored, listed) => {
+    doc(stored, 'LEGACY')
+    expect(await wikiNames()).toEqual([listed])
+    const [index, raw, section] = await Promise.all(routes(listed))
+    expect([index.status, raw.status, section.status]).toEqual([200, 200, 200])
+    expect(index.body.data.repo).toBe(listed)
+    expect(section.body.data).toEqual({ repo: listed, section: 'hl_overview', content: 'LEGACY' })
+    expect(raw.text).toContain(`# ${listed} `)
+    for (const text of [JSON.stringify(index.body), raw.text, JSON.stringify(section.body)]) expect(text).not.toContain('FAKEPW')
+    expect(await content(stored)).toBe('LEGACY') // the stored name, as before
+  })
+
+  it.each(NAMES)('docs under %s with a row of that name: the listed name %s opens them on all three routes', async (stored, listed) => {
+    row(stored, 'https://host/o/r')
+    doc(stored, 'LEGACY')
+    expect(await wikiNames()).toEqual([listed])
+    expect((await Promise.all(routes(listed))).map(r => r.status)).toEqual([200, 200, 200])
+    expect(await content(listed)).toBe('LEGACY')
+  })
+
+  it.each(NAMES)('docs saved under the listed name itself (%s -> %s) come first', async (stored, listed) => {
+    doc(listed, 'LITERAL')
+    doc(stored, 'WITH-USER')
+    expect(await content(listed)).toBe('LITERAL')
+    expect(await content(stored)).toBe('WITH-USER')
+  })
+
+  it('a row listed under the name comes before stored doc names with no row', async () => {
+    row('git://zed@host/o/r', 'https://host/o/r')
+    doc('git://zed@host/o/r', 'ZED-ROW')
+    doc('git://amy@host/o/r', 'AMY-NO-ROW')
+    expect(await content('git://host/o/r')).toBe('ZED-ROW')
+    expect(await content('git://amy@host/o/r')).toBe('AMY-NO-ROW')
+  })
+
+  it('two stored names listed under one name: the first by name order opens', async () => {
+    doc('u:pw2@host:o/r', 'SECOND')
+    doc('u:pw1@host:o/r', 'FIRST')
+    expect(await content('u@host:o/r')).toBe('FIRST')
+  })
+
+  it('a name that only looks alike opens nothing of it', async () => {
+    for (const [stored] of NAMES) doc(stored, 'LEGACY')
+    for (const name of ['git://host/o', 'git://host/o/r2', 'GIT://host/o/r', 'sftp://host/o/r.git', 'u@host:o', 'v@host:o/r', 'u@host2:o/r', 'plain//yy', 'plain/y', 'git://other/o/r'])
+      expect(await content(name)).toBe(404)
+  })
+
+  it('a registered name is never looked up this way: its row decides', async () => {
+    row('git://host/o/r', 'https://elsewhere.example/a/b')
+    doc('git://u:FAKEPW-zz9@host/o/r', 'LEGACY')
+    expect(await content('git://host/o/r')).toBe(404)
+  })
+
+  it('the extra look costs a table scan only for a name that can be a listed one', async () => {
+    doc('known', 'DOCS')
+    const plain = await scans('no-such-repo')
+    expect(await scans('no/such/repo')).toBe(plain)
+    expect(await scans('no:such@repo')).toBe(plain)
+    // A name with a user part is never a listed name.
+    expect(await scans('git://u@host/o/r')).toBe(plain)
+    expect(await scans('u:pw@host:o/r')).toBe(plain)
+    // Holds '//' or is scp-shaped: one look at its own docs, one for the stored names.
+    expect(await scans('git://host/o/r')).toBe(plain + 2)
+    expect(await scans('u@host:o/r')).toBe(plain + 2)
+  })
+
+  it('the scan for an scp name reads only names that start with its user and a ":"', async () => {
+    doc('u:FAKEPW-zz9@host:o/r', 'LEGACY')
+    doc('unrelated', 'OTHER')
+    const prefixes: string[] = []
+    scanCount.onScan = (p: any) => { if (p.ExpressionAttributeValues?.[':prefix']) prefixes.push(p.ExpressionAttributeValues[':prefix']) }
+    expect(await content('u@host:o/r')).toBe('LEGACY')
+    scanCount.onScan = undefined
+    expect(prefixes).toEqual(['_result_u:'])
   })
 })
 
