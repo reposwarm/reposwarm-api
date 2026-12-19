@@ -605,25 +605,10 @@ describe('R12-1: second round on the narrower answer rule', () => {
   })
 })
 
-// Found by a third fresh breaker: a token cut by a blank or a line break.
-describe('R12-1: a provider token split by blanks is still hidden', () => {
-  it.each([
-    ['ghp_Ab\ncdefgh1234567890abcd', 'cdefgh1234567890abcd'],
-    ['g\nhp_Abcdefgh1234567890abcd', 'hp_Abcdefgh1234567890abcd'],
-    ['sk-\nproj-aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv', 'aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv'],
-    ['glpat-aB3\ndE7gHkLm4nP6rTvXy', 'dE7gHkLm4nP6rTvXy'],
-    ['ghp_Abcdefgh1234\n567890abcdEFGH', '567890abcdEFGH'],
-    ['use ghp_Ab1 defgh1234567890abcd now', 'defgh1234567890abcd'],
-    ['ghp_Ab1\u00a0defgh1234567890abcd', 'defgh1234567890abcd'],
-    ['GITHUB_TOKEN=ghp_AD8 rgZcOitPJvgMWShS8P2LIJShvE4imq7m5', 'rgZcOitPJvgMWShS8P2LIJShvE4imq7m5'],
-  ])('%j', (text, part) => {
-    expect(JSON.stringify(scrubAnswer({ failure: { message: text } }))).not.toContain(part)
-    expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(part)
-  })
-})
-
-// Found by the final review: the split-token search read the text with its blanks taken
-// out, so a word ending in `sk-` (`task-`, `ask-`) started a "token" there.
+// Found by the final review: a search for a token cut by a blank read the text with its
+// blanks taken out, so a word ending in `sk-` (`task-`, `ask-`) started a "token" there.
+// Two fresh breakers then showed no narrower rule keeps every name-then-id sentence whole
+// (`sk-e2e <uuid>`), so a cut token is not looked for at all: these rows guard that.
 describe('R12-1: a sentence of words and blanks is not a split token', () => {
   const TEXTS = [
     'Workflow investigate-single-ask-cli-1797692000 was Terminated',
@@ -651,6 +636,15 @@ describe('R12-1: a sentence of words and blanks is not a split token', () => {
     'glpat-check 4b8060df-3a2a-173b-cf7e-12e58d1d8179',
     'eu-west-2/glpat-check i-0e67060500b01aac3',
     'ghp_token 2026-12-19T10-22-07Z',
+    // Found by the second fresh breaker.
+    'Cloning sk-e2e 3f220296-5a1b-4c7d-9e2f-0123456789ab',
+    'sk-arm64 4f9d2c1a8b7e6d5c4b3a29181716151413121110 checkout failed',
+    'sk-k8s reposwarm-worker-7d9f8b6c5d-x2x4q',
+    'BRANCH=feature/sk-i18n 4f9d2c1a8b7e6d5c4b3a29181716151413121110',
+    'glpat-v2 ResourceNotFoundException',
+    'sk-iOS WorkflowExecutionTimedOutFailure',
+    'sk- 3f220296-5a1b-4c7d-9e2f-0123456789ab',
+    's k-means-clustering-run-20261219-4f9d2c1a8b7e',
   ]
   it.each(TEXTS)('%j stays whole, also inside a payload', text => {
     expect(scrubAnswer({ failure: { message: text }, memo: { note: text } })).toEqual({ failure: { message: text }, memo: { note: text } })
@@ -663,10 +657,9 @@ describe('R12-1: a sentence of words and blanks is not a split token', () => {
     expect(scrubAnswer({ memo })).toEqual({ memo })
   })
 
-  it('words that, joined, spell a cookie value stay whole; a made-up secret cut by a blank is hidden', () => {
-    const req = { headers: { cookie: 'theme=darkmode' } } as any
-    expect(scrubAnswer({ note: 'switch to dark mode now' }, req)).toEqual({ note: 'switch to dark mode now' })
-    expect(JSON.stringify(scrubAnswer({ note: 'value envsecret-api17 -abcdef' }))).not.toContain('envsecret-api17')
+  it('words that, joined, spell a cookie value stay whole', () => {
+    expect(scrubAnswer({ note: 'switch to dark mode now' }, { headers: { cookie: 'theme=darkmode' } } as any)).toEqual({ note: 'switch to dark mode now' })
+    expect(scrubAnswer({ note: 'run 12 ab34cd on node' }, { headers: { cookie: 'sid=12ab34cd' } } as any)).toEqual({ note: 'run 12 ab34cd on node' })
   })
 
   it('the history route sends such a failure text whole', async () => {
