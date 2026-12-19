@@ -472,6 +472,7 @@ describe('R12-1: text that holds no secret comes back whole', () => {
     'Bearer tokens are checked by the gateway. Use Bearer Authentication.',
     'ssh://git@github.com/org/repo.git',
     'Set API_KEY=your-key-here in .env',
+    'Set `API_KEY=your-key-here` in `.env`, then `token: <token>`.',
     'interface Login { password: string }',
     '<li key={item.id}>',
     'JWT token: validated by middleware',
@@ -551,5 +552,55 @@ describe('R12-1: the narrower answer rule still hides made-up values', () => {
     const res = await request.get('/v1/workflows/w1').set(AUTH)
     expect(res.body.data.workflowId).toBe('w1')
     expect(leaks(res.body)).toEqual([])
+  })
+})
+
+// Found by a second fresh breaker.
+describe('R12-1: second round on the narrower answer rule', () => {
+  it.each([
+    ['an error name before short made-up parts', 'TokenError: Ab3dE7g-Xy9zQ2w-Lm4nP6r', 'Xy9zQ2w'],
+    ['an error name before a password with signs', 'passwordError=S3cret!Pw9xQ7', 'S3cret!Pw9xQ7'],
+    ['an error name before base64 with signs', 'SecretException: Zx9/Qw3+Er5/Ty7+Ui1/Op2=', 'Qw3+Er5'],
+    ['an error name before a short password', 'password_Error=hunter2', 'hunter2'],
+    ['signs around a word', 'password=!!##$$%%^^**Ab', '^^**Ab'],
+    ['a word and a sign', 'passwd: evfbmyj@', 'evfbmyj@'],
+    ['letters that are not ASCII', 'password=пароль-x', 'пароль'],
+    ['a Bearer value of signs and a word', 'Bearer ~~~~++++////abc', '////abc'],
+    ['a Basic value with padding', 'Basic QZXWVKJHGFPM==', 'QZXWVKJHGFPM'],
+    ['16 letters with a first capital', 'token=Qqzxwvkjhgfpmnbt', 'Qqzxwvkjhgfpmnbt'],
+    ['an sk- key of number groups', 'key sk-918273645546-372819018273-645546372819 used', '372819018273'],
+    ['an sk- key of letter and digit parts', 'key sk-d48-a34-s2-b85-k9 used', 'a34-s2'],
+  ])('still hidden: %s', (_name, text, secret) => {
+    expect(JSON.stringify(scrubAnswer({ failure: { message: text } }))).not.toContain(secret)
+    expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(secret)
+  })
+
+  it.each([
+    'sk-learn-pipeline is ready now for analysis',
+    'analysis of org-sk-learn-pipeline finished',
+    'investigate-single-repo-sk-api-gateway was cancelled',
+    'Workflow investigate-single-sk-learn-pipeline-1797692000 timed out',
+  ])('a sentence of words, blanks and dashes stays whole: %s', (text) => {
+    expect(scrubAnswer({ failure: { message: text } })).toEqual({ failure: { message: text } })
+  })
+
+  it.each([
+    ['details sent as the JSON value itself', { details: [{ workflowId: GHP }] }],
+    ['failure details', { failure: { applicationFailureInfo: { details: [{ workflowId: GHP }] } } }],
+    ['heartbeat details', { lastHeartbeatDetails: [{ workflowId: GHP }] }],
+    ['search attributes', { searchAttributes: { workflowId: GHP } }],
+    ['an update outcome', { outcome: { success: [{ workflowId: GHP }] } }],
+    ['signal args', { args: [{ workflowId: GHP }] }],
+  ])('a workflowId key that is not Temporal\'s own is not kept: %s', async (_name, attrs) => {
+    const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', attrs))
+    expect(leaks(data)).toEqual([])
+    expect(leaks(scrubAnswer({ workflowId: 'w1', ...attrs }))).toEqual([])
+  })
+
+  it('a long run of kept pairs costs no more than its length', () => {
+    const text = 'pat_Error='.repeat(819)
+    const t = performance.now()
+    for (let i = 0; i < 20; i++) scrubAnswer({ failure: { message: text + i } })
+    expect(performance.now() - t).toBeLessThan(1000)
   })
 })

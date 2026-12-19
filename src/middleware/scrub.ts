@@ -78,21 +78,27 @@ const RUN_END = /[\s"'\\,;&}]/
 // A log may hide too much; an answer is read by people and clients, so text that
 // only looks like a secret stays. These are used by scrubAnswer() only.
 
-// Plain words: `string`, `your-key-here`, `{item.id}`, `process.env.SECRET_KEY`. Each part
-// between `.`, `_` and `-` is at most 15 letters in one case (or with a first capital): no
-// digit, no mixed case, no long run, as a made-up secret has.
+// Plain words: `string`, `your-key-here`, `{item.id}`, `process.env.SECRET_KEY`, `<token>`.
+// Each part between `.`, `_` and `-` is at most 15 ASCII letters in one case (or with a first
+// capital): no digit, no mixed case, no long run, as a made-up secret has. Around the words
+// only the few signs code and docs put there (brackets, `$`, a backtick, a closing dot or colon).
 // shortcut: a secret that is itself plain words (`password=hunter`, `Bearer opensesame`) is
 // kept in free text; under a secret-named JSON key it is still hidden.
-const WORD = '(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15})'
-const PLAIN_WORDS = new RegExp(`^[^A-Za-z0-9]*${WORD}(?:[._-]${WORD})*[^A-Za-z0-9]*$`)
+const WORD = '(?:[A-Z][a-z]{0,14}|[a-z]{1,15}|[A-Z]{1,15})'
+const NUMBER = '[0-9]{1,12}'
+const wrapped = (part: string) => new RegExp(`^[<{(\\[$\`]{0,2}${part}(?:[._-]${part})*[>)\\].:\`]{0,3}$`)
+const PLAIN_WORDS = wrapped(WORD)
 // `KeyError: 'repo_name'`, `KeyError: 'api_hl_overview_1'`: an error class in front of its
-// message, not a key. Kept unless the message has a made-up part: 8 chars or more
-// between other signs that are neither letters in one case nor a number.
+// message, not a key. Kept when the message is plain words and numbers.
 const ERROR_NAME = /(?:Error|Exception)$/
-const madeUpPart = (value: string) => value.split(/[^A-Za-z0-9]+/).some(p => p.length >= 8 && !/^(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15}|[0-9]{1,12})$/.test(p))
+const WORDS_AND_NUMBERS = wrapped(`(?:${WORD}|${NUMBER})`)
+// A value longer than this is never kept, so a long run of kept pairs is not read again per pair.
+const MAX_KEPT_VALUE = 256
 // An `sk-` name that is a repo name, not a key (`sk-learn-pipeline-1797692000`, `sk-api-v2`):
-// each part is a small word, a number of at most 12 digits, or a letter and a digit or two.
-const SK_NAME = /^sk(?:[-_](?:[A-Z]?[a-z]{1,15}|[0-9]{1,12}|[a-z][0-9]{1,2}))+$/
+// each part is a word not all in capitals, a number, or a letter and a digit or two;
+// digits in one part only.
+const SK_NAME = new RegExp(`^sk(?:[-_](?:[A-Z][a-z]{1,14}|[a-z]{1,15}|${NUMBER}|[a-z][0-9]{1,2}))+$`)
+const skName = (token: string) => SK_NAME.test(token) && (token.match(/[0-9]+/g)?.length ?? 0) <= 1
 
 const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
 const isQuote = (c: string | undefined) => c === '"' || c === "'"
@@ -140,7 +146,7 @@ function nextPair(text: string, from: number): { index: number; name: string; se
  * still finds `token=x` there. A secret value is hidden to the end of its run.
  */
 const keptInAnswer = (name: string, value: string) =>
-  PLAIN_WORDS.test(value) || (ERROR_NAME.test(name) && !madeUpPart(value))
+  value.length <= MAX_KEPT_VALUE && (PLAIN_WORDS.test(value) || (ERROR_NAME.test(name) && WORDS_AND_NUMBERS.test(value)))
 
 export function scrubPairs(text: string, inAnswer = false): string {
   let out = ''
@@ -202,7 +208,7 @@ function scrubWith(text: string, secrets: string[], inAnswer = false): string {
       inAnswer && PLAIN_WORDS.test(value) ? m : `${scheme} ${REDACTED}`)
   return scrubPairs(out, inAnswer)
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, m =>
-      inAnswer && SK_NAME.test(m) ? m : REDACTED)
+      inAnswer && skName(m) ? m : REDACTED)
 }
 
 /**
@@ -294,17 +300,29 @@ const MAX_ANSWER_STRINGS = 100_000
 const MAX_ANSWER_CHARS = 8 * 1024 * 1024
 // The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
 // it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
+// It is Temporal's own id only where Temporal puts one: in the answer's own object (or
+// each item of a list answer), in an event's `details`, and under a `…Execution` key
+// there (`workflowExecution`, `parentWorkflowExecution`). Anywhere else, and in every
+// list below those, a `workflowId` key is the run's own data and gets the whole rule.
 const ID_KEY = 'workflowId'
-// Keys under which Temporal sends payloads: the run's own data starts there.
-const PAYLOAD_KEYS = new Set(['payloads', 'input', 'result', 'memo', 'header', 'fields', 'indexedFields', 'lastCompletionResult', 'data'])
+type IdScope = 'answer' | 'events' | 'own' | 'none'
+function scopeUnder(scope: IdScope, key: string): IdScope {
+  if (scope === 'answer' && key === 'events') return 'events'
+  if (scope === 'events' && key === 'details') return 'own'
+  if ((scope === 'answer' || scope === 'own') && key.endsWith('Execution')) return 'own'
+  return 'none'
+}
+/** `ctx` for a value one level down; what it changes is noted on `ctx` by `noteChange`. */
+const scoped = (ctx: AnswerCtx, ids: IdScope): AnswerCtx => ids === ctx.ids ? ctx : { ...ctx, ids, changed: false }
+const noteChange = (ctx: AnswerCtx, inner: AnswerCtx) => { if (inner.changed) ctx.changed = true }
 
 interface AnswerCtx {
   clean: (s: string) => string
   secrets: string[]
   window: number
   changed: boolean
-  /** Inside a payload (decoded, or sent as the JSON value itself): a `workflowId` key there is the run's own data, not Temporal's id. */
-  inPayload: boolean
+  /** Where a `workflowId` key is Temporal's own id (see ID_KEY). */
+  ids: IdScope
   left: { strings: number; chars: number }
   seen: Map<string, { out: string; changed: boolean }>
 }
@@ -336,7 +354,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     secrets,
     window: Math.max(window, 1024),
     changed: false,
-    inPayload: false,
+    ids: 'answer',
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
     seen: new Map(),
   }
@@ -354,12 +372,17 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   }
   if (value === null || typeof value !== 'object') return value
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
-  if (Array.isArray(value)) return value.map(v => answerValue(v, ctx, depth + 1))
+  if (Array.isArray(value)) {
+    const inner = scoped(ctx, ctx.ids === 'answer' || ctx.ids === 'events' ? ctx.ids : 'none')
+    const items = value.map(v => answerValue(v, inner, depth + 1))
+    noteChange(ctx, inner)
+    return items
+  }
   // Entries, not assignments: assigning a `__proto__` key sets the prototype and drops the key.
   const out: [string, unknown][] = []
   for (const [key, v] of Object.entries(value)) {
     const name = answerString(key, ctx, depth)
-    if (key === ID_KEY && typeof v === 'string' && !ctx.inPayload) {
+    if (key === ID_KEY && typeof v === 'string' && (ctx.ids === 'answer' || ctx.ids === 'own')) {
       const id = hideUserinfo(v)
       out.push([name, id])
       if (id !== v) ctx.changed = true
@@ -367,9 +390,9 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
       out.push([name, REDACTED])
       ctx.changed = true
     } else {
-      const inner = PAYLOAD_KEYS.has(key) && !ctx.inPayload ? { ...ctx, inPayload: true, changed: false } : ctx
+      const inner = scoped(ctx, scopeUnder(ctx.ids, key))
       out.push([name, answerValue(v, inner, depth + 1)])
-      if (inner.changed) ctx.changed = true
+      noteChange(ctx, inner)
     }
   }
   return Object.fromEntries(out)
@@ -401,9 +424,10 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   let out: string
   if (s.length >= 4 && s.length % 4 !== 1 && BASE64.test(s)) out = wholeBase64(s, inner, depth)
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
-    // Base64 with line breaks or blanks (MIME): checked without them, hidden whole.
+    // Base64 with line breaks or blanks (MIME): its bytes are checked without them, hidden whole.
+    // The text rule is not run on the joined text: a sentence of words and dashes is no token.
     const compact = s.replace(/\s+/g, '')
-    out = compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth) !== compact ? REDACTED : plainText(s, inner, depth)
+    out = compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact ? REDACTED : plainText(s, inner, depth)
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
@@ -415,11 +439,11 @@ const decodeAt = (run: string, offset: number) => Buffer.from(run.slice(offset),
 const asText = (bytes: Buffer) => isUtf8(bytes) ? bytes.toString('utf8') : bytes.toString('latin1')
 
 /** A string that is wholly base64: masked inside and encoded again, or '[redacted]'. */
-function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
-  const plain = cleanAll(s, ctx)
+function wholeBase64(s: string, ctx: AnswerCtx, depth: number, textRule = true): string {
+  const plain = textRule ? cleanAll(s, ctx) : s
   const bytes = decodeAt(s, 0)
   const utf8 = isUtf8(bytes)
-  const inner: AnswerCtx = { ...ctx, changed: false, inPayload: true }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
   if (plain === s && !inner.changed) {
     // Its bytes at another offset (a string with a char in front) hide nothing either.
@@ -448,7 +472,7 @@ function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
 function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   if (bytes.length < 6) return false
   if ((ctx.left.chars -= bytes.length) < 0) return true
-  const inner: AnswerCtx = { ...ctx, changed: false, inPayload: true }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
   else plainText(text, inner, depth + 1)
