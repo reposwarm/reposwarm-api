@@ -318,7 +318,8 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * the caller must percent-encode the password.
  * Not refused: an '@' behind a host with a dot (https://github.com/o/r@v1,
  * https://git.example/~jo@corp.com/r), and a URL that does not parse
- * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole.
+ * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole, where it
+ * is used (/repos and wiki answers; a start's answers only scrub).
  * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first can be sent as %40.
  */
 export function hasRawCredential(text: unknown): boolean {
