@@ -418,8 +418,9 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
 }
 
 // A provider token cut in two by blanks or a line break: the two pieces, joined, start with a
-// token of real length (shorter ones are two neighbouring words: `ASIA DATACENTER01`).
-const SPLIT_TOKEN = /^(?:sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|A[KS]IA[A-Z0-9]{16}(?![A-Z0-9]))/
+// token of real length (shorter ones are two neighbouring words). No AKIA/ASIA here: `ASIA` is
+// a word (`REGION ASIA 0A1B2C3D4E5F6789`), and a key id alone is no secret.
+const SPLIT_TOKEN = /^(?:sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,})/
 // No piece of a token is this long, so a huge word is never copied.
 const MAX_PIECE = 255
 // In a string of base64 chars and blanks only: every other char is a blank (a tab, a no-break space).
@@ -427,23 +428,25 @@ const isBlankCode = (c: number) => c <= 32 || c > 127
 /**
  * True when `s` (base64 chars and blanks only) holds a known secret or a provider token cut
  * by blanks. Looked for in `s` itself, piece by piece: with all blanks taken out, the end of
- * one word and the start of the next (`task-timeout after 30`) read as a token. The second
- * piece must not be a plain word or number, as the next word of a sentence is.
+ * one word and the start of the next (`task-timeout after 30`) read as a token. A token may
+ * start after `=`, `/` or `+` (`TOKEN=ghp_…`). An `sk-` name and the next piece (`sk-api 3f220296-…`),
+ * or a piece and a plain word or number after it, are two words, not a token; a known secret
+ * that is itself plain words is no secret here either.
  * By char code and on short pieces only: a regex over the whole string can run out of stack.
  */
 function splitSecret(s: string, compact: string, ctx: AnswerCtx): boolean {
-  if (ctx.secrets.some(secret => compact.includes(secret))) return true
-  let first = ''
+  if (ctx.secrets.some(secret => !WORDS_AND_NUMBERS.test(secret) && compact.includes(secret))) return true
+  let head = ''
   for (let i = 0; i < s.length; ) {
     while (i < s.length && isBlankCode(s.charCodeAt(i))) i++
     const start = i
     while (i < s.length && !isBlankCode(s.charCodeAt(i))) i++
     const piece = i - start <= MAX_PIECE ? s.slice(start, i) : ''
-    if ('sgA'.includes(first[0]) && piece && !WORDS_AND_NUMBERS.test(piece)) {
-      const token = SPLIT_TOKEN.exec(first + piece)?.[0]
-      if (token && token.length > first.length && !skName(token)) return true
+    if (head && piece && !skName(head) && !WORDS_AND_NUMBERS.test(piece)) {
+      const token = SPLIT_TOKEN.exec(head + piece)?.[0]
+      if (token && token.length > head.length) return true
     }
-    first = piece
+    head = piece.slice(Math.max(piece.lastIndexOf('='), piece.lastIndexOf('/'), piece.lastIndexOf('+')) + 1)
   }
   return false
 }
