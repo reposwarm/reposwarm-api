@@ -346,20 +346,22 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (value === null || typeof value !== 'object') return value
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
   if (Array.isArray(value)) return value.map(v => answerValue(v, ctx, depth + 1))
-  const out: Record<string, unknown> = {}
+  // Entries, not assignments: assigning a `__proto__` key sets the prototype and drops the key.
+  const out: [string, unknown][] = []
   for (const [key, v] of Object.entries(value)) {
     const name = answerString(key, ctx, depth)
     if (key === ID_KEY && typeof v === 'string' && !ctx.decoded) {
-      out[name] = hideUserinfo(v)
-      if (out[name] !== v) ctx.changed = true
+      const id = hideUserinfo(v)
+      out.push([name, id])
+      if (id !== v) ctx.changed = true
     } else if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
-      out[name] = REDACTED
+      out.push([name, REDACTED])
       ctx.changed = true
     } else {
-      out[name] = answerValue(v, ctx, depth + 1)
+      out.push([name, answerValue(v, ctx, depth + 1)])
     }
   }
-  return out
+  return Object.fromEntries(out)
 }
 
 /**
@@ -420,7 +422,8 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
   if (plain !== s) return REDACTED
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
   if (/[-_]/.test(s)) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
-  if (!s.endsWith('=')) encoded = encoded.replace(/=+$/, '')
+  // Unpadded only when the input shows it is: a length no padded base64 has, or URL-safe.
+  if (!s.endsWith('=') && (s.length % 4 !== 0 || /[-_]/.test(s))) encoded = encoded.replace(/=+$/, '')
   return encoded
 }
 

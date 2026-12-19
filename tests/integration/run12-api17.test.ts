@@ -505,3 +505,19 @@ describe('R12-1: text that holds no secret comes back whole', () => {
     expect(long).not.toContain(secret)
   })
 })
+
+describe('R12-1: a masked answer keeps its shape', () => {
+  it('a masked payload that needed no padding gets the padding its new length needs', () => {
+    const data = b64({ token: ' S3cretPw' })
+    expect(data).toHaveLength(28)
+    const out = (scrubAnswer({ metadata: JSON_META, data }) as any).data
+    expect(out).toBe(Buffer.from('{"token":"[redacted]"}').toString('base64'))
+    expect(out.length % 4).toBe(0)
+  })
+
+  it('a __proto__ key is kept', () => {
+    const value = JSON.parse('{"__proto__":{"x":1},"constructor":"c","a":1}')
+    expect(JSON.stringify(scrubAnswer(value))).toBe('{"__proto__":{"x":1},"constructor":"c","a":1}')
+    expect(({} as any).x).toBeUndefined()
+  })
+})
