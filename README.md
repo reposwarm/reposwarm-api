@@ -24,26 +24,36 @@ npm start       # Production
 | Method | Path | Auth | Description |
 |--------|------|------|-------------|
 | GET | `/health` | No | Health check. Top-level `status` (and `api`) is `healthy` when DynamoDB and Temporal answer, else `degraded`; it does not look at workers. For workers read `worker.status`: `healthy` (at least one worker polled Temporal in the last 90 s; `worker.count` says how many), `stopped` (Temporal lists no worker), `unknown` (workers listed but none polled lately, or Temporal could not be read). A monitor that must see a dead worker fleet should alert on `worker.status` other than `healthy` |
-| GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given. `source` names the URL's host: `GitHub` (github.com), `GitLab` (gitlab.com), `Bitbucket` (bitbucket.org), `AzureDevOps` (dev.azure.com, visualstudio.com), `CodeCommit`; any other host is the label sent with the repo (a sent `GitHub` is replaced), or `Git` |
+| GET/POST | `/repos` | Yes | List/create repos. Answers show URLs without userinfo (`user:password@`); the stored URL is kept as given. A `url` with a raw `/`, `?` or `#` in its user or password part can read as another host with the secret in its path (`https://token/part@host/o/r` reads as host `token`). POST, and PUT and PATCH when they change the URL, refuse it with `400` when, after the userinfo cut, the text read as the host has no dot (and is no IPv6 host in brackets) and an `@` is left in the path behind it (anywhere behind it when a `?` or `#` ends the host), or when the path holds `//...@`: percent-encode the password (`%2F`, `%3F`, `%23`), or write an `@` that belongs to the path as `%40`. A URL that does not parse (`https://u:pw/x@host/o/r`) is not refused: its userinfo is cut whole. Rows stored before keep their URL. `source` names the URL's host: `GitHub` (github.com), `GitLab` (gitlab.com), `Bitbucket` (bitbucket.org), `AzureDevOps` (dev.azure.com, visualstudio.com), `CodeCommit`; any other host is the label sent with the repo (a sent `GitHub` is replaced), or `Git` |
 | GET/PUT/DELETE | `/repos/:name` | Yes | CRUD single repo. `GET` carries `hasDocs` with the same value as that row in `GET /repos` (left out when the doc scan fails) |
+| PATCH | `/repos/:name` | Yes | Change the fields sent. The row is written again with `url`, `source`, `enabled`, `status` and `lastAnalyzed` only. `url`, `enabled`, `status` and `lastAnalyzed` stay when not sent; `source` is set again from the URL's host, as for `/repos` above. Any other stored field (`lastCommit`, a field added with `PUT`) is dropped (the answer to the `PATCH` still shows `lastCommit`). A sent `name` writes the row under that name, over a row already there, and leaves the old row in place |
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
-| GET | `/workflows` | Yes | List workflows |
+| GET | `/workflows` | Yes | List workflows. Paging: when there are more rows the answer has `nextPageToken`; send it back unchanged as `nextPageToken` or `pageToken` (both at once is `400`; a token that is not valid is `400`) |
+| GET | `/workflows/status` | Yes | Workflow detail with the id in the query: `?id=<workflow id>` (needed, else `400`), `runId?` |
 | GET | `/workflows/:id` | Yes | Workflow detail |
 | GET | `/workflows/:id/history` | Yes | Event history |
 | POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
-| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?`, `force?`) |
-| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?`, `chunk_size?`, `model?`, `max_tokens?`, `force?`), or one run per repo with `repos` |
+| POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?` 100–21000, `force?`). `chunk_size` is accepted but not used here; the answer then names it in `ignored`. `warnings` in the answer says when the `model` asked for was changed or not sent to the worker |
+| POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?` 0.1–168, default 24; `chunk_size?` 1–20, default 10; `model?`; `max_tokens?` 100–21000; `force?`), or one run per repo with `repos` (at most 50 names). With `repos`, `sleep_hours` and `chunk_size` are accepted but not used, and the answer names them in `ignored`. `warnings` as for `/investigate/single` |
 | GET | `/wiki` | Yes | List documented repos |
-| GET | `/wiki/:repo` | Yes | List sections |
+| GET | `/wiki/:repo` | Yes | List sections. `:repo` is a registered repo name, a `host~owner~repo` name (`github.com~chalk~strip-ansi`) or the repo's URL (`https://…`, `git@host:owner/repo`, `ssh://…`). Rows registered with the same URL share their docs |
+| GET | `/wiki/:repo/raw` | Yes | All sections of the repo as one markdown text (`text/markdown`) |
 | GET | `/wiki/:repo/:section` | Yes | Get content |
 | GET/POST | `/prompts` | Yes | List/create prompts |
+| GET | `/prompts/types` | Yes | List repo types |
+| GET | `/prompts/types/:type` | Yes | One repo type |
+| POST | `/prompts/export` | Yes | All prompts, types and prompt versions as one JSON answer |
+| POST | `/prompts/import` | Yes | Save each prompt in `prompts` (body `{ prompts: [...] }`) |
 | GET/PUT/DELETE | `/prompts/:name` | Yes | CRUD prompt |
 | PUT | `/prompts/:name/order` | Yes | Reorder |
 | PUT | `/prompts/:name/toggle` | Yes | Enable/disable |
 | PUT | `/prompts/:name/context` | Yes | Context deps |
 | GET | `/prompts/:name/versions` | Yes | Version history |
-| POST | `/prompts/:name/rollback` | Yes | Rollback version |
+| GET | `/prompts/:name/versions/:version` | Yes | One version |
+| POST/PUT | `/prompts/:name/rollback` | Yes | Rollback version |
 | GET/PUT | `/config` | Yes | Configuration: always the six settings (`defaultModel`, `chunkSize`, `sleepDuration`, `parallelLimit`, `tokenLimit`, `scheduleExpression`), each stored value or its default |
+| GET/POST | `/tokens` | Yes | List API tokens (no token values) / create one (`label?`). The answer to `POST` shows the new token once; it is not shown again |
+| DELETE | `/tokens/:id` | Yes | Revoke an API token |
 | GET | `/providers` | Yes | Providers bundle (single source of truth) |
 | GET | `/providers/validation` | Yes | Env var validation rules for current config |
 | GET | `/workers` | Yes | List connected workers. When the API runs on ECS or Kubernetes with no worker .env, the worker is `remote: true`: status from Temporal's pollers, env not visible. A worker is `healthy` only with a poll in the last 90 s; one Temporal still lists without that is `unknown` |
@@ -59,6 +69,7 @@ npm start       # Production
 | POST | `/services/:name/start` | Yes | Start a service (host control) |
 | POST | `/services/:name/stop` | Yes | Stop a service (host control) |
 | POST | `/services/:name/upgrade` | Yes | Upgrade service (git pull + build + restart) (host control) |
+| GET | `/infrastructure` | Yes | ECS services of the cluster named in `ECS_CLUSTER_NAME`. Without that env var: `{ services: [], source: "unavailable" }` |
 
 ## One run per repository
 
@@ -69,7 +80,8 @@ npm start       # Production
 - `/investigate/daily` without `repos` allows one open batch loop; a second answers 409 the same way.
 - `force` only means re-run even if cached. It does not skip this check.
 - A token pasted into `repo_name` is scrubbed before the name becomes part of the workflow id, and from the 409 text.
-- A `repo_url` (given, or found by name) over 1000 bytes (UTF-8), or whose repository key is, answers `400` "repo_url must be at most 1000 bytes" before any table call. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
+- A start whose URL (sent, or registered for the name) or `repo_name` is refused by that same rule (see `/repos`), or whose `repo_name` has the form `user:password@host:path`, is refused and starts nothing: `400` from `/investigate/single`, a `rejected` entry from `/investigate/daily`. The refusal names the repo with everything from the first `//` to the last `@` cut out, and without an scp password.
+- A repository URL over 1000 bytes (UTF-8), or whose repository key is, answers `400`. The text names where the URL came from: "repo_url must be at most 1000 bytes" (sent as `repo_url`), "repo_name must be at most 1000 bytes" (no `repo_url`, and `repo_name` is the URL) or "the URL registered for '<name>' must be at most 1000 bytes" (found by name). A URL sent in the request is refused before any table call; a URL found by name is refused after the read of its row. Its key is part of a table key, which DynamoDB caps at 2048 bytes.
 
 How it holds, with one API process or several (tasks or pods sharing one table and one Temporal):
 
@@ -186,7 +198,7 @@ What it can act on, when on:
 ## Auth
 
 Send `Authorization: Bearer <token>` with either:
-- A valid Cognito JWT (from `us-east-1_XgaUUc0TG`)
+- A valid Cognito JWT (from the user pool named in `COGNITO_USER_POOL_ID`)
 - The API bearer token (from `API_BEARER_TOKEN` env var)
 
 - The bearer token is compared as two SHA-256 digests with `crypto.timingSafeEqual`, so the compare takes the same time for any wrong token. With `API_BEARER_TOKEN` empty or unset, no bearer value matches it.
@@ -229,7 +241,7 @@ Workflow data is not an error answer: `GET /workflows/:id` and its history still
 
 The image runs with `NODE_ENV=production` and holds only the runtime dependencies (`npm ci --omit=dev --ignore-scripts`) plus the built `dist/`.
 
-Pre-built images are published on every push to `main`:
+Pre-built images are published on every push to `main` that changes code (a change to docs alone publishes nothing):
 
 ```bash
 docker pull ghcr.io/reposwarm/api:latest
@@ -239,9 +251,10 @@ Or build locally:
 
 ```bash
 docker build -t reposwarm-api .
-docker run -p 4000:4000 \
+docker run -p 3000:3000 \
   -e API_BEARER_TOKEN=your-token \
-  -e TEMPORAL_ADDRESS=temporal:7233 \
+  -e TEMPORAL_SERVER_URL=temporal:7233 \
+  -e TEMPORAL_HTTP_URL=http://temporal-ui:8080 \
   ghcr.io/reposwarm/api:latest
 ```
 
@@ -255,9 +268,10 @@ The API serves as the gateway for architecture queries powered by the [askbox](h
 |--------|------|------|-------------|
 | POST | `/ask` | Yes | Quick Q&A about RepoSwarm usage |
 | POST | `/ask/arch` | Yes | Submit architecture question to askbox. Optional `model` (a model alias or ID, at most 200 characters, one line) is passed to askbox unchanged; a model askbox does not run answers `400` |
+| GET | `/ask/arch` | Yes | List the questions askbox holds |
 | GET | `/ask/arch/:id` | Yes | Poll askbox result; `model` is the model asked for, then the one that answered |
 
-The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub, using the Claude Agent SDK to reason across `.arch.md` files.
+The `/ask/arch` endpoints do not start askbox: the API passes each request on to an askbox server that is already running at `ASKBOX_URL` (default `http://localhost:8082`). Askbox reads your arch-hub and uses the Claude Agent SDK to reason across `.arch.md` files.
 
 ## Ecosystem
 
@@ -269,7 +283,7 @@ The `/ask/arch` endpoint runs the askbox Docker container against your arch-hub,
 | [reposwarm-cli](https://github.com/reposwarm/reposwarm-cli) | — (binary install) |
 | [reposwarm-askbox](https://github.com/reposwarm/reposwarm-askbox) | `ghcr.io/reposwarm/askbox:latest` |
 
-All images are multi-arch (`linux/amd64` + `linux/arm64`), published automatically on every push to `main`.
+All images are multi-arch (`linux/amd64` + `linux/arm64`), published automatically on every push to `main` that changes code (a change to docs alone publishes nothing).
 
 ## License
 

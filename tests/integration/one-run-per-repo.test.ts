@@ -1873,3 +1873,107 @@ describe('ssh URL names and error texts that name the field sent (AWS e2e run 11
     expect(temporal.starts).toHaveLength(0)
   })
 })
+
+// AUD-API-14: a URL whose user or password part holds a raw '/', '?' or '#'
+// reads as host + path with the secret in the path, so it went into the
+// workflow id, the worker's repo_name and the 409 text.
+describe('a start whose URL or name holds a credential the API cannot cut out is refused (AUD-API-14)', () => {
+  const RAW = [
+    'https://u:22/SEKRETSEKRET@github.com/org/repo',
+    'https://tok/SEKRETSEKRET@github.com/org/repo',
+    'https://u:p@ss/SEKRETSEKRET@github.com/org/repo',
+    'https://u:/SEKRETSEKRET@github.com/org/repo',
+    'https://u:PWPWPW//SEKRETSEKRET@github.com/org/repo',
+    'https://user?SEKRETSEKRET@github.com/org/repo',
+    'https://user#SEKRETSEKRET@github.com/org/repo',
+  ]
+  const SECRET = /sekretsekret|pwpwpw/i
+  const nothingStartedOrSaid = (...answers: supertest.Response[]) => {
+    for (const res of answers) expect(res.text).not.toMatch(SECRET)
+    expect(temporal.starts).toHaveLength(0)
+    expect(logged.join('\n')).not.toMatch(SECRET)
+  }
+
+  it.each(RAW)('by repo_name %s: 400 that says to percent-encode, twice, no run, no secret in any answer', async (url) => {
+    const first = await single({ repo_name: url })
+    const second = await single({ repo_name: url })
+    for (const res of [first, second]) {
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/^repo_name .*percent-encode/)
+    }
+    nothingStartedOrSaid(first, second)
+  })
+
+  it.each(RAW)('by a plain name with repo_url %s, or a row with that URL: 400 naming where the URL came from', async (url) => {
+    const sent = await single({ repo_name: 'plain', repo_url: url })
+    expect(sent.status).toBe(400)
+    expect(sent.body.error).toMatch(/^repo_url .*percent-encode/)
+    registered['old-row'] = url
+    const row = await single({ repo_name: 'old-row' })
+    expect(row.status).toBe(400)
+    expect(row.body.error).toMatch(/^the URL registered for 'old-row' .*percent-encode/)
+    nothingStartedOrSaid(sent, row)
+  })
+
+  it.each([
+    'u:SEKRETSEKRET@host.example:o/r',
+    'ssh://u:22/SEKRETSEKRET@host.example/o/r',
+    'git://u:PWPWPW//SEKRETSEKRET@host.example/o/r',
+  ])('a name that is not the URL (%s): 400, no run, the name is not repeated with its secret', async (name) => {
+    const res = await single({ repo_name: name, repo_url: 'https://host.example/o/r' })
+    expect(res.status).toBe(400)
+    nothingStartedOrSaid(res)
+  })
+
+  it('in a /investigate/daily list: that entry is rejected without its secret, the others start', async () => {
+    const mixed = await daily({ repos: ['is-odd', RAW[0], 'u:SEKRETSEKRET@host.example:o/r'] })
+    expect(mixed.status).toBe(202)
+    expect(mixed.body.data.runs.map((r: any) => r.status)).toEqual(['started', 'rejected', 'rejected'])
+    expect(mixed.text).not.toMatch(SECRET)
+    expect(temporal.starts).toHaveLength(1)
+    const alone = await daily({ repos: [RAW[1]] })
+    expect(alone.status).toBe(400)
+    expect(alone.text).not.toMatch(SECRET)
+    expect(alone.body.error).toMatch(/percent-encode/)
+    expect(temporal.starts).toHaveLength(1)
+  })
+
+  it('an "@" in the last part of the path is no credential: started and named as before', async () => {
+    const url = 'https://github.com/org/repo@v1'
+    const first = await single({ repo_name: url })
+    expect(first.status).toBe(202)
+    expect(first.body.data.workflowId).toBe('investigate-single-github.com_org_repo@v1-1797328800')
+    expect(temporal.starts[0].options.args[0]).toMatchObject({ repo_name: 'github.com~org~repo@v1', repo_url: url })
+    at('2026-12-15T10:00:09Z')
+    const second = await single({ repo_name: 'tagged', repo_url: url })
+    expect(second.status).toBe(409)
+    expect(second.body.error).toBe("an investigation of 'tagged' is already running (investigate-single-github.com_org_repo@v1-1797328800)")
+  })
+
+  it.each([
+    ['https://github.com/org/repo@v1/', 'github.com_org_repo@v1'],
+    ['https://bitbucket.example/scm/~jo@corp.com/repo.git', 'bitbucket.example_scm_~jo@corp.com_repo'],
+    ['https://github.com/@org/repo', 'github.com_@org_repo'],
+  ])('an "@" in the path behind a host that is read right (%s): started as before', async (url, idPart) => {
+    const res = await single({ repo_name: url })
+    expect(res.status).toBe(202)
+    expect(res.body.data.workflowId).toBe(`investigate-single-${idPart}-1797328800`)
+    expect((await single({ repo_name: 'by-name', repo_url: url })).status).toBe(409)
+  })
+
+  it('no path behind the real host: refused as well', async () => {
+    const res = await single({ repo_name: 'https://u:22/SEKRETSEKRET@github.com' })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/percent-encode/)
+    nothingStartedOrSaid(res)
+  })
+
+  it('a percent-encoded password still starts, and is in no answer', async () => {
+    const url = 'https://u:pa%2FSEKRETSEKRET@github.com/org/enc'
+    const first = await single({ repo_name: url })
+    expect(first.status).toBe(202)
+    expect(first.body.data.workflowId).toBe('investigate-single-github.com_org_enc-1797328800')
+    expect(first.text).not.toMatch(SECRET)
+    expect(temporal.starts[0].options.args[0]).toMatchObject({ repo_name: 'github.com~org~enc', repo_url: url })
+  })
+})
