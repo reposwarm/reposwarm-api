@@ -416,6 +416,13 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
   return s
 }
 
+// A provider token in text whose blanks were taken out. No word edge is left to go by, so an
+// `sk-` run counts only with a capital, a small letter and a digit in it, as a made-up key has.
+const JOINED_TOKEN = /gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,}|sk-[A-Za-z0-9_-]{8,}/g
+const splitSecret = (joined: string, ctx: AnswerCtx) =>
+  ctx.secrets.some(secret => joined.includes(secret)) ||
+  (joined.match(JOINED_TOKEN) ?? []).some(m => !m.startsWith('sk-') || (/[A-Z]/.test(m) && /[a-z]/.test(m) && /[0-9]/.test(m)))
+
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
   if (known) { if (known.changed) ctx.changed = true; return known.out }
@@ -426,8 +433,9 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
     // Base64 with line breaks or blanks (MIME): its bytes are checked without them, hidden whole.
     // The text rule is not run on the joined text: a sentence of words and dashes is no token.
+    // Only a provider token or a known secret cut by the blanks is looked for there.
     const compact = s.replace(/\s+/g, '')
-    out = compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact ? REDACTED : plainText(s, inner, depth)
+    out = splitSecret(compact, ctx) || (compact.length % 4 !== 1 && BASE64.test(compact) && wholeBase64(compact, inner, depth, false) !== compact) ? REDACTED : plainText(s, inner, depth)
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true

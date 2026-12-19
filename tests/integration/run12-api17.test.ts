@@ -604,3 +604,18 @@ describe('R12-1: second round on the narrower answer rule', () => {
     expect(performance.now() - t).toBeLessThan(1000)
   })
 })
+
+// Found by a third fresh breaker: a token cut by a blank or a line break.
+describe('R12-1: a provider token split by blanks is still hidden', () => {
+  it.each([
+    ['ghp_Abc\ndefgh1234567890abcd', 'defgh1234567890abcd'],
+    ['AKIA QWERTYUIOP12345', 'QWERTYUIOP12345'],
+    ['AKIAQWERTYUI\nOP12345', 'AKIAQWERTYUI'],
+    ['sk-\nproj-aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv', 'aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv'],
+    ['glpat-aB3\ndE7gHkLm4nP6rTvXy', 'dE7gHkLm4nP6rTvXy'],
+    ['ghp_Abcdefgh1234\n567890abcdEFGH', '567890abcdEFGH'],
+  ])('%j', (text, part) => {
+    expect(JSON.stringify(scrubAnswer({ failure: { message: text } }))).not.toContain(part)
+    expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(part)
+  })
+})
