@@ -676,6 +676,17 @@ describe('R12-1: a huge string of base64 characters and blanks does not throw', 
     expect(() => scrubAnswer({ failure: { message: text } })).not.toThrow()
   })
 
+  // One base64 run of 7.5 MB or more inside other text: the run search ran out of regex stack.
+  it.each([
+    ['a pair with a long value', 'msg=' + 'ab'.repeat(4_000_000)],
+    ['a word after a dot', 'x.' + 'aB3'.repeat(2_666_666)],
+    ['a URL user part', '//' + 'a'.repeat(8_000_000) + '@h'],
+    ['sk- over and over', 'sk-'.repeat(2_666_666) + ' y'],
+  ])('%s, 8 MB, as a value and as a key', (_name, text) => {
+    expect(() => scrubAnswer({ failure: { message: text } })).not.toThrow()
+    expect(() => scrubAnswer({ memo: { [text]: 1 } })).not.toThrow()
+  })
+
   it('the history route answers 200, not 500', async () => {
     const data = await getHistory(ev('9', 'E', 'workflowExecutionFailedEventAttributes', { failure: { message: prose } }))
     expect(typeof data.events[0].details.failure.message).toBe('string')
