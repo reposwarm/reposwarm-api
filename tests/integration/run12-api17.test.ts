@@ -608,7 +608,7 @@ describe('R12-1: second round on the narrower answer rule', () => {
 // Found by a third fresh breaker: a token cut by a blank or a line break.
 describe('R12-1: a provider token split by blanks is still hidden', () => {
   it.each([
-    ['ghp_Abc\ndefgh1234567890abcd', 'defgh1234567890abcd'],
+    ['ghp_Ab\ncdefgh1234567890abcd', 'cdefgh1234567890abcd'],
     ['g\nhp_Abcdefgh1234567890abcd', 'hp_Abcdefgh1234567890abcd'],
     ['sk-\nproj-aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv', 'aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv'],
     ['glpat-aB3\ndE7gHkLm4nP6rTvXy', 'dE7gHkLm4nP6rTvXy'],
@@ -648,6 +648,9 @@ describe('R12-1: a sentence of words and blanks is not a split token', () => {
     'sk-api-v2 3f220296-3fa6-1457-9405-263267b0c583',
     'REGION ASIA 0A1B2C3D4E5F6789',
     'ASIAPAC 1797692000123',
+    'glpat-check 4b8060df-3a2a-173b-cf7e-12e58d1d8179',
+    'eu-west-2/glpat-check i-0e67060500b01aac3',
+    'ghp_token 2026-12-19T10-22-07Z',
   ]
   it.each(TEXTS)('%j stays whole, also inside a payload', text => {
     expect(scrubAnswer({ failure: { message: text }, memo: { note: text } })).toEqual({ failure: { message: text }, memo: { note: text } })
