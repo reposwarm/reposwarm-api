@@ -619,3 +619,61 @@ describe('R12-1: a provider token split by blanks is still hidden', () => {
     expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(part)
   })
 })
+
+// Found by the final review: the split-token search read the text with its blanks taken
+// out, so a word ending in `sk-` (`task-`, `ask-`) started a "token" there.
+describe('R12-1: a sentence of words and blanks is not a split token', () => {
+  const TEXTS = [
+    'Workflow investigate-single-ask-cli-1797692000 was Terminated',
+    'Activity task-timeout after 30 seconds on Worker',
+    'No worker polling task-queue reposwarm-Worker1',
+    'Workflow task-Queue1 timed out',
+    'Cloning ask-cli into workDir1',
+    'Investigate ask-cli Round 12',
+    'Disk-usage Report 2024',
+    'Risk-assessment Overview v2',
+    'high p_value threshold reached',
+    'using hp_laserjet2000 driver',
+    'Flask-SQLAlchemy 3 is required',
+    'ASIA PACIFIC REGION DATACENTER',
+    'ASIA DATACENTER01 UNREACHABLE',
+    'sk-learn-pipeline-1797692000 Terminated',
+    'sk-learn Pipeline 2 failed',
+  ]
+  it.each(TEXTS)('%j stays whole, also inside a payload', text => {
+    expect(scrubAnswer({ failure: { message: text }, memo: { note: text } })).toEqual({ failure: { message: text }, memo: { note: text } })
+    const p = payload({ title: text })
+    expect(scrubAnswer(p)).toEqual(p)
+  })
+
+  it('two such keys stay two keys', () => {
+    const memo = { 'task-queue Worker 1': 'a', 'disk-usage Report 2': 'b' }
+    expect(scrubAnswer({ memo })).toEqual({ memo })
+  })
+
+  it('the history route sends such a failure text whole', async () => {
+    const data = await getHistory(ev('9', 'EVENT_TYPE_WORKFLOW_EXECUTION_TERMINATED', 'workflowExecutionTerminatedEventAttributes', { failure: { message: TEXTS[0] }, reason: TEXTS[1] }))
+    expect(data.events[0].details).toMatchObject({ failure: { message: TEXTS[0] }, reason: TEXTS[1] })
+  })
+})
+
+describe('R12-1: a huge string of base64 characters and blanks does not throw', () => {
+  const prose = 'see task-queue ' + 'the worker reads the repo and writes notes '.repeat(186046)
+  const SHAPES: [string, string][] = [
+    ['prose', prose],
+    ['sk- and blanks', 'sk- '.repeat(2_000_000)],
+    ['sk- then words', 'sk-' + 'abc def '.repeat(1_000_000)],
+    ['ghp_ then words', 'ghp_' + 'abc def '.repeat(1_000_000)],
+    ['glpat- then words', 'glpat-' + 'abc def_ '.repeat(888_888)],
+    ['AKIA then words', 'AKIA' + 'ABC DEF '.repeat(1_000_000)],
+    ['many sk- in one word', 'x' + 'sk-'.repeat(2_666_666) + ' y'],
+  ]
+  it.each(SHAPES)('%s, 8 MB', (_name, text) => {
+    expect(() => scrubAnswer({ failure: { message: text } })).not.toThrow()
+  })
+
+  it('the history route answers 200, not 500', async () => {
+    const data = await getHistory(ev('9', 'E', 'workflowExecutionFailedEventAttributes', { failure: { message: prose } }))
+    expect(typeof data.events[0].details.failure.message).toBe('string')
+  })
+})
