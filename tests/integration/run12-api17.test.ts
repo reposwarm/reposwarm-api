@@ -462,3 +462,46 @@ describe('R12-1: a workflow id comes back whole', () => {
     expect(leaks(data)).toEqual([])
   })
 })
+
+describe('R12-1: text that holds no secret comes back whole', () => {
+  const HARMLESS = [
+    "KeyError: 'repo_name'",
+    "KeyError: 'api_hl_overview_1'",
+    'botocore.exceptions.TokenRetrievalError: Error when retrieving token from sso',
+    'The service uses Basic authentication and a basic middleware pipeline.',
+    'Bearer tokens are checked by the gateway. Use Bearer Authentication.',
+    'ssh://git@github.com/org/repo.git',
+    'Set API_KEY=your-key-here in .env',
+    'interface Login { password: string }',
+    '<li key={item.id}>',
+    'JWT token: validated by middleware',
+    'secretKey: process.env.SECRET_KEY',
+    'sk-learn-pipeline',
+    'the repo sk-api-gateway-v2 and sk-learn-pipeline-1797692000',
+  ]
+  it.each(HARMLESS)('%s', (text) => {
+    expect(scrubAnswer({ failure: { message: text } })).toEqual({ failure: { message: text } })
+    const inPayload = payload({ repo_name: text, result: text })
+    expect(scrubAnswer(inPayload)).toEqual(inPayload)
+    const long = `${'word '.repeat(2000)}${text}`
+    expect(scrubAnswer(long)).toBe(long)
+  })
+
+  it.each([
+    ['a pair with a made-up value', 'login failed: password=hunter2', 'hunter2'],
+    ['a pair with a quoted value', "api_key: 'Abc123def'", 'Abc123def'],
+    ['a pair under an error-like name with no Error at its end', 'ErrorToken: abc12345', 'abc12345'],
+    ['a Basic credential', 'Authorization: Basic dXNlcjpwYXNzd29yZA==', 'dXNlcjpwYXNzd29yZA'],
+    ['a Basic credential of letters only', 'Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+    ['a Bearer token', 'sent Bearer abc123def456ghi789', 'abc123def456ghi789'],
+    ['a provider key', 'key sk-ant-api03-AbCd1234efgh5678 was used', 'AbCd1234efgh5678'],
+    ['a provider key of one random part', 'key sk-abcdef0123456789abcdef was used', 'abcdef0123456789abcdef'],
+    ['a token as the only userinfo', 'clone https://tok123abc@git.invalid/o/r', 'tok123abc'],
+    ['a user named git with a password', 'clone ssh://git:shortpw1@git.invalid/o/r', 'shortpw1'],
+  ])('still hidden: %s', (_name, text, secret) => {
+    expect(JSON.stringify(scrubAnswer({ failure: { message: text } }))).not.toContain(secret)
+    expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(secret)
+    const long = scrubAnswer(`${'word '.repeat(2000)}${text}`)
+    expect(long).not.toContain(secret)
+  })
+})

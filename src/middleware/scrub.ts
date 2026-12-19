@@ -74,6 +74,22 @@ const isValueChar = (text: string, i: number) => {
 // What ends a token-like run, for the cut below.
 const RUN_END = /[\s"'\\,;&}]/
 
+// === What an answer keeps that a log line does not ===
+// A log may hide too much; an answer is read by people and clients, so text that
+// only looks like a secret stays. These are used by scrubAnswer() only.
+
+// Plain words: `string`, `your-key-here`, `{item.id}`, `process.env.SECRET_KEY`. Each part
+// between `.`, `_` and `-` is letters in one case (or with a first capital): no digit, no
+// mixed case, as a made-up secret has.
+// shortcut: a password that is itself plain words (`password=hunter`) is kept in free text;
+// under a secret-named JSON key it is still hidden.
+const WORD = '(?:[A-Z]?[a-z]+|[A-Z]+)'
+const PLAIN_WORDS = new RegExp(`^[^A-Za-z0-9]*${WORD}(?:[._-]${WORD})*[^A-Za-z0-9]*$`)
+// `KeyError: 'repo_name'`: an error class in front of its message, not a key.
+const ERROR_NAME = /(?:Error|Exception)$/
+// A part of a provider key that was made up: 8 chars or more that are neither a word nor a number.
+const randomPart = (token: string) => token.split(/[-_]/).some(p => p.length >= 8 && !/^(?:[A-Z]?[a-z]+|[A-Z]+|[0-9]+)$/.test(p))
+
 const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
 const isQuote = (c: string | undefined) => c === '"' || c === "'"
 
@@ -119,20 +135,22 @@ function nextPair(text: string, from: number): { index: number; name: string; se
  * is skipped by its name and separator only, so the scan goes on inside its value and
  * still finds `token=x` there. A secret value is hidden to the end of its run.
  */
-export function scrubPairs(text: string): string {
+export function scrubPairs(text: string, inAnswer = false): string {
   let out = ''
   let last = 0
   for (let m = nextPair(text, 0); m; ) {
     const { index, name, sep } = m
-    if (secretName(name)) {
-      let end = index + name.length + sep.length
+    const start = index + name.length + sep.length
+    let end = start
+    if (secretName(name) && !(inAnswer && ERROR_NAME.test(name))) {
       while (end < text.length && !RUN_END.test(text[end])) end++
+      if (inAnswer && PLAIN_WORDS.test(text.slice(start, end))) end = start
+    }
+    if (end > start) {
       out += text.slice(last, index) + name + sep + REDACTED
       last = end
-      m = nextPair(text, end)
-    } else {
-      m = nextPair(text, index + name.length + sep.length)
     }
+    m = nextPair(text, end)
   }
   return out + text.slice(last)
 }
@@ -164,14 +182,20 @@ const USERINFO = /\/\/[^\s/]+@/g
 // In an answer `//git@` stays: the user name of an ssh remote, with no password.
 const hideUserinfo = (text: string) => text.replace(USERINFO, m => m === '//git@' ? m : `//${REDACTED}@`)
 
-function scrubWith(text: string, secrets: string[]): string {
+/**
+ * The rule. `inAnswer` (scrubAnswer() only) keeps what merely looks like a secret:
+ * `//git@`, `Basic authentication`, `KeyError: 'x'`, `API_KEY=your-key-here`, and an
+ * `sk-` name with no made-up part (`sk-learn-pipeline`).
+ */
+function scrubWith(text: string, secrets: string[], inAnswer = false): string {
   let out = cut(text)
   for (const secret of secrets) out = out.split(secret).join(REDACTED)
-  out = out
-    .replace(USERINFO, `//${REDACTED}@`)
-    .replace(/\b(Bearer|Basic)[ \t]{1,8}[A-Za-z0-9._~+/=-]{8,}/gi, `$1 ${REDACTED}`)
-  return scrubPairs(out)
-    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, REDACTED)
+  out = (inAnswer ? hideUserinfo(out) : out.replace(USERINFO, `//${REDACTED}@`))
+    .replace(/\b(Bearer|Basic)([ \t]{1,8})([A-Za-z0-9._~+/=-]{8,})/gi, (m, scheme, _blanks, value) =>
+      inAnswer && PLAIN_WORDS.test(value) ? m : `${scheme} ${REDACTED}`)
+  return scrubPairs(out, inAnswer)
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, m =>
+      inAnswer && m.startsWith('sk-') && !randomPart(m) ? m : REDACTED)
 }
 
 /**
@@ -299,7 +323,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
   const secrets = secretsFor(req)
   const window = MAX_SCRUB_CHARS - Math.max(MAX_SCRUB_CHARS / 2, secrets[0]?.length ?? 0)
   const ctx: AnswerCtx = {
-    clean: t => scrubDecoded(t, s => scrubWith(s, secrets)),
+    clean: t => scrubDecoded(t, s => scrubWith(s, secrets, true)),
     secrets,
     window: Math.max(window, 1024),
     changed: false,
@@ -347,9 +371,8 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
  */
 function cleanAll(s: string, ctx: AnswerCtx): string {
   if (s.length <= MAX_SCRUB_CHARS) return ctx.clean(s)
-  USERINFO.lastIndex = 0
   // scrub() would cut it, and a cut can land inside a long password: hidden whole.
-  if (USERINFO.test(s) || ctx.secrets.some(secret => s.includes(secret))) return REDACTED
+  if (hideUserinfo(s) !== s || ctx.secrets.some(secret => s.includes(secret))) return REDACTED
   for (let i = 0; i < s.length; i += ctx.window) {
     const part = s.slice(i, i + MAX_SCRUB_CHARS)
     if (ctx.clean(part) !== part) return REDACTED
