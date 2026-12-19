@@ -1,0 +1,153 @@
+// AUD-API-13: a repo URL whose user or password part holds a raw '/', '?' or
+// '#' still parses as a URL (the text before that character reads as the
+// host), so answers cannot cut the secret out. POST, PUT and PATCH /repos
+// refuse such a `url` (400), and no answer repeats it.
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+
+const { table, AUTH_TOKEN } = vi.hoisted(() => {
+  process.env.API_BEARER_TOKEN = 'api13-test-bearer-0123456789'
+  process.env.LOG_LEVEL = 'silent'
+  return { table: [] as Record<string, any>[], AUTH_TOKEN: 'api13-test-bearer-0123456789' }
+})
+
+vi.mock('aws-jwt-verify', () => ({
+  CognitoJwtVerifier: { create: vi.fn().mockReturnValue({ verify: vi.fn().mockRejectedValue(new Error('Invalid')) }) }
+}))
+vi.mock('@aws-sdk/client-dynamodb', () => ({ DynamoDBClient: vi.fn().mockImplementation(function () { return {} }) }))
+
+// A small table that keeps what Put and Update write (as in run11-api16.test.ts).
+vi.mock('@aws-sdk/lib-dynamodb', () => {
+  const find = (k: any) => table.findIndex(r => r.repository_name === k.repository_name && r.analysis_timestamp === k.analysis_timestamp)
+  const scan = (p: any) => {
+    const v = p.ExpressionAttributeValues || {}
+    let rows = table
+    if (String(p.FilterExpression || '').includes('#sk = :zero')) rows = rows.filter(r => r.analysis_timestamp === 0)
+    if (v[':prefix'] !== undefined) rows = rows.filter(r => r.repository_name.startsWith(v[':prefix']))
+    return { Items: rows.map(r => ({ ...r })) }
+  }
+  const send = async (cmd: any) => {
+    if (cmd._type === 'Scan') return scan(cmd)
+    if (cmd._type === 'Get') { const i = find(cmd.Key); return { Item: i < 0 ? undefined : { ...table[i] } } }
+    if (cmd._type === 'Put') { const i = find(cmd.Item); if (i >= 0) table.splice(i, 1); table.push({ ...cmd.Item }); return {} }
+    if (cmd._type === 'Update') {
+      const i = find(cmd.Key)
+      const row = i < 0 ? { ...cmd.Key } : table[i]
+      for (const [attr, key] of Object.entries(cmd.ExpressionAttributeNames)) row[key as string] = cmd.ExpressionAttributeValues[`:${(attr as string).slice(1)}`]
+      if (i < 0) table.push(row)
+      return {}
+    }
+    return {}
+  }
+  const cmd = (t: string) => vi.fn().mockImplementation(function (p: any) { return { _type: t, ...p } })
+  return {
+    DynamoDBDocumentClient: { from: () => ({ send }) },
+    ScanCommand: cmd('Scan'), GetCommand: cmd('Get'), PutCommand: cmd('Put'), DeleteCommand: cmd('Delete'), QueryCommand: cmd('Query'), UpdateCommand: cmd('Update'),
+  }
+})
+vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({}), text: async () => '{}' })))
+
+import supertest from 'supertest'
+import { createApp } from '../../src/app.js'
+
+const request = supertest(createApp())
+const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
+beforeEach(() => { table.length = 0 })
+
+const row = (name: string, url: string) => table.push({ repository_name: name, analysis_timestamp: 0, url, enabled: true })
+const post = (body: object) => request.post('/v1/repos').set(AUTH).send(body)
+const put = (name: string, body: object) => request.put(`/v1/repos/${encodeURIComponent(name)}`).set(AUTH).send(body)
+const patch = (name: string, body: object) => request.patch(`/v1/repos/${encodeURIComponent(name)}`).set(AUTH).send(body)
+const list = () => request.get('/v1/repos').set(AUTH)
+const one = (name: string) => request.get(`/v1/repos/${encodeURIComponent(name)}`).set(AUTH)
+
+// Fake secrets: the password, or the part of it before a '//'.
+const SECRET = /SEKRET99|PWPWPW/
+const RAW_CREDENTIAL_URLS = [
+  'ssh://u:PWPWPW//SEKRET99@host/org/repo',
+  'ssh://u:22/SEKRET99@host/org/repo',
+  'https://u:/SEKRET99@github.com/org/repo',
+  'https://tok/SEKRET99@github.com/org/repo',
+  'https://u:p@ss/SEKRET99@github.com/org/repo',
+  'https://user?SEKRET99@github.com/org/repo',
+  'https://user#SEKRET99@github.com/org/repo',
+  'https://u:12345/SEKRET99@git-codecommit.us-east-1.amazonaws.com/v1/repos/x',
+  'HTTPS://tok/SEKRET99@github.com/org/repo',
+]
+const CLEAN = 'https://github.com/org/repo'
+
+describe('a url with a raw "/", "?" or "#" in its user or password part is refused, and never repeated', () => {
+  it.each(RAW_CREDENTIAL_URLS)('POST /repos with url %s: 400 that says to percent-encode, nothing stored', async (url) => {
+    const res = await post({ name: 'r', url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/percent-encode/)
+    expect(res.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each(RAW_CREDENTIAL_URLS)('PUT and PATCH /repos/:name with url %s: 400, the row keeps its URL, no answer holds the secret', async (url) => {
+    row('r', CLEAN)
+    const answers = [await put('r', { url }), await patch('r', { url })]
+    for (const res of answers) {
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/percent-encode/)
+    }
+    answers.push(await list(), await one('r'))
+    for (const res of answers) expect(res.text).not.toMatch(SECRET)
+    expect(table[0].url).toBe(CLEAN)
+  })
+
+  it.each(RAW_CREDENTIAL_URLS)('as the row name too (%s): 400, not repeated', async (url) => {
+    const res = await post({ name: url, url })
+    expect(res.status).toBe(400)
+    expect(res.text).not.toMatch(SECRET)
+    row('r', CLEAN)
+    const renamed = await patch('r', { name: url })
+    expect(renamed.status).toBe(400)
+    expect(renamed.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(1)
+  })
+})
+
+describe('URLs that were accepted and shown safely before are still accepted and shown the same', () => {
+  it('an "@" in the last part of the path (a tag) is no credential', async () => {
+    const url = 'https://github.com/org/repo@v1'
+    const made = await post({ name: 'tagged', url })
+    expect(made.status).toBe(201)
+    expect(made.body.data.url).toBe(url)
+    expect((await one('tagged')).body.data.url).toBe(url)
+    expect((await list()).body.data[0].url).toBe(url)
+    row('other', CLEAN)
+    expect((await put('other', { url })).body.data.url).toBe(url)
+    expect((await patch('other', { url: `${url}.2` })).body.data.url).toBe(`${url}.2`)
+    // As a name of its own URL, as before.
+    expect((await post({ name: url, url })).status).toBe(201)
+  })
+
+  it.each([
+    ['https://u:pa%2FSEKRET99@github.com/org/repo', CLEAN],
+    ['https://u:SEKRET99@github.com/org/repo', CLEAN],
+    ['https://tokSEKRET99@github.com/org/repo', CLEAN],
+    ['https://u:p@ssSEKRET99@github.com/org/repo', CLEAN],
+    ['ssh://git@github.com/org/repo', 'ssh://github.com/org/repo'],
+    ['git@github.com:org/repo.git', 'git@github.com:org/repo.git'],
+    ['https://github.com/org/repo?ref=main', 'https://github.com/org/repo?ref=main'],
+    ['https://github.com/org/repo#readme', 'https://github.com/org/repo#readme'],
+  ])('%s is stored and answered as %s', async (url, shownUrl) => {
+    const made = await post({ name: 'r', url })
+    expect(made.status).toBe(201)
+    expect(made.body.data.url).toBe(shownUrl)
+    expect(table[0].url).toBe(url)
+    expect((await put('r', { url })).status).toBe(200)
+    expect((await patch('r', { url })).status).toBe(200)
+  })
+
+  it('a row stored with such a URL before can still be updated when its URL is not changed', async () => {
+    const url = 'https://tok/SEKRET99@github.com/org/repo'
+    row('old', url)
+    expect((await put('old', { enabled: false })).status).toBe(200)
+    expect((await put('old', { url, enabled: false })).status).toBe(200)
+    expect((await patch('old', { enabled: true })).status).toBe(200)
+    // Moving it to a clean URL works.
+    expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
+  })
+})
