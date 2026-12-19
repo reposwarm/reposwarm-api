@@ -521,3 +521,35 @@ describe('R12-1: a masked answer keeps its shape', () => {
     expect(({} as any).x).toBeUndefined()
   })
 })
+
+// Found by a fresh breaker of the fixes above: shapes the narrower answer rule let through.
+describe('R12-1: the narrower answer rule still hides made-up values', () => {
+  it.each([
+    ['an error name before a made-up key', "KeyError: 'a8f5f167f44f4964e6c998dee827110c'", 'a8f5f167f44f4964e6c998dee827110c'],
+    ['an error name before a JWT', 'InvalidTokenError: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMTIzNDU2', 'eyJzdWIiOiIxIn0'],
+    ['an error name before a password', 'passwordError=S3cretPw9xQ77', 'S3cretPw9xQ77'],
+    ['an sk- key in short parts', 'key sk-Ab3dE7g-Xy9zQ2w-Lm4nP6r used', 'Xy9zQ2w'],
+    ['an sk- key of digits', 'key sk-12345678901234567890 used', '12345678901234567890'],
+    ['an sk- key of small letters', 'key sk-abcdefghijklmnopqrstuvwx used', 'abcdefghijklmnopqrstuvwx'],
+    ['an sk- key with a part in capitals', 'key sk-live-1234567890-ABCDEFGHIJKL used', 'ABCDEFGHIJKL'],
+    ['an AWS key id glued to an sk- name', 'see sk-foo-AKIAQWERTYUIOPASDFGH now', 'AKIAQWERTYUIOPASDFGH'],
+    ['a pair value of 16 small letters', 'token=qzxwvkjhgfpmnbtr', 'qzxwvkjhgfpmnbtr'],
+    ['a pair value of 16 capitals', 'api_key: QWERTYUIOPASDFGH', 'QWERTYUIOPASDFGH'],
+    ['a Bearer token of small letters', 'Bearer qzxwvkjhgfpmnbtrqzxw', 'qzxwvkjhgfpmnbtrqzxw'],
+  ])('%s', (_name, text, secret) => {
+    expect(JSON.stringify(scrubAnswer({ failure: { message: text } }))).not.toContain(secret)
+    expect(decoded((scrubAnswer(payload({ note: text })) as any).data)).not.toContain(secret)
+  })
+
+  it('a workflowId key in a payload sent as the JSON value itself gets the whole rule', async () => {
+    const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [{ workflowId: GHP }] }, memo: { fields: { workflowId: `token=${PW}` } } }))
+    expect(leaks(data)).toEqual([])
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({
+      workflowExecutionInfo: { execution: { workflowId: 'w1', runId: 'r1' }, type: { name: 'T' }, status: 'WORKFLOW_EXECUTION_STATUS_RUNNING', startTime: '2026-12-17T10:00:00Z' },
+      input: [{ workflowId: GHP }], result: { workflowId: GHP }, memo: { fields: { workflowId: `token=${PW}` } },
+    }) })
+    const res = await request.get('/v1/workflows/w1').set(AUTH)
+    expect(res.body.data.workflowId).toBe('w1')
+    expect(leaks(res.body)).toEqual([])
+  })
+})

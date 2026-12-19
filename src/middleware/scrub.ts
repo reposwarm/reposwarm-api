@@ -79,16 +79,20 @@ const RUN_END = /[\s"'\\,;&}]/
 // only looks like a secret stays. These are used by scrubAnswer() only.
 
 // Plain words: `string`, `your-key-here`, `{item.id}`, `process.env.SECRET_KEY`. Each part
-// between `.`, `_` and `-` is letters in one case (or with a first capital): no digit, no
-// mixed case, as a made-up secret has.
-// shortcut: a password that is itself plain words (`password=hunter`) is kept in free text;
-// under a secret-named JSON key it is still hidden.
-const WORD = '(?:[A-Z]?[a-z]+|[A-Z]+)'
+// between `.`, `_` and `-` is at most 15 letters in one case (or with a first capital): no
+// digit, no mixed case, no long run, as a made-up secret has.
+// shortcut: a secret that is itself plain words (`password=hunter`, `Bearer opensesame`) is
+// kept in free text; under a secret-named JSON key it is still hidden.
+const WORD = '(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15})'
 const PLAIN_WORDS = new RegExp(`^[^A-Za-z0-9]*${WORD}(?:[._-]${WORD})*[^A-Za-z0-9]*$`)
-// `KeyError: 'repo_name'`: an error class in front of its message, not a key.
+// `KeyError: 'repo_name'`, `KeyError: 'api_hl_overview_1'`: an error class in front of its
+// message, not a key. Kept unless the message has a made-up part: 8 chars or more
+// between other signs that are neither letters in one case nor a number.
 const ERROR_NAME = /(?:Error|Exception)$/
-// A part of a provider key that was made up: 8 chars or more that are neither a word nor a number.
-const randomPart = (token: string) => token.split(/[-_]/).some(p => p.length >= 8 && !/^(?:[A-Z]?[a-z]+|[A-Z]+|[0-9]+)$/.test(p))
+const madeUpPart = (value: string) => value.split(/[^A-Za-z0-9]+/).some(p => p.length >= 8 && !/^(?:[A-Z]?[a-z]{1,15}|[A-Z]{1,15}|[0-9]{1,12})$/.test(p))
+// An `sk-` name that is a repo name, not a key (`sk-learn-pipeline-1797692000`, `sk-api-v2`):
+// each part is a small word, a number of at most 12 digits, or a letter and a digit or two.
+const SK_NAME = /^sk(?:[-_](?:[A-Z]?[a-z]{1,15}|[0-9]{1,12}|[a-z][0-9]{1,2}))+$/
 
 const isBlank = (c: string | undefined) => c === ' ' || c === '\t'
 const isQuote = (c: string | undefined) => c === '"' || c === "'"
@@ -135,6 +139,9 @@ function nextPair(text: string, from: number): { index: number; name: string; se
  * is skipped by its name and separator only, so the scan goes on inside its value and
  * still finds `token=x` there. A secret value is hidden to the end of its run.
  */
+const keptInAnswer = (name: string, value: string) =>
+  PLAIN_WORDS.test(value) || (ERROR_NAME.test(name) && !madeUpPart(value))
+
 export function scrubPairs(text: string, inAnswer = false): string {
   let out = ''
   let last = 0
@@ -142,9 +149,9 @@ export function scrubPairs(text: string, inAnswer = false): string {
     const { index, name, sep } = m
     const start = index + name.length + sep.length
     let end = start
-    if (secretName(name) && !(inAnswer && ERROR_NAME.test(name))) {
+    if (secretName(name)) {
       while (end < text.length && !RUN_END.test(text[end])) end++
-      if (inAnswer && PLAIN_WORDS.test(text.slice(start, end))) end = start
+      if (inAnswer && keptInAnswer(name, text.slice(start, end))) end = start
     }
     if (end > start) {
       out += text.slice(last, index) + name + sep + REDACTED
@@ -185,7 +192,7 @@ const hideUserinfo = (text: string) => text.replace(USERINFO, m => m === '//git@
 /**
  * The rule. `inAnswer` (scrubAnswer() only) keeps what merely looks like a secret:
  * `//git@`, `Basic authentication`, `KeyError: 'x'`, `API_KEY=your-key-here`, and an
- * `sk-` name with no made-up part (`sk-learn-pipeline`).
+ * `sk-` name made of small words and numbers (`sk-learn-pipeline`).
  */
 function scrubWith(text: string, secrets: string[], inAnswer = false): string {
   let out = cut(text)
@@ -195,7 +202,7 @@ function scrubWith(text: string, secrets: string[], inAnswer = false): string {
       inAnswer && PLAIN_WORDS.test(value) ? m : `${scheme} ${REDACTED}`)
   return scrubPairs(out, inAnswer)
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|glpat-[A-Za-z0-9_-]{8,}|AKIA[A-Z0-9]{12,}|ASIA[A-Z0-9]{12,})/g, m =>
-      inAnswer && m.startsWith('sk-') && !randomPart(m) ? m : REDACTED)
+      inAnswer && SK_NAME.test(m) ? m : REDACTED)
 }
 
 /**
@@ -288,14 +295,16 @@ const MAX_ANSWER_CHARS = 8 * 1024 * 1024
 // The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
 // it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
 const ID_KEY = 'workflowId'
+// Keys under which Temporal sends payloads: the run's own data starts there.
+const PAYLOAD_KEYS = new Set(['payloads', 'input', 'result', 'memo', 'header', 'fields', 'indexedFields', 'lastCompletionResult', 'data'])
 
 interface AnswerCtx {
   clean: (s: string) => string
   secrets: string[]
   window: number
   changed: boolean
-  /** Inside a decoded payload: a `workflowId` key there is the run's own data, not Temporal's id. */
-  decoded: boolean
+  /** Inside a payload (decoded, or sent as the JSON value itself): a `workflowId` key there is the run's own data, not Temporal's id. */
+  inPayload: boolean
   left: { strings: number; chars: number }
   seen: Map<string, { out: string; changed: boolean }>
 }
@@ -327,7 +336,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     secrets,
     window: Math.max(window, 1024),
     changed: false,
-    decoded: false,
+    inPayload: false,
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
     seen: new Map(),
   }
@@ -350,7 +359,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   const out: [string, unknown][] = []
   for (const [key, v] of Object.entries(value)) {
     const name = answerString(key, ctx, depth)
-    if (key === ID_KEY && typeof v === 'string' && !ctx.decoded) {
+    if (key === ID_KEY && typeof v === 'string' && !ctx.inPayload) {
       const id = hideUserinfo(v)
       out.push([name, id])
       if (id !== v) ctx.changed = true
@@ -358,7 +367,9 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
       out.push([name, REDACTED])
       ctx.changed = true
     } else {
-      out.push([name, answerValue(v, ctx, depth + 1)])
+      const inner = PAYLOAD_KEYS.has(key) && !ctx.inPayload ? { ...ctx, inPayload: true, changed: false } : ctx
+      out.push([name, answerValue(v, inner, depth + 1)])
+      if (inner.changed) ctx.changed = true
     }
   }
   return Object.fromEntries(out)
@@ -408,7 +419,7 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number): string {
   const plain = cleanAll(s, ctx)
   const bytes = decodeAt(s, 0)
   const utf8 = isUtf8(bytes)
-  const inner: AnswerCtx = { ...ctx, changed: false, decoded: true }
+  const inner: AnswerCtx = { ...ctx, changed: false, inPayload: true }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
   if (plain === s && !inner.changed) {
     // Its bytes at another offset (a string with a char in front) hide nothing either.
@@ -437,7 +448,7 @@ function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
 function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   if (bytes.length < 6) return false
   if ((ctx.left.chars -= bytes.length) < 0) return true
-  const inner: AnswerCtx = { ...ctx, changed: false, decoded: true }
+  const inner: AnswerCtx = { ...ctx, changed: false, inPayload: true }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
   else plainText(text, inner, depth + 1)
