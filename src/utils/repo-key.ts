@@ -90,6 +90,8 @@ export function docKey(url: string): string {
 // https:user@h:8443/t/a go to ssh host 'u' / 'https', never to h.
 const SCP = /^[^@/:\s]+@([^:/\s]+):(.+)$/
 const SCHEME_URL = /^[a-z][a-z0-9+.-]*:\/\//i
+/** The user of a name in the scp form (user@host:path, no scheme), or undefined for any other name. */
+export const scpUser = (name: string): string | undefined => SCP.test(name) ? name.slice(0, name.indexOf('@')) : undefined
 // Starts every raw-text key. A host never holds a space, so no key with a
 // host (or a hostless '/path' key) starts with it.
 const RAW_KEY = 'raw '

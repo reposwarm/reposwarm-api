@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo, scpUser } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -226,6 +226,17 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
     if (listed !== undefined) { asked = listed; shown = shownNames(listed, reg) }
     else if (isRawKey(sshKey)) return own
     else shown = shownForKey(sshKey, reg)
+  } else if (!reg.names.has(asked) && nameKey(asked) === undefined && !hasUserinfo(asked) && (asked.includes('//') || scpUser(asked) !== undefined)) {
+    // Any other unregistered name GET /wiki can list for docs saved with
+    // userinfo (git://u:pw@h/o/r as git://h/o/r, u:pw@h:o/r as u@h:o/r,
+    // plain//x@y as plain//y): steps 1 to 3 as above; else it is the plain
+    // name it was. Only a plain name that holds '//' or has the scp form can
+    // be such a listed name, so any other unknown name costs no extra look.
+    if ((await wikiItems({ name: asked, prefixes: [`_result_${asked}_`], reg })).length === 0) {
+      const row = [...reg.names.keys()].sort().find(n => withoutUserinfo(n) === asked)
+      const listed = row ?? (await docNamesListedAs(asked))[0]
+      if (listed !== undefined) { asked = listed; shown = shownNames(listed, reg) }
+    }
   }
   // Hidden (see shownNames): nothing to read; the answer is 404 under the key's '~' form.
   if (shown.length === 0) return { name: docKeyName(asked), prefixes: [], reg }
@@ -249,8 +260,12 @@ export async function resolveWikiRepo(asked: string): Promise<WikiRepo> {
  * with URL userinfo, which the list leaves out. `listed` has none itself.
  */
 async function docNamesListedAs(listed: string): Promise<string[]> {
-  // Userinfo comes right after '//', so such a name starts as `listed` does up to there.
-  const start = listed.slice(0, listed.indexOf('//') + 2)
+  // Userinfo comes right after '//', so such a name starts as `listed` does
+  // up to there. The scp form (user@host:path) is saved as
+  // user:password@host:path: it starts with the user and ':' (the user alone
+  // when its path holds '//' too, where either part may have been left out).
+  const user = scpUser(listed), slashes = listed.indexOf('//')
+  const start = user === undefined ? listed.slice(0, slashes + 2) : slashes < 0 ? `${user}:` : user
   const items = await paginatedScan({
     TableName: TABLE,
     FilterExpression: 'begins_with(repository_name, :prefix)',
