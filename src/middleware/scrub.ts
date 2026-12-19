@@ -287,7 +287,8 @@ const BASE64 = /^(?:[A-Za-z0-9+/]+|[A-Za-z0-9_-]+)={0,2}$/
 // A base64 run inside other text, 12 chars (9 bytes) or more: the shortest URL with a
 // password (`//u:p@h`) and the shortest secret pair (`pat=abcd`) fit in 9 bytes.
 const MIN_RUN = 12
-const BASE64_RUN = /[A-Za-z0-9+/_-]{12,}={0,2}/g
+// `{12}` then `*`, not `{12,}`: V8 runs out of regex stack on a counted run of 7 MB.
+const BASE64_RUN = /[A-Za-z0-9+/_-]{12}[A-Za-z0-9+/_-]*={0,2}/g
 // Text a reader would take for text: no control chars but tab, CR, LF.
 // eslint-disable-next-line no-control-regex
 const CONTROL = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/
