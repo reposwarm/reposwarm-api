@@ -3,7 +3,7 @@ import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
 import type { Repository } from '../types/index.js'
-import { nameRuleError, withoutUserinfo, hasUserinfo, sourceLabel } from '../utils/repo-key.js'
+import { nameRuleError, withoutUserinfo, hasUserinfo, hasRawCredential, RAW_CREDENTIAL, sourceLabel } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -35,6 +35,10 @@ function withLabel(repo: Repository, body: Record<string, any>): Record<string, 
 }
 // A name is shown in lists, the wiki and logs: it must not hold a credential.
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
+// A name the answers cannot show without its credential (see hasRawCredential) is refused like any name with userinfo.
+const nameHoldsCredential = (name: string) => hasUserinfo(name) || hasRawCredential(name)
+// A url whose credential the answers could not cut out is not stored.
+const urlError = (url: unknown) => hasRawCredential(url) ? `url ${RAW_CREDENTIAL}` : undefined
 
 /**
  * hasDocs: whether the wiki lists docs under the repo (the same names GET
@@ -65,8 +69,9 @@ router.post('/repos', async (req, res) => {
     return
   }
   // The one rule (nameRuleError in utils/repo-key.ts).
-  const ruleError = typeof name === 'string' ? (hasUserinfo(name) ? NAME_USERINFO : nameRuleError(name, url)) : undefined
-  if (ruleError) { res.status(400).json({ error: ruleError }); return }
+  const ruleError = typeof name === 'string' ? (nameHoldsCredential(name) ? NAME_USERINFO : nameRuleError(name, url)) : undefined
+  const error = ruleError ?? urlError(url)
+  if (error) { res.status(400).json({ error }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
   res.status(201).json({ data: shown({ name, url, source, enabled: enabled !== false }) })
 })
@@ -86,8 +91,8 @@ router.put('/repos/:name', async (req, res) => {
   // The rule applies when the URL changes; an update that keeps name and URL
   // (e.g. enabled: false) works for any existing row.
   if (req.body?.url !== undefined && req.body.url !== repo.url) {
-    const ruleError = nameRuleError(req.params.name, req.body.url)
-    if (ruleError) { res.status(400).json({ error: ruleError }); return }
+    const error = nameRuleError(req.params.name, req.body.url) ?? urlError(req.body.url)
+    if (error) { res.status(400).json({ error }); return }
   }
   const updates = withLabel(repo, req.body)
   await dynamodb.updateRepo(req.params.name, updates)
@@ -102,8 +107,9 @@ router.patch('/repos/:name', async (req, res) => {
   // The rule applies when the name or the URL changes (see PUT).
   if (updated.name !== existing.name || updated.url !== existing.url) {
     const ruleError = typeof updated.name !== 'string' ? 'name must be a string'
-      : updated.name !== existing.name && hasUserinfo(updated.name) ? NAME_USERINFO : nameRuleError(updated.name, updated.url)
-    if (ruleError) return res.status(400).json({ error: ruleError })
+      : updated.name !== existing.name && nameHoldsCredential(updated.name) ? NAME_USERINFO : nameRuleError(updated.name, updated.url)
+    const error = ruleError ?? (updated.url !== existing.url ? urlError(updated.url) : undefined)
+    if (error) return res.status(400).json({ error })
   }
   await dynamodb.putRepo(updated)
   res.json({ data: shown(updated) })

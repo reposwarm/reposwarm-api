@@ -296,6 +296,58 @@ export function hasUserinfo(text: string): boolean {
   return withoutUserinfo(text) !== text
 }
 
+// user:password@host:path with no scheme (the scp form with a password).
+const SCP_PASSWORD = /^[^@/\s:]+:[^@/\s]*@[^:/\s]+:/
+
+/** True when `text` is the scp form with a password: user:password@host:path. */
+export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
+
+/**
+ * True when `text` reads as a URL whose user or password part holds a raw
+ * '/', '?' or '#' that withoutUserinfo cannot cut out. The URL parser, git
+ * and curl end the host at the first '/', '?' or '#' behind '//', so in
+ * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the secret
+ * reads as path or query: it would stay in answers, repo keys, doc names
+ * and workflow ids. Two signs:
+ * - after withoutUserinfo an '@' is still left behind the host: behind a
+ *   '?' or '#' that ends the host, or in the path with a '/' after it;
+ * - the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
+ *   that '//' on is cut).
+ * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
+ * the caller must percent-encode the password.
+ * Not refused: an '@' in the last part of a path (https://host/o/r@v1), and
+ * a URL that does not parse (https://u:pw/x@host/o/r): withoutUserinfo cuts
+ * that one whole.
+ * shortcut: a path '@' with a '/' after it (https://host/a@b/r) is refused too, no rule can tell it from a password; it can be sent as %40.
+ */
+export function hasRawCredential(text: unknown): boolean {
+  if (typeof text !== 'string') return false
+  if (/\/\/[^/?#]*@/.test(afterHost(text).split(/[?#]/)[0])) return true
+  const left = afterHost(withoutUserinfo(text))
+  const at = left.indexOf('@')
+  return at >= 0 && (left[0] !== '/' || left.includes('/', at))
+}
+
+/** `text` from the first '/', '?' or '#' behind its first '//' on; '' when it has none. */
+function afterHost(text: string): string {
+  const rest = text.includes('//') ? text.slice(text.indexOf('//') + 2) : ''
+  const end = rest.search(/[/?#]/)
+  return end < 0 ? '' : rest.slice(end)
+}
+
+/** What a 400 says after the name of the field that hasRawCredential refused. */
+export const RAW_CREDENTIAL = "holds a raw '/', '?' or '#' in its user or password part (the text before the last '@'); percent-encode them there (%2F, %3F, %23). An '@' that belongs to the path is written %40"
+
+/**
+ * `text` that hasRawCredential or hasScpPassword refused, for the answer
+ * that refuses it: everything from the first '//' to the last '@' goes (the
+ * secret can be anywhere in there), then what withoutUserinfo takes out.
+ */
+export function withoutRawCredential(text: string): string {
+  const from = text.indexOf('//'), at = text.lastIndexOf('@')
+  return withoutUserinfo(from >= 0 && at > from ? text.slice(0, from + 2) + text.slice(at + 1) : text)
+}
+
 /**
  * The `source` label of a repository row: what its URL's host is. GitHub,
  * GitLab, Bitbucket, AzureDevOps and CodeCommit for their own hosts (the
