@@ -614,6 +614,7 @@ describe('R12-1: a provider token split by blanks is still hidden', () => {
     ['ASIAQWERTYUIOP1234\n56 expired', 'ASIAQWERTYUIOP1234'],
     ['use ghp_Abc defgh1234567890abcd now', 'defgh1234567890abcd'],
     ['g\nhp_Abcdefgh1234567890abcd', 'hp_Abcdefgh1234567890abcd'],
+    ['ghp_Abc\u00a0defgh1234567890abcd', 'defgh1234567890abcd'],
     ['sk-\nproj-aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv', 'aB3dE7gHkLm4nP6rTvXy9zQ2wLpQs8Uv'],
     ['glpat-aB3\ndE7gHkLm4nP6rTvXy', 'dE7gHkLm4nP6rTvXy'],
     ['ghp_Abcdefgh1234\n567890abcdEFGH', '567890abcdEFGH'],

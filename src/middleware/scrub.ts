@@ -421,7 +421,8 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
 const SPLIT_TOKEN = /^(?:sk-[A-Za-z0-9_-]{32,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|A[KS]IA[A-Z0-9]{16}(?![A-Z0-9]))/
 // No piece of a token is this long, so a huge word is never copied.
 const MAX_PIECE = 255
-const isSpace = (c: number) => c === 32 || (c >= 9 && c <= 13)
+// In a string of base64 chars and blanks only: every other char is a blank (a tab, a no-break space).
+const isBlankCode = (c: number) => c <= 32 || c > 127
 /**
  * True when `s` (base64 chars and blanks only) holds a known secret or a provider token cut
  * by blanks. Looked for in `s` itself, piece by piece: with all blanks taken out, the end of
@@ -433,11 +434,11 @@ function splitSecret(s: string, compact: string, ctx: AnswerCtx): boolean {
   if (ctx.secrets.some(secret => compact.includes(secret))) return true
   let first = ''
   for (let i = 0; i < s.length; ) {
-    while (i < s.length && isSpace(s.charCodeAt(i))) i++
+    while (i < s.length && isBlankCode(s.charCodeAt(i))) i++
     const start = i
-    while (i < s.length && !isSpace(s.charCodeAt(i))) i++
+    while (i < s.length && !isBlankCode(s.charCodeAt(i))) i++
     const piece = i - start <= MAX_PIECE ? s.slice(start, i) : ''
-    if (first && piece && !WORDS_AND_NUMBERS.test(piece)) {
+    if ('sgA'.includes(first[0]) && piece && !WORDS_AND_NUMBERS.test(piece)) {
       const token = SPLIT_TOKEN.exec(first + piece)?.[0]
       if (token && token.length > first.length && !skName(token)) return true
     }
