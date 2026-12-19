@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasScpPassword, withoutRawCredential, RAW_CREDENTIAL } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -467,6 +467,15 @@ const idSafe = (s: string) => s.replace(/[/\\%?#\u0000-\u001f\u007f]/g, '_')
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
   const repo = repoName.trim()
+  // A name with a credential nothing downstream can cut out (it would go into
+  // the workflow id, the worker's repo_name and the 409 text): refused, and
+  // the answer names the repo without it.
+  if (hasRawCredential(repo) || hasScpPassword(repo)) {
+    return {
+      repo: shown(withoutRawCredential(repo)), status: 'rejected',
+      error: hasScpPassword(repo) ? 'repo_name holds a password (user:password@host:path); name the repo without it' : `repo_name ${RAW_CREDENTIAL}`,
+    }
+  }
   let url = repoUrl
   // Where the URL came from, as error texts name it: the field the caller sent, or the row.
   let urlFrom = 'repo_url'
@@ -485,6 +494,8 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
     return { repo: shown(repo), status: 'rejected', error: `${urlFrom} must start with http:// or https://` }
   }
+  // Such a URL does not clone (its host is read wrong), and its key would hold the secret.
+  if (hasRawCredential(url)) return { repo: shown(repo), status: 'rejected', error: `${urlFrom} ${RAW_CREDENTIAL}` }
   if (Buffer.byteLength(url, 'utf8') > MAX_REPO_URL_BYTES || Buffer.byteLength(repoKey(url), 'utf8') > MAX_REPO_URL_BYTES) {
     return { repo: shown(repo), status: 'rejected', error: `${urlFrom} must be at most ${MAX_REPO_URL_BYTES} bytes` }
   }
