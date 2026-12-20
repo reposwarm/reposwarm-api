@@ -94,6 +94,8 @@ const RAW_CREDENTIAL_URLS = [
   'https://tok/SEKRET99?x//y@github.com/org/repo',
   // The same in a URL that does not parse: the '//y@' cut leaves no '@' for the whole cut.
   'https://u:pw/a@SEKRET99?x//y@github.com/org/repo',
+  // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
+  'https://\\tok\\\\SEKRET99@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 

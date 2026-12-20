@@ -1898,6 +1898,8 @@ describe('a start whose URL or name holds a credential the API cannot cut out is
     'https://tok\\\\SEKRETSEKRET@github.com/org/repo',
     'https://tok/SEKRETSEKRET?x//y@github.com/org/repo',
     'https://u:pw/a@SEKRETSEKRET?x//y@github.com/org/repo',
+    // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
+    'https://\\tok\\\\SEKRETSEKRET@github.com/org/repo',
   ]
   const SECRET = /sekretsekret|pwpwpw/i
   const nothingStartedOrSaid = (...answers: supertest.Response[]) => {
