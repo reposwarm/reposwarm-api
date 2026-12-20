@@ -299,15 +299,24 @@ export function hasUserinfo(text: string): boolean {
 }
 
 /**
- * True when the URL parser still reads a password, or a user other than
- * `git`, in `text` after withoutUserinfo's cut. The cut needs the '//'; the
- * parser reads an http, https, ftp, ws or wss URL without it
+ * True when the URL parser reads a password, or a user other than `git`, in
+ * `text` that withoutUserinfo's cut does not take out. The cut needs the
+ * '//'; the parser also reads an http, https, ftp, ws or wss URL without it
  * (https:/u:pw@host/o/r, https:u:pw@host/o/r, https:\\u:pw@host/o/r) as
- * https://u:pw@host/o/r. Such text is refused where it comes in (/repos).
+ * https://u:pw@host/o/r, and drops a tab or line break between the slashes
+ * of any scheme. Two signs: the parser still reads userinfo in the text
+ * after the cut, or it reads userinfo before the cut and no URL after it
+ * (the scp rule of the cut misread https:jo@corp.com:pw@host/o/r).
+ * Such text is refused where it comes in (/repos).
  */
 export function hasUncutUserinfo(text: string): boolean {
+  const shown = withoutUserinfo(text)
+  return readsUserinfo(shown) || (readsUserinfo(text) && !parses(shown))
+}
+
+function readsUserinfo(text: string): boolean {
   let url: URL
-  try { url = new URL(withoutUserinfo(text)) } catch { return false }
+  try { url = new URL(text) } catch { return false }
   return url.password !== '' || (url.username !== '' && url.username !== 'git')
 }
 
