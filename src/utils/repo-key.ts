@@ -311,35 +311,38 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the start of
  * the credential reads as the host and the secret as path or query: it
  * would stay in answers, repo keys, doc names and workflow ids. Two signs:
- * - after withoutUserinfo, the text read as the host holds no dot (tok, u,
- *   u:22; not an IPv6 host in brackets) and an '@' is left behind it: in the
- *   path, or anywhere when a '?' or '#' ends the host, or in the query or
- *   fragment with a host with a dot right after it
- *   (https://tok/SECRET?x=@host.com/o/r; https://h/x?next=a@b is kept).
- *   In an http(s) URL the parser reads a '\\' as '/', so this sign is also
- *   asked of the text with '/' for each '\\' (https://PW\\SECRET@host/o/r);
- * - the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
- *   that '//' on is cut).
+ * 1. after withoutUserinfo, the text read as the host holds no dot (tok, u,
+ *    u:22; not an IPv6 host in brackets) and an '@' is left behind it: in
+ *    the path, or anywhere when a '?' or '#' ends the host, or in the query
+ *    or fragment with text with a dot right after it
+ *    (https://tok/SECRET?x=@host.com/o/r; https://h/x?next=a@b is kept).
+ *    That last '@' is looked for in the query and fragment of the text as
+ *    given too: the cut takes '//y@' out of https://tok/SECRET?x//y@host.com.
+ * 2. the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
+ *    that '//' on is cut).
+ * The URL parser reads a '\\' in an http(s) URL as '/', so such a URL is
+ * asked both signs again with '/' for each '\\' (https://PW\\SECRET@host/o/r,
+ * https://PW\\\\SECRET@host/o/r); there sign 2 counts only behind a host that
+ * is not empty and holds no dot, so https://github.com/o\\/r@v1 is kept.
  * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
  * the caller must percent-encode the password.
  * Not refused: an '@' behind a host with a dot (https://github.com/o/r@v1,
- * https://git.example/~jo@corp.com/r), and a URL that does not parse
- * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole, where it
- * is used (/repos and wiki answers; a start's answers only scrub).
+ * https://git.example/~jo@corp.com/r), and a URL that does not parse and
+ * shows neither sign (https://u:pw/x@host/o/r): withoutUserinfo cuts that
+ * one whole, where it is used (/repos and wiki answers; a start's answers
+ * only scrub).
  * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, as are '?...@dotted.host' in its query or fragment (https://gitserver/o/r?by=jo@corp.com) and an '@' behind a '\\' where the text before that '\\' reads as a host with no dot (https://gitserver\\o\\r@v1), and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. Each can be sent as %40.
  */
 export function hasRawCredential(text: unknown): boolean {
   if (typeof text !== 'string') return false
   if (SLASHES_AT.test(pathOf(text)) || atBehindDotlessHost(text)) return true
-  // The URL parser reads a '\\' in an http(s) URL as '/': asked again as it reads the text.
-  // There the second sign counts only behind a host with no dot, so a '\\' in the path
-  // of https://github.com/o\\/r@v1 is no credential.
   if (!/^https?:/i.test(text) || !text.includes('\\')) return false
   const read = text.replace(/\\/g, '/')
-  return atBehindDotlessHost(read) || (!HOST_WITH_DOT.test(readHost(read)) && SLASHES_AT.test(pathOf(read)))
+  const host = readHost(read)
+  return atBehindDotlessHost(read) || (host !== '' && !HOST_WITH_DOT.test(host) && SLASHES_AT.test(pathOf(read)))
 }
 
-// The second sign: '//...@'.
+// Sign 2: '//...@'.
 const SLASHES_AT = /\/\/[^/?#]*@/
 // A host the parser reads right: it holds a dot, or is IPv6 in brackets.
 const HOST_WITH_DOT = /[.[]/
@@ -347,14 +350,15 @@ const HOST_WITH_DOT = /[.[]/
 /** `text` behind its host, before any '?' or '#'. */
 const pathOf = (text: string) => afterHost(text).split(/[?#]/)[0]
 
-/** The first sign of hasRawCredential. */
+/** Sign 1 of hasRawCredential. */
 function atBehindDotlessHost(text: string): boolean {
   const shown = withoutUserinfo(text)
   if (!shown.includes('//') || HOST_WITH_DOT.test(readHost(shown))) return false
+  const queryAsGiven = afterHost(text).replace(/^[^?#]*/, '')
+  if (AT_DOTTED_HOST.test(queryAsGiven)) return true
   const rest = afterHost(shown)
   if (!rest.startsWith('/')) return rest.includes('@')
-  // Also in the text as given: the cut takes '//y@' out of a query (https://tok/SECRET?x//y@host.com/o/r).
-  return pathOf(shown).includes('@') || AT_DOTTED_HOST.test(rest) || AT_DOTTED_HOST.test(afterHost(text))
+  return pathOf(shown).includes('@') || AT_DOTTED_HOST.test(rest)
 }
 
 // '@', then text with a dot before any '/', '?', '#' or '@'. The first part
