@@ -78,6 +78,11 @@ const RAW_CREDENTIAL_URLS = [
   // AUD-API-16: the URL parser reads a '\\' in an http(s) URL as '/'.
   'https://PWPWPW\\SEKRET99@github.com/org/repo',
   'HTTP://tok\\SEKRET99@github.com/org/repo',
+  // AUD-API-17: a raw '/' and then a '?' or '#' before the last '@'.
+  'https://tok/SEKRET99?x=@github.com/org/repo',
+  'https://tok/SEKRET99#x@github.com/org/repo',
+  'https://u:22/SEKRET99?x@github.com',
+  'https://tok/PWPWPW?a=b#SEKRET99@git.example:8443/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
@@ -143,6 +148,9 @@ describe('URLs that were accepted and shown safely before are still accepted and
     'https://github.com/@org/repo',
     'ssh://git.example:2222/~user@corp.com/repo',
     'https://[::1]:8443/org/repo@v1/x',
+    // Behind a host with no dot, an '@' in the query or fragment with no dotted host after it.
+    'https://h/x?next=a@b',
+    'https://gitserver/org/repo#a@b/c',
   ])('%s holds no credential: stored and answered unchanged', async (url) => {
     const made = await post({ name: 'r', url })
     expect(made.status).toBe(201)
