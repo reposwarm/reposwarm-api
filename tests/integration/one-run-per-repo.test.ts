@@ -1891,6 +1891,9 @@ describe('a start whose URL or name holds a credential the API cannot cut out is
     // AUD-API-17: a raw '/' and then a '?' or '#' before the last '@'.
     'https://tok/SEKRETSEKRET?x=@github.com/org/repo',
     'https://tok/SEKRETSEKRET#x@github.com/org/repo',
+    'https://tok/SEKRETSEKRET?x@github.com?ref=main',
+    // A '\\' and then a '?': refused before AUD-API-16, and still.
+    'https://tok\\SEKRETSEKRET?x@gitserver/org/repo',
   ]
   const SECRET = /sekretsekret|pwpwpw/i
   const nothingStartedOrSaid = (...answers: supertest.Response[]) => {

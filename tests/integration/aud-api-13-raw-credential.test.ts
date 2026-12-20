@@ -83,6 +83,12 @@ const RAW_CREDENTIAL_URLS = [
   'https://tok/SEKRET99#x@github.com/org/repo',
   'https://u:22/SEKRET99?x@github.com',
   'https://tok/PWPWPW?a=b#SEKRET99@git.example:8443/org/repo',
+  'https://tok/SEKRET99?x@github.com?ref=main',
+  'https://tok/SEKRET99?x@10.0.0.7#readme',
+  // A '\\' and then a '?' or '#': refused before AUD-API-16, and still.
+  'https://tok\\SEKRET99?x@gitserver/org/repo',
+  'https://dom\\jo?SEKRET99@gitserver/org/repo',
+  'https://tok\\SEKRET99#x@[::1]/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
@@ -158,6 +164,9 @@ describe('URLs that were accepted and shown safely before are still accepted and
     // Behind a host with no dot, an '@' in the query or fragment with no dotted host after it.
     'https://h/x?next=a@b',
     'https://gitserver/org/repo#a@b/c',
+    // A '\\' in the path behind a host with a dot is no credential.
+    'https://github.com/org\\/repo@v1',
+    'https://github.com/org\\repo@v1',
   ])('%s holds no credential: stored and answered unchanged', async (url) => {
     const made = await post({ name: 'r', url })
     expect(made.status).toBe(201)
