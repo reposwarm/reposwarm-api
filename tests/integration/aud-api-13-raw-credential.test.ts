@@ -249,3 +249,39 @@ describe('a url or name whose userinfo sits behind a scheme with no "//" is refu
     expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
   })
 })
+
+// AUD-API-19: a `url` that is no string (an array, an object) was stored as
+// sent, and answers cut userinfo out of strings only.
+describe('a url that is not a string is refused (AUD-API-19)', () => {
+  const WITH_PASSWORD = 'https://u:SEKRET99@github.com/org/repo'
+  const NOT_STRINGS: [string, unknown][] = [
+    ['an array', [WITH_PASSWORD]],
+    ['an object', { href: WITH_PASSWORD }],
+    ['a number', 5],
+    ['true', true],
+  ]
+
+  it.each(NOT_STRINGS)('POST /repos with %s as url: 400 "url must be a string", nothing stored', async (_label, url) => {
+    const res = await post({ name: 'r', url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('url must be a string')
+    expect(table).toHaveLength(0)
+  })
+
+  it.each([...NOT_STRINGS, ['null', null] as [string, unknown]])('PUT and PATCH /repos/:name with %s as url: 400, the row keeps its URL', async (_label, url) => {
+    row('r', CLEAN)
+    for (const res of [await put('r', { url }), await patch('r', { url })]) {
+      expect(res.status).toBe(400)
+      expect(res.body.error).toBe('url must be a string')
+    }
+    expect((await list()).text).not.toMatch(SECRET)
+    expect(table[0].url).toBe(CLEAN)
+  })
+
+  it('a row stored with such a url before can still be updated when its url is not sent', async () => {
+    table.push({ repository_name: 'old', analysis_timestamp: 0, url: [CLEAN], enabled: true })
+    expect((await put('old', { enabled: false })).status).toBe(200)
+    expect((await patch('old', { enabled: true })).status).toBe(200)
+    expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
+  })
+})
