@@ -182,3 +182,70 @@ describe('URLs that were accepted and shown safely before are still accepted and
     expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
   })
 })
+
+// AUD-API-18: the URL parser reads a special-scheme URL with no '//' behind
+// its scheme (https:/u:pw@host, https:u:pw@host, https:\\u:pw@host) as
+// https://u:pw@host, but the userinfo cut needs the '//': the password stayed
+// in every /repos answer.
+describe('a url or name whose userinfo sits behind a scheme with no "//" is refused, and never repeated (AUD-API-18)', () => {
+  const NO_SLASHES = [
+    'https:/u:SEKRET99@github.com/org/repo',
+    'https:u:SEKRET99@github.com/org/repo',
+    'https:\\\\u:SEKRET99@github.com/org/repo',
+    'https:\\/u:SEKRET99@github.com/org/repo',
+    'https:/\t/u:SEKRET99@github.com/org/repo',
+    'HTTP:/SEKRET99@github.com/org/repo',
+    'ftp:u:SEKRET99@github.com/org/repo',
+  ]
+
+  it.each(NO_SLASHES)('POST /repos with url %j: 400 that says how to write it, nothing stored', async (url) => {
+    const res = await post({ name: 'r', url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/^url .*scheme:\/\/user:password@host\/path/)
+    expect(res.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each(NO_SLASHES)('PUT and PATCH /repos/:name with url %j: 400, the row keeps its URL, no answer holds the secret', async (url) => {
+    row('r', CLEAN)
+    const answers = [await put('r', { url }), await patch('r', { url })]
+    for (const res of answers) expect(res.status).toBe(400)
+    answers.push(await list(), await one('r'))
+    for (const res of answers) expect(res.text).not.toMatch(SECRET)
+    expect(table[0].url).toBe(CLEAN)
+  })
+
+  it.each(NO_SLASHES.slice(0, 2))('as the row name (%j): 400, not repeated', async (name) => {
+    const res = await post({ name, url: CLEAN })
+    expect(res.status).toBe(400)
+    expect(res.text).not.toMatch(SECRET)
+    row('r', CLEAN)
+    const renamed = await patch('r', { name })
+    expect(renamed.status).toBe(400)
+    expect(renamed.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(1)
+  })
+
+  // No password, and no user but git's: nothing to cut, stored as before.
+  it.each([
+    'https:git@github.com/o/r',
+    'https:/github.com/o/r',
+    'https:github.com/o/r',
+    'https:\\\\github.com/o/r',
+    'git@github.com:o/r.git',
+    'ssh://git@github.com/o/r',
+  ])('%j is still stored', async (url) => {
+    expect((await post({ name: 'r', url })).status).toBe(201)
+    expect(table[0].url).toBe(url)
+    expect((await put('r', { url: `${url}2` })).status).toBe(200)
+    expect((await patch('r', { url })).status).toBe(200)
+  })
+
+  it('a row stored with such a URL before can still be updated when its URL is not changed', async () => {
+    const url = 'https:/u:SEKRET99@github.com/org/repo'
+    row('old', url)
+    expect((await put('old', { enabled: false })).status).toBe(200)
+    expect((await patch('old', { enabled: true })).status).toBe(200)
+    expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
+  })
+})
