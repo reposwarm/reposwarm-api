@@ -3,7 +3,7 @@ import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
 import type { Repository } from '../types/index.js'
-import { nameRuleError, withoutUserinfo, hasUserinfo, hasRawCredential, RAW_CREDENTIAL, sourceLabel } from '../utils/repo-key.js'
+import { nameRuleError, withoutUserinfo, hasUserinfo, hasRawCredential, RAW_CREDENTIAL, hasUncutUserinfo, UNCUT_USERINFO, sourceLabel } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -35,10 +35,14 @@ function withLabel(repo: Repository, body: Record<string, any>): Record<string, 
 }
 // A name is shown in lists, the wiki and logs: it must not hold a credential.
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
-// A name the answers cannot show without its credential (see hasRawCredential) is refused like any name with userinfo.
-const nameHoldsCredential = (name: string) => hasUserinfo(name) || hasRawCredential(name)
+// A name the answers cannot show without its credential (see hasRawCredential, hasUncutUserinfo) is refused like any name with userinfo.
+const nameHoldsCredential = (name: string) => hasUserinfo(name) || hasRawCredential(name) || hasUncutUserinfo(name)
 // A url whose credential the answers could not cut out is not stored.
-const urlError = (url: unknown) => hasRawCredential(url) ? `url ${RAW_CREDENTIAL}` : undefined
+function urlError(url: unknown): string | undefined {
+  if (hasRawCredential(url)) return `url ${RAW_CREDENTIAL}`
+  if (typeof url === 'string' && hasUncutUserinfo(url)) return `url ${UNCUT_USERINFO}`
+  return undefined
+}
 
 /**
  * hasDocs: whether the wiki lists docs under the repo (the same names GET

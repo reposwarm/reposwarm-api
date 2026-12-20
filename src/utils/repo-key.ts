@@ -298,6 +298,22 @@ export function hasUserinfo(text: string): boolean {
   return withoutUserinfo(text) !== text
 }
 
+/**
+ * True when the URL parser still reads a password, or a user other than
+ * `git`, in `text` after withoutUserinfo's cut. The cut needs the '//'; the
+ * parser reads an http, https, ftp, ws or wss URL without it
+ * (https:/u:pw@host/o/r, https:u:pw@host/o/r, https:\\u:pw@host/o/r) as
+ * https://u:pw@host/o/r. Such text is refused where it comes in (/repos).
+ */
+export function hasUncutUserinfo(text: string): boolean {
+  let url: URL
+  try { url = new URL(withoutUserinfo(text)) } catch { return false }
+  return url.password !== '' || (url.username !== '' && url.username !== 'git')
+}
+
+/** What a 400 says after the name of the field that hasUncutUserinfo refused. */
+export const UNCUT_USERINFO = 'holds a user or password the answers cannot cut out; write it as scheme://user:password@host/path'
+
 // user:password@host:path with no scheme (the scp form with a password).
 const SCP_PASSWORD = /^[^@/\s:]+:[^@/\s]*@[^:/\s]+:/
 
