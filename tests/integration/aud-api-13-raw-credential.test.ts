@@ -75,6 +75,27 @@ const RAW_CREDENTIAL_URLS = [
   // No path behind the real host.
   'https://u:22/SEKRET99@github.com',
   'https://tok/SEKRET99@github.com/',
+  // AUD-API-16: the URL parser reads a '\\' in an http(s) URL as '/'.
+  'https://PWPWPW\\SEKRET99@github.com/org/repo',
+  'HTTP://tok\\SEKRET99@github.com/org/repo',
+  // AUD-API-17: a raw '/' and then a '?' or '#' before the last '@'.
+  'https://tok/SEKRET99?x=@github.com/org/repo',
+  'https://tok/SEKRET99#x@github.com/org/repo',
+  'https://u:22/SEKRET99?x@github.com',
+  'https://tok/PWPWPW?a=b#SEKRET99@git.example:8443/org/repo',
+  'https://tok/SEKRET99?x@github.com?ref=main',
+  'https://tok/SEKRET99?x@10.0.0.7#readme',
+  // A '\\' and then a '?' or '#': refused before AUD-API-16, and still.
+  'https://tok\\SEKRET99?x@gitserver/org/repo',
+  'https://dom\\jo?SEKRET99@gitserver/org/repo',
+  'https://tok\\SEKRET99#x@[::1]/org/repo',
+  // Two '\\' read as '//'; a '//' in the query, which the userinfo cut takes for a URL.
+  'https://tok\\\\SEKRET99@github.com/org/repo',
+  'https://tok/SEKRET99?x//y@github.com/org/repo',
+  // The same in a URL that does not parse: the '//y@' cut leaves no '@' for the whole cut.
+  'https://u:pw/a@SEKRET99?x//y@github.com/org/repo',
+  // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
+  'https://\\tok\\\\SEKRET99@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
@@ -140,6 +161,13 @@ describe('URLs that were accepted and shown safely before are still accepted and
     'https://github.com/@org/repo',
     'ssh://git.example:2222/~user@corp.com/repo',
     'https://[::1]:8443/org/repo@v1/x',
+    // Behind a host with no dot, an '@' in the query or fragment with no dotted host after it.
+    'https://h/x?next=a@b',
+    'https://gitserver/org/repo#a@b/c',
+    // A '\\' in the path behind a host with a dot is no credential.
+    'https://github.com/org\\/repo@v1',
+    'https://github.com/org\\repo@v1',
+    'https:\\/\\/github.com\\/org\\/repo@v1',
   ])('%s holds no credential: stored and answered unchanged', async (url) => {
     const made = await post({ name: 'r', url })
     expect(made.status).toBe(201)
@@ -158,6 +186,12 @@ describe('URLs that were accepted and shown safely before are still accepted and
     ['https://u:pa%2FSEKRET99@github.com/org/repo', CLEAN],
     ['https://u:SEKRET99@github.com/org/repo', CLEAN],
     ['https://tokSEKRET99@github.com/org/repo', CLEAN],
+    // Userinfo the cut takes out behind a third '/': the rule looks at the text as given in the query and fragment only.
+    ['https:///u:SEKRET99@github.com/org/repo', 'https:///github.com/org/repo'],
+    ['ssh:///git@git.example/org/repo', 'ssh:///git.example/org/repo'],
+    ['https://\\tok@github.com/org/repo', CLEAN],
+    // Does not parse: cut whole, as before.
+    ['https://u:pw/a@b.c@gitserver/org/repo', 'https://gitserver/org/repo'],
     ['https://u:p@ssSEKRET99@github.com/org/repo', CLEAN],
     ['ssh://git@github.com/org/repo', 'ssh://github.com/org/repo'],
     ['git@github.com:org/repo.git', 'git@github.com:org/repo.git'],

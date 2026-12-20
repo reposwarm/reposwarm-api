@@ -1886,6 +1886,20 @@ describe('a start whose URL or name holds a credential the API cannot cut out is
     'https://u:PWPWPW//SEKRETSEKRET@github.com/org/repo',
     'https://user?SEKRETSEKRET@github.com/org/repo',
     'https://user#SEKRETSEKRET@github.com/org/repo',
+    // AUD-API-16: the URL parser reads a '\\' in an http(s) URL as '/'.
+    'https://PWPWPW\\SEKRETSEKRET@github.com/org/repo',
+    // AUD-API-17: a raw '/' and then a '?' or '#' before the last '@'.
+    'https://tok/SEKRETSEKRET?x=@github.com/org/repo',
+    'https://tok/SEKRETSEKRET#x@github.com/org/repo',
+    'https://tok/SEKRETSEKRET?x@github.com?ref=main',
+    // A '\\' and then a '?': refused before AUD-API-16, and still.
+    'https://tok\\SEKRETSEKRET?x@gitserver/org/repo',
+    // Two '\\' read as '//'; a '//' in the query, which the userinfo cut takes for a URL.
+    'https://tok\\\\SEKRETSEKRET@github.com/org/repo',
+    'https://tok/SEKRETSEKRET?x//y@github.com/org/repo',
+    'https://u:pw/a@SEKRETSEKRET?x//y@github.com/org/repo',
+    // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
+    'https://\\tok\\\\SEKRETSEKRET@github.com/org/repo',
   ]
   const SECRET = /sekretsekret|pwpwpw/i
   const nothingStartedOrSaid = (...answers: supertest.Response[]) => {
