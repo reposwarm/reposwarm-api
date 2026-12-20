@@ -75,6 +75,9 @@ const RAW_CREDENTIAL_URLS = [
   // No path behind the real host.
   'https://u:22/SEKRET99@github.com',
   'https://tok/SEKRET99@github.com/',
+  // AUD-API-16: the URL parser reads a '\\' in an http(s) URL as '/'.
+  'https://PWPWPW\\SEKRET99@github.com/org/repo',
+  'HTTP://tok\\SEKRET99@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
