@@ -306,7 +306,8 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
 
 /**
  * True when `text` reads as a URL whose user or password part holds a raw
- * '/', '?' or '#' that withoutUserinfo cannot cut out. The URL parser, git
+ * '/', '?' or '#' that withoutUserinfo cannot cut out (in an http(s) URL a
+ * '\\' too: the URL parser reads it as '/'). The URL parser, git
  * and curl end the host at the first '/', '?' or '#' behind '//', so in
  * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the start of
  * the credential reads as the host and the secret as path or query: it
@@ -324,8 +325,9 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * is used (/repos and wiki answers; a start's answers only scrub).
  * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first can be sent as %40.
  */
-export function hasRawCredential(text: unknown): boolean {
-  if (typeof text !== 'string') return false
+export function hasRawCredential(given: unknown): boolean {
+  if (typeof given !== 'string') return false
+  const text = /^https?:/i.test(given) ? given.replace(/\\/g, '/') : given
   const path = (t: string) => afterHost(t).split(/[?#]/)[0]
   if (/\/\/[^/?#]*@/.test(path(text))) return true
   const shown = withoutUserinfo(text)
@@ -347,7 +349,7 @@ function readHost(text: string): string {
 }
 
 /** What a 400 says after the name of the field that hasRawCredential refused. */
-export const RAW_CREDENTIAL = "holds a raw '/', '?' or '#' in its user or password part (the text before the last '@'); percent-encode them there (%2F, %3F, %23). An '@' that belongs to the path is written %40"
+export const RAW_CREDENTIAL = "holds a raw '/', '\\', '?' or '#' in its user or password part (the text before the last '@'); percent-encode them there (%2F, %5C, %3F, %23). An '@' that belongs to the path is written %40"
 
 /**
  * `text` that hasRawCredential or hasScpPassword refused, for the answer
