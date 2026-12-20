@@ -311,8 +311,9 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the start of
  * the credential reads as the host and the secret as path or query: it
  * would stay in answers, repo keys, doc names and workflow ids. Two signs:
- * 1. after withoutUserinfo, the text read as the host holds no dot (tok, u,
- *    u:22; not an IPv6 host in brackets) and an '@' is left behind it: in
+ * 1. after withoutUserinfo, the text read as the host (from the first '//'
+ *    to the next '/', '?' or '#') holds no dot (tok, u, u:22, or nothing,
+ *    as in https:///x; not an IPv6 host in brackets) and an '@' is left behind it: in
  *    the path, or anywhere when a '?' or '#' ends the host, or in the query
  *    or fragment with text with a dot right after it
  *    (https://tok/SECRET?x=@host.com/o/r; https://h/x?next=a@b is kept).
@@ -320,10 +321,11 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  *    given too: the cut takes '//y@' out of https://tok/SECRET?x//y@host.com.
  * 2. the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
  *    that '//' on is cut).
- * The URL parser reads a '\\' in an http(s) URL as '/', so such a URL is
- * asked both signs again with '/' for each '\\' (https://PW\\SECRET@host/o/r,
- * https://PW\\\\SECRET@host/o/r); there sign 2 counts only behind a host that
- * is not empty and holds no dot, so https://github.com/o\\/r@v1 is kept.
+ * The URL parser reads a '\\' in an http(s) URL as '/', and any run of
+ * slashes behind the scheme as the one '//'. So such a URL is asked both
+ * signs again as the parser reads it (https://PW\\SECRET@host/o/r,
+ * https://PW\\\\SECRET@host/o/r); there sign 2 counts only behind a host
+ * with no dot, so https://github.com/o\\/r@v1 is kept.
  * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
  * the caller must percent-encode the password.
  * Not refused: an '@' behind a host with a dot (https://github.com/o/r@v1,
@@ -337,9 +339,9 @@ export function hasRawCredential(text: unknown): boolean {
   if (typeof text !== 'string') return false
   if (SLASHES_AT.test(pathOf(text)) || atBehindDotlessHost(text)) return true
   if (!/^https?:/i.test(text) || !text.includes('\\')) return false
-  const read = text.replace(/\\/g, '/')
-  const host = readHost(read)
-  return atBehindDotlessHost(read) || (host !== '' && !HOST_WITH_DOT.test(host) && SLASHES_AT.test(pathOf(read)))
+  // As the parser reads it: any run of slashes behind the scheme is the one '//'.
+  const read = text.replace(/\\/g, '/').replace(/^(https?:)\/*/i, '$1//')
+  return atBehindDotlessHost(read) || (!HOST_WITH_DOT.test(readHost(read)) && SLASHES_AT.test(pathOf(read)))
 }
 
 // Sign 2: '//...@'.
