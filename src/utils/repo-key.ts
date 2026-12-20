@@ -326,14 +326,23 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * https://git.example/~jo@corp.com/r), and a URL that does not parse
  * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole, where it
  * is used (/repos and wiki answers; a start's answers only scrub).
- * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, as are '?...@dotted.host' in its query or fragment (https://gitserver/o/r?by=jo@corp.com) and an '@' behind a '\\' with no dot before it (https://gitserver\\o\\r@v1), and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first two can be sent as %40.
+ * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, as are '?...@dotted.host' in its query or fragment (https://gitserver/o/r?by=jo@corp.com) and an '@' behind a '\\' where the text before that '\\' reads as a host with no dot (https://gitserver\\o\\r@v1), and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. Each can be sent as %40.
  */
 export function hasRawCredential(text: unknown): boolean {
   if (typeof text !== 'string') return false
-  if (/\/\/[^/?#]*@/.test(pathOf(text)) || atBehindDotlessHost(text)) return true
-  // The URL parser reads a '\\' in an http(s) URL as '/': the first sign is asked again as it reads the text.
-  return /^https?:/i.test(text) && text.includes('\\') && atBehindDotlessHost(text.replace(/\\/g, '/'))
+  if (SLASHES_AT.test(pathOf(text)) || atBehindDotlessHost(text)) return true
+  // The URL parser reads a '\\' in an http(s) URL as '/': asked again as it reads the text.
+  // There the second sign counts only behind a host with no dot, so a '\\' in the path
+  // of https://github.com/o\\/r@v1 is no credential.
+  if (!/^https?:/i.test(text) || !text.includes('\\')) return false
+  const read = text.replace(/\\/g, '/')
+  return atBehindDotlessHost(read) || (!HOST_WITH_DOT.test(readHost(read)) && SLASHES_AT.test(pathOf(read)))
 }
+
+// The second sign: '//...@'.
+const SLASHES_AT = /\/\/[^/?#]*@/
+// A host the parser reads right: it holds a dot, or is IPv6 in brackets.
+const HOST_WITH_DOT = /[.[]/
 
 /** `text` behind its host, before any '?' or '#'. */
 const pathOf = (text: string) => afterHost(text).split(/[?#]/)[0]
@@ -341,10 +350,11 @@ const pathOf = (text: string) => afterHost(text).split(/[?#]/)[0]
 /** The first sign of hasRawCredential. */
 function atBehindDotlessHost(text: string): boolean {
   const shown = withoutUserinfo(text)
-  if (!shown.includes('//') || /[.[]/.test(readHost(shown))) return false
+  if (!shown.includes('//') || HOST_WITH_DOT.test(readHost(shown))) return false
   const rest = afterHost(shown)
   if (!rest.startsWith('/')) return rest.includes('@')
-  return pathOf(shown).includes('@') || AT_DOTTED_HOST.test(rest)
+  // Also in the text as given: the cut takes '//y@' out of a query (https://tok/SECRET?x//y@host.com/o/r).
+  return pathOf(shown).includes('@') || AT_DOTTED_HOST.test(rest) || AT_DOTTED_HOST.test(afterHost(text))
 }
 
 // '@', then text with a dot before any '/', '?', '#' or '@'. The first part
