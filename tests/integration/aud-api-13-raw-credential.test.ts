@@ -117,6 +117,13 @@ describe('a url with a raw "/", "?" or "#" in its user or password part is refus
     expect(renamed.text).not.toMatch(SECRET)
     expect(table).toHaveLength(1)
   })
+
+  it('a long run of dots behind an "@" in the query is answered at once (the rule reads the text once)', async () => {
+    const started = Date.now()
+    const res = await post({ name: 'r', url: `https://h/x?a=@${'.'.repeat(90_000)}?` })
+    expect(res.status).toBe(201)
+    expect(Date.now() - started).toBeLessThan(2000)
+  })
 })
 
 describe('URLs that were accepted and shown safely before are still accepted and shown the same', () => {

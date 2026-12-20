@@ -314,7 +314,9 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * would stay in answers, repo keys, doc names and workflow ids. Two signs:
  * - after withoutUserinfo, the text read as the host holds no dot (tok, u,
  *   u:22; not an IPv6 host in brackets) and an '@' is left behind it: in the
- *   path, or anywhere when a '?' or '#' ends the host;
+ *   path, or anywhere when a '?' or '#' ends the host, or in the query or
+ *   fragment with a host with a dot right after it
+ *   (https://tok/SECRET?x=@host.com/o/r; https://h/x?next=a@b is kept);
  * - the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
  *   that '//' on is cut).
  * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
@@ -323,7 +325,7 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * https://git.example/~jo@corp.com/r), and a URL that does not parse
  * (https://u:pw/x@host/o/r): withoutUserinfo cuts that one whole, where it
  * is used (/repos and wiki answers; a start's answers only scrub).
- * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first can be sent as %40.
+ * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, as is '?...@dotted.host' in its query or fragment (https://gitserver/o/r?by=jo@corp.com), and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. The first two can be sent as %40.
  */
 export function hasRawCredential(given: unknown): boolean {
   if (typeof given !== 'string') return false
@@ -332,8 +334,14 @@ export function hasRawCredential(given: unknown): boolean {
   if (/\/\/[^/?#]*@/.test(path(text))) return true
   const shown = withoutUserinfo(text)
   if (!shown.includes('//') || /[.[]/.test(readHost(shown))) return false
-  return afterHost(shown).startsWith('/') ? path(shown).includes('@') : afterHost(shown).includes('@')
+  const rest = afterHost(shown)
+  if (!rest.startsWith('/')) return rest.includes('@')
+  return path(shown).includes('@') || AT_DOTTED_HOST.test(rest)
 }
+
+// '@', then text with a dot that ends at '/', ':' or the end of the text. The
+// first part takes no '.', so the match is found in one pass (linear).
+const AT_DOTTED_HOST = /@[^/?#@.]*\.[^/?#@]*(?:[/:]|$)/
 
 /** `text` from the first '/', '?' or '#' behind its first '//' on; '' when it has none. */
 function afterHost(text: string): string {
