@@ -89,6 +89,9 @@ const RAW_CREDENTIAL_URLS = [
   'https://tok\\SEKRET99?x@gitserver/org/repo',
   'https://dom\\jo?SEKRET99@gitserver/org/repo',
   'https://tok\\SEKRET99#x@[::1]/org/repo',
+  // Two '\\' read as '//'; a '//' in the query, which the userinfo cut takes for a URL.
+  'https://tok\\\\SEKRET99@github.com/org/repo',
+  'https://tok/SEKRET99?x//y@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
