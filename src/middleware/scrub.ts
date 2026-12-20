@@ -219,9 +219,6 @@ function scrubWith(text: string, secrets: string[], inAnswer = false): string {
  * MAX_TOTAL_CHARS characters) in total are kept; the secret list is built once per call.
  * A body-parser error's `body` (the raw request body) is never logged.
  */
-// A run that is not valid UTF-8 (e.g. '%ff%40'): decode its ASCII bytes only.
-const asciiOnly = (run: string) => run.replace(/%([0-7][0-9a-f])/gi, (_m, h) => String.fromCharCode(parseInt(h, 16)))
-
 /**
  * `clean(text)`, then decoded per %XX run and cleaned again until it stops
  * changing (at most 3 rounds): a token encoded up to 3 times is caught, and a
@@ -232,16 +229,89 @@ const asciiOnly = (run: string) => run.replace(/%([0-7][0-9a-f])/gi, (_m, h) => 
 export function scrubDecoded(text: string, clean: (s: string) => string): string {
   let out = clean(text), plain = text
   for (let i = 0; i < 3; i++) {
-    const next = clean(decodeRuns(out))
-    plain = decodeRuns(plain)
+    const decoded = decodeRuns(out)
+    const next = clean(decoded)
+    // Nothing scrubbed so far: the two texts are one, decoded once.
+    plain = plain === out ? decoded : decodeRuns(plain)
     if (next === out) break
     out = next
   }
   return out === plain ? text : out
 }
 
-function decodeRuns(s: string): string {
-  return s.replace(/(?:%[0-9a-f]{2})+/gi, run => { try { return decodeURIComponent(run) } catch { return asciiOnly(run) } })
+/** The value of the hex digit at `i`, or -1 when none is there. By char code, as isNameChar. */
+function hexAt(s: string, i: number): number {
+  const c = s.charCodeAt(i)
+  if (c >= 48 && c <= 57) return c - 48 // '0'-'9'
+  const lower = c | 32
+  return lower >= 97 && lower <= 102 ? lower - 87 : -1 // 'a'-'f', 'A'-'F'
+}
+/** The byte `%XX` at `i` stands for, or a negative number when no `%XX` is there. */
+const byteAt = (s: string, i: number) => s.charCodeAt(i) === 37 ? hexAt(s, i + 1) << 4 | hexAt(s, i + 2) : -1
+
+// The smallest code point a sequence of 1, 2, 3 and 4 bytes may encode (a lower one is overlong).
+const UTF8_MIN = [0, 0x80, 0x800, 0x10000]
+
+/**
+ * The `%XX` run s[from, to) as the text its bytes are in UTF-8, or null when they are
+ * not well-formed UTF-8: a wrong or missing byte, an overlong form, a surrogate, a
+ * code point past U+10FFFF. What decodeURIComponent takes and gives, with no throw.
+ */
+function utf8Run(s: string, from: number, to: number): string | null {
+  let out = ''
+  for (let i = from; i < to;) {
+    const lead = byteAt(s, i)
+    i += 3
+    if (lead < 0x80) { out += String.fromCharCode(lead); continue }
+    const more = lead < 0xc2 ? 0 : lead < 0xe0 ? 1 : lead < 0xf0 ? 2 : lead < 0xf5 ? 3 : 0
+    if (more === 0 || i + 3 * more > to) return null
+    let code = lead & (0x3f >> more)
+    for (const end = i + 3 * more; i < end; i += 3) {
+      const next = byteAt(s, i)
+      if ((next & 0xc0) !== 0x80) return null
+      code = code << 6 | (next & 0x3f)
+    }
+    if (code < UTF8_MIN[more] || (code >= 0xd800 && code <= 0xdfff) || code > 0x10ffff) return null
+    out += String.fromCodePoint(code)
+  }
+  return out
+}
+
+/**
+ * The `%XX` run s[from, to), which is not UTF-8 (e.g. '%ff%40'), with its ASCII bytes
+ * decoded and the others left as they are; null when it has no ASCII byte.
+ */
+function asciiRun(s: string, from: number, to: number): string | null {
+  let out = '', last = from
+  for (let i = from; i < to; i += 3) {
+    const byte = byteAt(s, i)
+    if (byte >= 0x80) continue
+    out += s.slice(last, i) + String.fromCharCode(byte)
+    last = i + 3
+  }
+  return last === from ? null : out + s.slice(last, to)
+}
+
+/**
+ * `s` with every `%XX` run decoded: as UTF-8 when the whole run is that, else its
+ * ASCII bytes only. One pass and no throw, so megabytes of `%XX` text that does not
+ * decode cost no more than any other text; a string with nothing to decode comes
+ * back as it is.
+ */
+export function decodeRuns(s: string): string {
+  let out = '', last = 0
+  for (let i = s.indexOf('%'); i >= 0; i = s.indexOf('%', i)) {
+    let end = i
+    while (byteAt(s, end) >= 0) end += 3
+    if (end === i) { i++; continue }
+    const decoded = utf8Run(s, i, end) ?? asciiRun(s, i, end)
+    if (decoded !== null) {
+      out += s.slice(last, i) + decoded
+      last = end
+    }
+    i = end
+  }
+  return last === 0 ? s : out + s.slice(last)
 }
 
 export function scrubError(err: unknown, req?: Request): unknown {
