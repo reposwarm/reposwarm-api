@@ -37,10 +37,11 @@ function withLabel(repo: Repository, body: Record<string, any>): Record<string, 
 const NAME_USERINFO = 'the repo name holds a user or password (user:pw@ in a URL); put it in url only'
 // A name the answers cannot show without its credential (see hasRawCredential, hasUncutUserinfo) is refused like any name with userinfo.
 const nameHoldsCredential = (name: string) => hasUserinfo(name) || hasRawCredential(name) || hasUncutUserinfo(name)
-// A url whose credential the answers could not cut out is not stored.
+// A url that is no string, or whose credential the answers could not cut out, is not stored.
 function urlError(url: unknown): string | undefined {
+  if (typeof url !== 'string') return 'url must be a string'
   if (hasRawCredential(url)) return `url ${RAW_CREDENTIAL}`
-  if (typeof url === 'string' && hasUncutUserinfo(url)) return `url ${UNCUT_USERINFO}`
+  if (hasUncutUserinfo(url)) return `url ${UNCUT_USERINFO}`
   return undefined
 }
 
