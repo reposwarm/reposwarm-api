@@ -196,6 +196,10 @@ describe('a url or name whose userinfo sits behind a scheme with no "//" is refu
     'https:/\t/u:SEKRET99@github.com/org/repo',
     'HTTP:/SEKRET99@github.com/org/repo',
     'ftp:u:SEKRET99@github.com/org/repo',
+    // A user that holds an '@' (an email): the scp rule of the cut misreads it.
+    'https:jo@corp.com:SEKRET99@github.com/org/repo',
+    'https:\\\\jo@corp.com:SEKRET99@github.com/org/repo',
+    'ws:git@u:SEKRET99@host.example/org/repo',
   ]
 
   it.each(NO_SLASHES)('POST /repos with url %j: 400 that says how to write it, nothing stored', async (url) => {
@@ -232,6 +236,7 @@ describe('a url or name whose userinfo sits behind a scheme with no "//" is refu
     'https:/github.com/o/r',
     'https:github.com/o/r',
     'https:\\\\github.com/o/r',
+    'https:user@github.com:o/r',
     'git@github.com:o/r.git',
     'ssh://git@github.com/o/r',
   ])('%j is still stored', async (url) => {
