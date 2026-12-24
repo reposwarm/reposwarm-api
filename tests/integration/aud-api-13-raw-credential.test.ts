@@ -101,6 +101,7 @@ const RAW_CREDENTIAL_URLS = [
   '\thttps://tok\\SEKRET99.x?x@github.com/org/repo',
   'https:/\t/tok/SEKRET99?x@github.com/org/repo',
   'https:/\n/tok/SEKRET99@github.com/org/repo',
+  '\r\n https:/\r/tok/SEKRET99@github.com/org/repo',
   // AUD-API-23: no URL, and the cut stops at an '@' inside the password.
   'https://u:pw\\a@SEKRET99.x?x@github.com/org/repo',
   'https://u:pw/a@SEKRET99.x?x//y@github.com/org/repo',
@@ -204,6 +205,10 @@ describe('URLs that were accepted and shown safely before are still accepted and
     ['https://u:p@ssSEKRET99@github.com/org/repo', CLEAN],
     ['ssh://git@github.com/org/repo', 'ssh://github.com/org/repo'],
     ['git@github.com:org/repo.git', 'git@github.com:org/repo.git'],
+    // host:path or host:port with a password, that holds an '@' too: cut up to the last '@' before the host.
+    ['u:SEKRET99@github.com:org/repo', 'u@github.com:org/repo'],
+    ['u:p@SEKRET99@github.com:org/repo.git', 'u@github.com:org/repo.git'],
+    ['user:p@SEKRET99@git.example:8443/org/repo', 'user@git.example:8443/org/repo'],
     ['https://github.com/org/repo?ref=main', 'https://github.com/org/repo?ref=main'],
     ['https://github.com/org/repo#readme', 'https://github.com/org/repo#readme'],
   ])('%s is stored and answered as %s', async (url, shownUrl) => {
@@ -315,6 +320,9 @@ describe('a url or name with a password and no "//" is refused, and never repeat
     // Blanks before it, or a line break inside.
     ' user:SEKRET99@github.com/org/repo',
     'user:PWPWPW\nSEKRET99@github.com/org/repo',
+    // No user (an Azure DevOps token), and an email before host:path.
+    ':SEKRET99@dev.azure.com/org/p/_git/r',
+    'jo@corp.com:SEKRET99@git.example:repo.git',
   ]
 
   it.each(NO_SCHEME)('POST /repos with url %j: 400 that says how to write it, nothing stored', async (url) => {
@@ -354,6 +362,7 @@ describe('a url or name with a password and no "//" is refused, and never repeat
     'https://github.com/org/repo@v1/x',
     'https://github.com:8443/@org/repo',
     'codecommit::us-east-1://prof@repo',
+    'gitsrv:repo@v1',
   ])('%j holds no password: still stored', async (url) => {
     expect((await post({ name: 'r', url })).status).toBe(201)
     expect(table[0].url).toBe(url)
