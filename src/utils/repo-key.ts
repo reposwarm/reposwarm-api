@@ -309,7 +309,7 @@ export function hasUserinfo(text: string): boolean {
  * (the scp rule of the cut misread https:jo@corp.com:pw@host/o/r), or the
  * text after the cut has the shape user:password@host/path with no '//',
  * in which the parser reads no user (NO_SLASHES_PASSWORD).
- * Such text is refused where it comes in (/repos).
+ * Such text is refused where it comes in (/repos, the name of a start).
  */
 export function hasUncutUserinfo(text: string): boolean {
   const shown = withoutUserinfo(text)
@@ -429,11 +429,13 @@ function readHost(text: string): string {
 export const RAW_CREDENTIAL = "holds a raw '/', '\\', '?' or '#' in its user or password part (the text before the last '@'); percent-encode them there (%2F, %5C, %3F, %23). An '@' that belongs to the path, query or fragment is written %40"
 
 /**
- * `text` that hasRawCredential or hasScpPassword refused, for the answer
- * that refuses it: everything from the first '//' to the last '@' goes (the
- * secret can be anywhere in there), then what withoutUserinfo takes out.
+ * How the answer that refuses a name for its credential calls it: the text
+ * behind the last '@'. The secret can be anywhere before that.
  */
-export function withoutRawCredential(text: string): string {
+export const behindCredential = (text: string) => text.slice(text.lastIndexOf('@') + 1)
+
+/** `text` with everything from its first '//' to its last '@' cut, then what withoutUserinfo takes out (sign 3 of hasRawCredential). */
+function withoutRawCredential(text: string): string {
   const from = text.indexOf('//'), at = text.lastIndexOf('@')
   return withoutUserinfo(from >= 0 && at > from ? text.slice(0, from + 2) + text.slice(at + 1) : text)
 }

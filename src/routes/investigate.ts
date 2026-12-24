@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasScpPassword, withoutRawCredential, RAW_CREDENTIAL } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasUncutUserinfo, hasScpPassword, behindCredential, RAW_CREDENTIAL, UNCUT_USERINFO } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -470,12 +470,10 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // A name with a credential nothing downstream can cut out (it would go into
   // the workflow id, the worker's repo_name and the 409 text): refused, and
   // the answer names the repo without it.
-  if (hasRawCredential(repo) || hasScpPassword(repo)) {
-    return {
-      repo: shown(withoutRawCredential(repo)), status: 'rejected',
-      error: hasScpPassword(repo) ? 'repo_name holds a password (user:password@host:path); name the repo without it' : `repo_name ${RAW_CREDENTIAL}`,
-    }
-  }
+  const credential = hasScpPassword(repo) ? 'holds a password (user:password@host:path); name the repo without it'
+    : hasRawCredential(repo) ? RAW_CREDENTIAL
+      : hasUncutUserinfo(repo) ? UNCUT_USERINFO : undefined
+  if (credential) return { repo: shown(behindCredential(repo)), status: 'rejected', error: `repo_name ${credential}` }
   let url = repoUrl
   // Where the URL came from, as error texts name it: the field the caller sent, or the row.
   let urlFrom = 'repo_url'
