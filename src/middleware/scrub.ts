@@ -406,10 +406,22 @@ function hideInRepoUrl(url: string, ctx: AnswerCtx): string {
   const scheme = /^\s*[a-z][a-z0-9+.-]*:(?=[/\\])/i.exec(url)?.[0] ?? ''
   const bare = hasRawCredential(url) ? `${scheme}//${behindCredential(url)}` : withoutUserinfo(url)
   if (bare === url || bare === url.replace('//git@', '//')) return url
-  ctx.changed = true
-  return bare.replace('//', `//${REDACTED}@`)
+  const shown = bare.replace('//', `//${REDACTED}@`)
+  if (shown !== url) ctx.changed = true
+  return shown
 }
 const hideIfOneUrl = <T>(v: T, ctx: AnswerCtx): T | string => typeof v === 'string' && ONE_URL.test(v.trim()) ? hideInRepoUrl(v, ctx) : v
+
+// A number JavaScript would write in another way (9007199254740993, 1.0) is kept as the text it was.
+// Node has both parts since 21; the types of TypeScript 5.9 have neither.
+type RawNumber = { rawJSON: string }
+const { rawJSON, isRawJSON } = JSON as unknown as { rawJSON: (text: string) => RawNumber; isRawJSON: (v: unknown) => v is RawNumber }
+const keepDigits = (_key: string, v: unknown, context?: { source: string }) =>
+  typeof v === 'number' && context && String(v) !== context.source ? rawJSON(context.source) : v
+function parseJson(text: string): unknown {
+  // Nesting of thousands of levels is too deep for the callback; answerValue cuts it anyway.
+  try { return JSON.parse(text, keepDigits) } catch { return JSON.parse(text) }
+}
 
 interface AnswerCtx {
   clean: (s: string) => string
@@ -460,8 +472,8 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
 
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (typeof value === 'string') return answerString(value, ctx, depth)
-  if (typeof value === 'number') {
-    const digits = String(value)
+  if (typeof value === 'number' || isRawJSON(value)) {
+    const digits = String(typeof value === 'number' ? value : Number(value.rawJSON))
     // Through answerString, so numbers share its memo and its budget.
     if (answerString(digits, ctx, depth) === digits) return value
     ctx.changed = true
@@ -483,7 +495,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
       const id = hideUserinfo(v)
       out.push([name, id])
       if (id !== v) ctx.changed = true
-    } else if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
+    } else if (secretName(key) && v !== REDACTED && v !== null && typeof v !== 'boolean' && v !== '') {
       out.push([name, REDACTED])
       ctx.changed = true
     } else if (URL_KEYS.has(key) && typeof v === 'string') {
@@ -546,16 +558,11 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number, textRule = true):
   const utf8 = isUtf8(bytes)
   const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
-  if (plain === s && !inner.changed) {
-    // Its bytes at another offset (a string with a char in front) hide nothing either.
-    if (!offsetHit(s, ctx, depth)) return s
-    ctx.changed = true
-    return REDACTED
-  }
+  // A secret in the base64 text itself, or in its bytes at another offset (a string with a
+  // char in front): what is left of it may still decode, so it is hidden whole.
+  if (plain !== s || offsetHit(s, ctx, depth)) { ctx.changed = true; return REDACTED }
+  if (!inner.changed) return s
   ctx.changed = true
-  // A secret in the base64 text itself: what is left of it may still decode (at
-  // another offset), so it is hidden whole.
-  if (plain !== s) return REDACTED
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
   if (/[-_]/.test(s)) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
   // Unpadded only when the input shows it is: a length no padded base64 has, or URL-safe.
@@ -613,15 +620,17 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
   const body = text.replace(/^\uFEFF/, '')
   if (/^\s*[[{"]/.test(body)) {
     let parsed: unknown, ok = true
-    try { parsed = JSON.parse(body) } catch { ok = false }
+    try { parsed = parseJson(body) } catch { ok = false }
     if (ok) {
       const inner: AnswerCtx = { ...ctx, changed: false }
       const out = hideIfOneUrl(answerValue(parsed, inner, depth), inner)
-      if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
-      // What parsing loses (a number past 2^53, a duplicate key) is checked on the text itself.
-      const raw: AnswerCtx = { ...ctx, changed: false }
-      plainText(body, raw, depth)
-      if (!raw.changed) return text
+      const shown = inner.changed ? JSON.stringify(out) : body
+      // What the values do not show (a number past 2^53, a duplicate key, a name and its
+      // secret with a line break between them) is checked on the text itself.
+      const masked = plainText(shown, inner, depth)
+      if (!inner.changed) return text
+      ctx.changed = true
+      return masked
     }
   }
   return hideIfOneUrl(answerString(text, ctx, depth), ctx)
