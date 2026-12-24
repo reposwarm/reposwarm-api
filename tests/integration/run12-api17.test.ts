@@ -35,6 +35,7 @@ const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
 
 const PW = 'FakePw-api17-0123456789'
+const LIMIT = 8 * 1024 * 1024 // characters one answer checks (MAX_ANSWER_CHARS)
 const GHP = 'ghp_FAKEapi17tokenABCDEFGHIJ'
 const URL_PW = `https://u:${PW}@git.invalid/org/r.git`
 const b64 = (v: unknown) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64')
@@ -279,6 +280,172 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
 })
 
 // Found by a blind helper probe of the first version: base64 a reader can still decode.
+// AUD-API-27: a password with a raw '/', space or tab. The text rule stops at
+// those signs (else it would eat normal text), so the places that hold a repo
+// URL are cleaned as one URL.
+describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => {
+  const RAW = [`https://u:pw/${PW}@github.com/o/r`, `https://u:p ${PW}@github.com/o/r`, `https://u:p\t${PW}@github.com/o/r`, ` https://u:pw/${PW}@github.com/o/r`]
+  const SHOWN = 'https://[redacted]@github.com/o/r'
+  const forms: [string, (v: unknown) => unknown, (p: any) => any][] = [
+    ['base64', v => payload(JSON.stringify(v)), p => JSON.parse(decoded(p.data))],
+    ['shorthand', v => v, p => p],
+  ]
+
+  for (const [form, write, read] of forms) {
+    it.each(['repo_url', 'repoUrl', 'repository_url', 'repository', 'url'])(`${form}: the field %s`, async key => {
+      for (const url of RAW) {
+        const input = { repo_name: 'x', nested: [{ [key]: url }], [key]: url }
+        const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [write(input)] } }))
+        const out = read(data.events[0].details.input.payloads[0])
+        expect(leaks(data)).toEqual([])
+        expect(out[key].trim()).toBe(SHOWN)
+        expect(out.nested[0][key].trim()).toBe(SHOWN)
+        expect(out.repo_name).toBe('x')
+      }
+    })
+
+    it(`${form}: the clone step's arguments, where the URL is a payload by itself`, async () => {
+      for (const url of RAW) {
+        const data = await getHistory(ev('15', 'E', 'activityTaskScheduledEventAttributes', { input: { payloads: [write(url), write('x')] } }))
+        const [first, second] = data.events[0].details.input.payloads
+        expect(leaks(data)).toEqual([])
+        expect(read(first).trim()).toBe(SHOWN)
+        expect(read(second)).toBe('x')
+      }
+    })
+
+    it.each([
+      // main hid the token; the cut must not show the part behind its '@'
+      [`https://u:pw/x@github.com/o/r?access_token=AB12@${PW}`, 'https://[redacted]@github.com/o/r?access_token=[redacted]'],
+      [`https://github.com:o/r?access_token=AB12@${PW}`, 'https://github.com:o/r?access_token=[redacted]'],
+      // the URL parser reads the start of these as the host
+      [`https://u:12/${PW}@github.com/o/r`, SHOWN],
+      [`https://u:/${PW}@github.com/o/r`, SHOWN],
+      [`https://ghtok/${PW}@github.com/o/r`, SHOWN],
+      [`https://tok?${PW}/x@github.com/o/r`, SHOWN],
+      [`https:\\\\ghtok\\${PW}@github.com/o/r//x`, 'https://[redacted]@github.com/o/r//x'],
+    ])(`${form}: %s`, async (url, shown) => {
+      const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [write({ repo_url: url }), write(url)] } }))
+      const [field, alone] = data.events[0].details.input.payloads
+      expect(leaks(data)).toEqual([])
+      expect([read(field).repo_url, read(alone)]).toEqual([shown, shown])
+    })
+
+    it.each([
+      'https://github.com/o/r', 'https://github.com/o/r@v1', 'https://git.example/~jo@corp.com/r', 'https://git.example:8443/o/r?by=jo@corp.com',
+      'ssh://git@github.com/o/r', 'git@github.com:o/r.git', 'owner/repo', '',
+    ])(`${form}: %s stays as it is`, async url => {
+      const payloads = [write({ repo_url: url, repository: url }), write(url)]
+      const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads } }))
+      expect(data.events[0].details.input.payloads).toEqual(payloads)
+    })
+  }
+
+  // Cutting the URL changes the payload. What is hidden without that cut must stay hidden.
+  describe('a payload with such a URL and another secret', () => {
+    const shown = (json: string) => {
+      const out = (scrubAnswer({ metadata: JSON_META, data: b64(json) }) as any).data
+      return out === '[redacted]' ? out : decoded(out)
+    }
+
+    it.each([
+      ['the same URL in a message, with an escaped tab', { repo_url: RAW[2], message: `clone ${RAW[2]} failed` }],
+      ['the same in a list', [RAW[2], `clone ${RAW[2]} failed`]],
+      ['a secret on the line after its name', { repo_url: RAW[1], arch_file_content: `## Config\nDB_PASSWORD=\n${PW}\nend` }],
+      ['the name of the secret is in the part that is cut', { repo_url: `https://u:p/x?token=\nAB12@${PW}/o/r` }],
+      ['a harmless URL that is cut too', { repo_url: 'http://gitserver/o/r@v1', message: `token=\n${PW}` }],
+    ])('%s', (_name, input) => {
+      expect(leaks({ out: shown(JSON.stringify(input)) })).toEqual([])
+    })
+
+    it.each([',', ':', ']', '}'])('a password with a quote and a %s, next to a payload with such a URL', sign => {
+      const message = `clone https://u:p\tq"${sign}${PW}@github.com/o/r failed, x={"a":1}`
+      const out = shown(JSON.stringify({ inner: b64({ repo_url: RAW[1] }), message }))
+      expect(leaks({ out })).toEqual([])
+      expect(JSON.parse(out).message).toBe('clone https://[redacted]@github.com/o/r failed, x={"a":1}')
+    })
+
+    it('a secret that is a number past 2^53', () => {
+      expect(shown(`{"repo_url":"${RAW[1]}","n":98765432109876543210}`)).not.toContain('987654321098')
+    })
+
+    it('numbers keep their digits', () => {
+      expect(shown(`{"repo_url":"${RAW[1]}","n":9007199254740993}`)).toBe(`{"repo_url":"${SHOWN}","n":9007199254740993}`)
+    })
+  })
+
+  it('normal text with a URL and a later @ stays as it is', async () => {
+    const texts = ['clone of https://github.com: failed, ask jo@corp.com', 'https://a.b/c\n// by jo@corp.com', 'see https://h.invalid/x and mail a@b.c']
+    const payloads = texts.flatMap(t => [payload(t), payload({ message: t }), t])
+    const data = await getHistory(ev('1', 'E', 'activityTaskCompletedEventAttributes', { result: { payloads }, failure: { message: texts[0] } }))
+    expect(data.events[0].details).toEqual({ result: { payloads }, failure: { message: texts[0] } })
+  })
+
+  it('a payload that is the plain text of the URL, not JSON', async () => {
+    for (const url of RAW) {
+      const data = await getHistory(ev('1', 'E', 'activityTaskScheduledEventAttributes', { input: { payloads: [payload(url)] } }))
+      expect(leaks(data)).toEqual([])
+      expect(decoded(data.events[0].details.input.payloads[0].data).trim()).toBe(SHOWN)
+    }
+  })
+
+  it('the run itself (GET /workflows/:id) hides it too', async () => {
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ workflowExecutionInfo: { status: 'Running' }, input: { payloads: [payload({ repo_url: RAW[0] })] } }) })
+    const res = await request.get('/v1/workflows/w1').set(AUTH)
+    expect(res.status).toBe(200)
+    expect(leaks(res.body)).toEqual([])
+  })
+})
+
+// AUD-API-29: a payload's JSON is cleaned value by value, then its text is checked for what
+// only shows there (a secret behind an escape, a number past 2^53). That check, and the one
+// of the other base64 offsets, was skipped once a value had changed.
+describe('AUD-API-29: a password in one value does not turn off the checks of the whole payload', () => {
+  const plainPw = 'https://u:pw@github.com/o/r'
+  const shown = (json: string) => decoded((scrubAnswer({ metadata: JSON_META, data: b64(json) }) as any).data)
+
+  it('a secret on the line after its name', () => {
+    const out = shown(JSON.stringify({ repo_url: plainPw, arch_file_content: 'DB_PASSWORD=\nHunter2x9Q7\nend' }))
+    expect(out).toContain('"https://[redacted]@github.com/o/r"')
+    expect(out).toContain('DB_PASSWORD=')
+    expect(out).not.toContain('Hunter2x9Q7')
+  })
+
+  it('a secret that is a number past 2^53', () => {
+    const out = shown(`{"repo_url":"${plainPw}","n":98765432109876543210}`)
+    expect(out).toContain('"https://[redacted]@github.com/o/r"')
+    expect(out).not.toContain('987654321098')
+  })
+
+  it('other numbers keep their digits', () => {
+    expect(shown(`{"repo_url":"${plainPw}","n":[9007199254740993,1.0,1e400,-0,7]}`)).toBe('{"repo_url":"https://[redacted]@github.com/o/r","n":[9007199254740993,1.0,1e400,-0,7]}')
+  })
+
+  it('base64 of a secret with two chars in front, in base64 that changed at offset 0 too', () => {
+    // At offset 0 the text holds a URL password; from the third char on the end reads as another URL.
+    const hidden = b64(`xx https://u:${PW}@h.invalid/r`)
+    const both = `${b64('//u:pw@h ')}AA${hidden}`
+    expect(leaks(scrubAnswer({ data: both }))).toEqual([])
+  })
+
+  it('what is hidden already is not hidden again: a payload in a payload stays readable', () => {
+    const inner = b64({ token: 'abcd1234', repo_url: plainPw, note: 'kept' })
+    const out = JSON.parse(shown(JSON.stringify({ inner, n: 1 })))
+    expect(out.n).toBe(1)
+    expect(JSON.parse(decoded(out.inner))).toEqual({ token: '[redacted]', repo_url: 'https://[redacted]@github.com/o/r', note: 'kept' })
+  })
+
+  it('a URL in one field and an @ in a later one are not read as one password', () => {
+    const value = { api_key: 'abcd1234', homepage: 'https://h.invalid', dependencies: { '@types/node': '^24' }, tags: ['https://h.invalid'], by: 'jo@corp.com' }
+    expect(shown(JSON.stringify(value, null, 2))).toBe(JSON.stringify({ ...value, api_key: '[redacted]' }))
+  })
+
+  it('nesting too deep to read back number by number is cut as before', () => {
+    const deep = `${'['.repeat(50_000)}"${GHP}"${']'.repeat(50_000)}`
+    expect(shown(deep)).toMatch(/^\[+"\[truncated\]"\]+$/)
+  })
+})
+
 describe('R12-1: base64 and text a reader can still decode', () => {
   // Not URL_PW: API17_B64_SECRET is base64 of it, so the env rule alone would hide it.
   const PW2 = 'FakePw2-api17-9876543210'
@@ -362,6 +529,74 @@ describe('R12-1: the other workflow answers use the same rule', () => {
   })
 })
 
+// Review of 2026-12-24: past the limit an event's id, time and name were '[truncated]' too, and the
+// run page of the UI failed on the time. Only payload text may be given up.
+describe('scrubAnswer(): a long history keeps what a run page is drawn from', () => {
+  const TIME = '2026-12-24T10:00:00.123456789Z'
+  const event = (id: number, data: unknown, name = 'save_to_arch_hub') => ({
+    eventId: String(id), eventTime: TIME, eventType: 'EVENT_TYPE_ACTIVITY_TASK_SCHEDULED',
+    details: { activityType: { name }, scheduledEventId: String(id - 1), input: { payloads: [payload(data)] } },
+  })
+  const STEP = { context_dict: { repo_name: 'is-odd', step_name: 'APIs' } }
+  const wiki = (chars: number) => ({ arch_file_content: 'The service reads its config. '.repeat(chars / 30), cleanup: { cleaned_paths: ['/tmp/r'] } })
+  const wikis = (n: number, chars: number) => Array.from({ length: n }, (_, i) => event(i + 1, wiki(chars)))
+  const withoutPayload = (e: any) => ({ ...e, details: { ...e.details, input: undefined } })
+
+  it('ids, times, types, names and small payloads stay; only big payloads are cut, and marked', () => {
+    const events = [...wikis(40, 600_000), event(41, STEP, 'analyze_with_claude_context')]
+    const out = scrubAnswer({ events }).events
+    expect(out.map(withoutPayload)).toEqual(events.map(withoutPayload))
+    expect(out[40]).toEqual(events[40])
+    expect(out[39].details.input.payloads[0].data).toBe('[truncated]')
+  }, 20_000)
+
+  it('a history of 60,000 events keeps the id of the last one', () => {
+    const events = Array.from({ length: 60_000 }, (_, i) => ({ eventId: String(i), eventTime: `2026-12-24T10:00:00.${i}Z`, eventType: 'E' }))
+    expect(scrubAnswer({ events }).events.at(-1)).toEqual(events.at(-1))
+  }, 20_000)
+
+  it('a name is whole also when the limit is reached right in front of it', () => {
+    // Sizes around the limit, so that the name is checked with nearly nothing left.
+    const name = 'write_analysis_result_activity'
+    for (let left = 0; left < 200; left += 5) {
+      const out = scrubAnswer({ events: [{ details: { note: '. '.repeat((LIMIT - left) / 2) } }, { eventType: name }] })
+      expect(out.events[1]).toEqual({ eventType: name })
+    }
+  }, 60_000)
+
+  it('a secret in a name or a small payload past the limit is still hidden', () => {
+    const late = { ...event(41, START, GHP), note: URL_PW, token: 'opensesame', [GHP]: 1 }
+    const out = scrubAnswer({ events: [...wikis(40, 600_000), late] })
+    expect(out.events[40].details.activityType.name).toBe('[redacted]')
+    expect(leaks(out)).toEqual([])
+    expect(JSON.stringify(out)).not.toContain('opensesame')
+  }, 20_000)
+
+  it('60 results of 50,000 characters with a hidden value stay readable, as before both checks ran', () => {
+    const out = scrubAnswer({ events: wikis(60, 50_000) }).events
+    const texts = out.map(e => JSON.parse(decoded(e.details.input.payloads[0].data)).arch_file_content)
+    expect(texts.filter(t => t !== wiki(50_000).arch_file_content)).toEqual([])
+  }, 20_000)
+
+  it('a payload whose values are small next to its text stays readable, with only the password hidden', () => {
+    const rows = Array.from({ length: 90_000 }, (_, line) => ({ path: 'main', kind: 'function', lang: 'python', line }))
+    const out = scrubAnswer(payload({ repo_url: URL_PW, rows }))
+    expect(JSON.parse(decoded(out.data))).toEqual({ repo_url: 'https://[redacted]@git.invalid/org/r.git', rows })
+  }, 20_000)
+
+  it('a payload of more than 100,000 strings shows its start', () => {
+    const out = JSON.parse(decoded(scrubAnswer(payload(Array.from({ length: 100_100 }, (_, i) => `item ${i} src/components/foo`))).data))
+    expect(out[0]).toBe('item 0 src/components/foo')
+    expect(out.at(-1)).toBe('[truncated]')
+  }, 20_000)
+
+  it('a short failure message past the limit is not taken for a secret', () => {
+    const message = '50%20done in C:\\new\n' + Array.from({ length: 18 }, (_, i) => `src/components/module${i}/handlers/index.ts`).join('\n')
+    const out = scrubAnswer({ events: [...wikis(40, 600_000), { details: { failure: { message } } }] })
+    expect(out.events[40]).toEqual({ details: { failure: { message } } })
+  }, 20_000)
+})
+
 describe('scrubAnswer(): cost stays bounded', () => {
   it('past 8 MiB of strings the rest is [truncated]', () => {
     const big = 'a, '.repeat(1_000_000)
@@ -377,8 +612,9 @@ describe('scrubAnswer(): cost stays bounded', () => {
     expect(out[1]).toBe('[redacted]')
   }, 20_000)
 
-  it('past 100k strings the rest is [truncated], not scrubbed', () => {
-    const out = scrubAnswer(Array.from({ length: 150_000 }, (_, i) => i === 0 ? URL_PW : `w.${i}`))
+  it('past 100k strings the rest of a payload is [truncated], not scrubbed', () => {
+    const words = Array.from({ length: 150_000 }, (_, i) => i === 0 ? URL_PW : `w.${i}`)
+    const out = JSON.parse(decoded(scrubAnswer(payload(words)).data))
     expect(out[0]).toBe('https://[redacted]@git.invalid/org/r.git')
     expect(out[99_000]).toBe("w.99000")
     expect(out[149_999]).toBe('[truncated]')
