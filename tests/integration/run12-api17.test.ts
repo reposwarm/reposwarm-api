@@ -35,6 +35,7 @@ const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
 
 const PW = 'FakePw-api17-0123456789'
+const LIMIT = 8 * 1024 * 1024 // characters one answer checks (MAX_ANSWER_CHARS)
 const GHP = 'ghp_FAKEapi17tokenABCDEFGHIJ'
 const URL_PW = `https://u:${PW}@git.invalid/org/r.git`
 const b64 = (v: unknown) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64')
@@ -526,6 +527,56 @@ describe('R12-1: the other workflow answers use the same rule', () => {
     expect(res.body.data.executions[0].failure.cause.encodedAttributes).toBeDefined()
     expect(leaks(res.body)).toEqual([])
   })
+})
+
+// Review of 2026-12-24: past the limit an event's id, time and name were '[truncated]' too, and the
+// run page of the UI failed on the time. Only payload text may be given up.
+describe('scrubAnswer(): a long history keeps what a run page is drawn from', () => {
+  const TIME = '2026-12-24T10:00:00.123456789Z'
+  const event = (id: number, data: unknown, name = 'save_to_arch_hub') => ({
+    eventId: String(id), eventTime: TIME, eventType: 'EVENT_TYPE_ACTIVITY_TASK_SCHEDULED',
+    details: { activityType: { name }, scheduledEventId: String(id - 1), input: { payloads: [payload(data)] } },
+  })
+  const STEP = { context_dict: { repo_name: 'is-odd', step_name: 'APIs' } }
+  const wiki = (chars: number) => ({ arch_file_content: 'The service reads its config. '.repeat(chars / 30), cleanup: { cleaned_paths: ['/tmp/r'] } })
+  const wikis = (n: number, chars: number) => Array.from({ length: n }, (_, i) => event(i + 1, wiki(chars)))
+  const withoutPayload = (e: any) => ({ ...e, details: { ...e.details, input: undefined } })
+
+  it('ids, times, types, names and small payloads stay; only big payloads are cut, and marked', () => {
+    const events = [...wikis(40, 600_000), event(41, STEP, 'analyze_with_claude_context')]
+    const out = scrubAnswer({ events }).events
+    expect(out.map(withoutPayload)).toEqual(events.map(withoutPayload))
+    expect(out[40]).toEqual(events[40])
+    expect(decoded(out[39].details.input.payloads[0].data)).toContain('[truncated]')
+  }, 20_000)
+
+  it('a history of 60,000 events keeps the id of the last one', () => {
+    const events = Array.from({ length: 60_000 }, (_, i) => ({ eventId: String(i), eventTime: `2026-12-24T10:00:00.${i}Z`, eventType: 'E' }))
+    expect(scrubAnswer({ events }).events.at(-1)).toEqual(events.at(-1))
+  }, 20_000)
+
+  it('a name is whole also when the limit is reached right in front of it', () => {
+    // Sizes around the limit, so that the name is checked with nearly nothing left.
+    const name = 'write_analysis_result_activity'
+    for (let left = 0; left < 200; left += 5) {
+      const out = scrubAnswer({ events: [{ details: { note: '. '.repeat((LIMIT - left) / 2) } }, { eventType: name }] })
+      expect(out.events[1]).toEqual({ eventType: name })
+    }
+  }, 60_000)
+
+  it('a secret in a name or a small payload past the limit is still hidden', () => {
+    const late = { ...event(41, START, GHP), note: URL_PW, token: 'opensesame', [GHP]: 1 }
+    const out = scrubAnswer({ events: [...wikis(40, 600_000), late] })
+    expect(out.events[40].details.activityType.name).toBe('[redacted]')
+    expect(leaks(out)).toEqual([])
+    expect(JSON.stringify(out)).not.toContain('opensesame')
+  }, 20_000)
+
+  it('60 results of 50,000 characters with a hidden value stay readable, as before both checks ran', () => {
+    const out = scrubAnswer({ events: wikis(60, 50_000) }).events
+    const texts = out.map(e => JSON.parse(decoded(e.details.input.payloads[0].data)).arch_file_content)
+    expect(texts.filter(t => t !== wiki(50_000).arch_file_content)).toEqual([])
+  }, 20_000)
 })
 
 describe('scrubAnswer(): cost stays bounded', () => {
