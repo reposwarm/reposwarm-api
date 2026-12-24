@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasScpPassword, withoutRawCredential, RAW_CREDENTIAL } from '../utils/repo-key.js'
+import { repoKey, docKey, trimmedUrl, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasScpPassword, withoutRawCredential, RAW_CREDENTIAL } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -489,6 +489,8 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
       if (found) { url = found.url; urlFrom = `the URL registered for '${shown(repo)}'` }
     }
   }
+  // A pasted repo_url, or a row stored before /repos did this.
+  url = trimmedUrl(url)
   // The worker refuses an empty or non-http(s) URL.
   if (!url) return { repo: shown(repo), status: 'rejected', error: `repo_url is required: no repo named '${shown(repo)}' is registered` }
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) {
