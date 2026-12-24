@@ -141,7 +141,6 @@ const LABELS: [string, string][] = [
   ['github.com:o/r', 'GitHub'], ['GitHub.com:o/r.git', 'GitHub'], ['gitlab.com:g/r', 'GitLab'], ['bitbucket.org:w/r', 'Bitbucket'],
   ['ssh.dev.azure.com:v3/o/p/r', 'AzureDevOps'], ['git-codecommit.us-east-1.amazonaws.com:v1/repos/r', 'CodeCommit'], ['gitsrv.local:c-late.git', 'Git'],
   ['github.com:', 'Git'], ['[::1]:o/r', 'Git'],
-  [' https://github.com/o/r', 'Git'], ['\thttps://github.com/o/r', 'Git'],
   // '://' not right after a scheme: no host (git refuses each: "protocol '...' is not supported")
   ['git@github.com:x://y', 'Git'], ['u@github.com:x://y', 'Git'], ['https:github.com/o://r', 'Git'],
   // Any other host is not GitHub.
@@ -174,6 +173,8 @@ describe('R8-4: a row\'s source label says what its host is', () => {
     expect(sourceLabel('https://gitlab.corp/g/r', 42)).toBe('Git')
     expect(sourceLabel('https://github.com/o/r', 'CodeCommit')).toBe('GitHub')
     expect(sourceLabel(undefined, 'GitHub')).toBe('Git')
+    // A blank before the URL: no host. /repos cuts it before it stores the URL (AUD-API-25).
+    expect(sourceLabel(' https://github.com/o/r')).toBe('Git')
   })
 
   it('POST /repos with no source: the answer and the stored row carry the host label', async () => {

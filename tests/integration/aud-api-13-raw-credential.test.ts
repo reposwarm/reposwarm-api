@@ -434,3 +434,75 @@ describe('a url that is not a string is refused (AUD-API-19)', () => {
     expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
   })
 })
+
+// AUD-API-25: a URL pasted with blanks around it was stored as sent. No start
+// works for a URL with a blank before it, and the daily run refuses both.
+describe('blanks around an http(s) url are not stored (AUD-API-25)', () => {
+  const PASTED = [` ${CLEAN}`, `${CLEAN} `, `\t${CLEAN}\r\n`, ' HTTPS://github.com/org/repo']
+
+  it.each(PASTED)('POST, PUT and PATCH /repos with url %j: stored, answered and labelled as the clean URL', async (url) => {
+    const CLEAN = url.trim()
+    const made = await post({ name: 'r', url })
+    expect(made.status).toBe(201)
+    expect(made.body.data).toMatchObject({ url: CLEAN, source: 'GitHub' })
+    expect(table[0]).toMatchObject({ url: CLEAN, source: 'GitHub' })
+    for (const send of [put, patch]) {
+      table.length = 0
+      row('r', 'https://gitlab.com/org/other')
+      const res = await send('r', { url })
+      expect(res.status).toBe(200)
+      expect(res.body.data).toMatchObject({ url: CLEAN, source: 'GitHub' })
+      expect(table[0]).toMatchObject({ url: CLEAN, source: 'GitHub' })
+    }
+  })
+
+  it.each([' git@github.com:org/repo.git', 'git@github.com:org/repo.git ', ' ssh://git@github.com/org/repo'])('%j is no http(s) URL: stored as sent', async (url) => {
+    expect((await post({ name: 'r', url })).status).toBe(201)
+    expect(table[0].url).toBe(url)
+  })
+
+  it('a row stored with blanks before, sent back with its URL unchanged: accepted, and the blanks go', async () => {
+    // A URL the rules refuse today: an update that keeps the URL is not asked them.
+    const old = ' https://tok/SEKRET99@github.com/org/repo'
+    for (const send of [put, patch]) {
+      table.length = 0
+      row('old', old)
+      expect((await send('old', { url: old, enabled: false })).status).toBe(200)
+      expect(table[0].url).toBe(old.trim())
+      expect((await send('old', { enabled: true })).status).toBe(200)
+    }
+  })
+
+  it('a row stored with blanks before is read without them, and keeps its own label when its URL is sent back', async () => {
+    const old = ' https://gitlab.corp/g/r '
+    for (const send of [put, patch]) {
+      table.length = 0
+      table.push({ repository_name: 'old', analysis_timestamp: 0, url: old, source: 'GitLab', enabled: true })
+      expect((await one('old')).body.data).toMatchObject({ url: old.trim(), source: 'GitLab' })
+      expect((await send('old', { url: old, enabled: false })).body.data).toMatchObject({ url: old.trim(), source: 'GitLab' })
+      expect(table[0].source).toBe('GitLab')
+    }
+  })
+
+  // With a blank the URL parser does not drop, such text is no URL and its credential is cut whole; without it, 'tok' reads as the host.
+  const OTHER_BLANKS = ['\u00a0', '\ufeff', '\u00a0 ', ' \u00a0']
+  const CREDENTIALS = ['tok/SEKRET99', 'u:22/SEKRET99', 'a.b/SEKRET99', 'tok?SEKRET99', 'tok#SEKRET99']
+
+  it.each(OTHER_BLANKS.flatMap(blank => CREDENTIALS.map(user => `${blank}https://${user}@github.com/org/repo`)))('%j, with another kind of blank: stored as sent, its password never shown', async (url) => {
+    const shown = url.replace(/\/\/.*@/, '//')
+    row('r', url)
+    expect((await one('r')).body.data.url).toBe(shown)
+    expect((await list()).body.data[0].url).toBe(shown)
+    for (const send of [put, patch]) expect((await send('r', { enabled: false })).body.data.url).toBe(shown)
+    table.length = 0
+    const made = await post({ name: 'r', url })
+    expect(made.status).toBe(201)
+    expect(made.body.data.url).toBe(shown)
+    expect(table[0].url).toBe(url)
+  })
+
+  it.each([`\u00a0${CLEAN}`, `${CLEAN}\u00a0`, ` ${CLEAN}\ufeff`])('%j, with another kind of blank: stored as sent', async (url) => {
+    expect((await post({ name: 'r', url })).status).toBe(201)
+    expect(table[0].url).toBe(url)
+  })
+})

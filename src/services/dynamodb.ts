@@ -3,7 +3,7 @@ import { DynamoDBDocumentClient, ScanCommand, GetCommand, PutCommand, DeleteComm
 import { config } from '../config.js'
 import { Repository, Prompt, PromptVersion, WikiRepoSummary, WikiSection, RepoSwarmConfig } from '../types/index.js'
 import { logger } from '../middleware/logger.js'
-import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo, scpUser } from '../utils/repo-key.js'
+import { docKey, nameKey, keyDocName, looksLikeUrl, sourceLabel, trimmedUrl, uncheckedKeyName, isRawKey, withoutUserinfo, hasUserinfo, scpUser } from '../utils/repo-key.js'
 
 const clientConfig: any = { region: config.region }
 if (config.dynamoEndpoint) {
@@ -96,7 +96,7 @@ export async function deleteRepo(name: string): Promise<void> {
 function mapRepo(item: Record<string, any>): Repository {
   return {
     name: item.repository_name || '',
-    url: item.url || '',
+    url: trimmedUrl(item.url) || '', // rows stored before /repos cut the blanks
     source: item.source || 'GitHub',
     enabled: item.enabled !== false,
     status: item.status || 'active',

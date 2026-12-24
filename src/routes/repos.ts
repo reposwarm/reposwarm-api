@@ -3,7 +3,7 @@ import { sendError, PublicError } from '../middleware/error-handler.js'
 import * as dynamodb from '../services/dynamodb.js'
 import { logger } from '../middleware/logger.js'
 import type { Repository } from '../types/index.js'
-import { nameRuleError, withoutUserinfo, hasUserinfo, hasRawCredential, RAW_CREDENTIAL, hasUncutUserinfo, UNCUT_USERINFO, sourceLabel } from '../utils/repo-key.js'
+import { nameRuleError, withoutUserinfo, hasUserinfo, hasRawCredential, RAW_CREDENTIAL, hasUncutUserinfo, UNCUT_USERINFO, sourceLabel, trimmedUrl } from '../utils/repo-key.js'
 import * as codecommit from '../services/codecommit.js'
 import * as github from '../services/github.js'
 import * as gitlab from '../services/gitlab.js'
@@ -61,6 +61,12 @@ async function withHasDocs<T extends { name: string }>(rows: T[], registered?: R
   }
   return rows.map(r => ({ ...r, hasDocs: withDocs.has(r.name) }))
 }
+
+// POST, PUT and PATCH read, check and store a url as trimmedUrl gives it.
+router.use('/repos', (req, _res, next) => {
+  if (req.body?.url !== undefined) req.body.url = trimmedUrl(req.body.url)
+  next()
+})
 
 router.get('/repos', async (_req, res) => {
   const repos = await dynamodb.listRepos()
