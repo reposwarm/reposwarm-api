@@ -369,14 +369,17 @@ const MAX_ANSWER_DEPTH = 64
 // '[truncated]' and a base64 run not yet checked counts as a secret. This also bounds
 // the decoding of base64 inside base64.
 const MAX_ANSWER_STRINGS = 100_000
-// 20 MB: a payload with a hidden value counts up to 2.3 times what its values alone count (its
-// whole text and the other base64 offsets are checked too).
-const MAX_ANSWER_CHARS = 20 * 1024 * 1024
+const MAX_ANSWER_CHARS = 8 * 1024 * 1024
+// The second check of a payload whose values changed (its whole text and the other base64
+// offsets) has a limit of its own, so it never makes the answer show less. It reads each
+// payload several times, hence 5 times the size; past it, such a payload is '[redacted]'.
+const RECHECK = 5
 // Not cut past those limits: a string of the answer itself (not one out of a decoded payload) of
 // at most SHORT_CHARS. The ids, times, types and names of a run's events are such, and a reader
 // fails without them. Each is still checked, within SHORT_BUDGET of its own.
 const SHORT_CHARS = 1024
-const SHORT_BUDGET = { strings: 500, chars: 8 * SHORT_CHARS }
+// 32 times: text with `%20`, backslashes and paths is read in several forms and at 4 offsets.
+const SHORT_BUDGET = { strings: 500, chars: 32 * SHORT_CHARS }
 // The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
 // it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
 // It is Temporal's own id only where Temporal puts one: in the answer's own object (or
@@ -391,6 +394,8 @@ function scopeUnder(scope: IdScope, key: string): IdScope {
   if ((scope === 'answer' || scope === 'own') && key.endsWith('Execution')) return 'own'
   return 'none'
 }
+/** `ctx` for the second check of a payload that changed: it counts toward its own limit. */
+const secondCheck = (ctx: AnswerCtx): AnswerCtx => ({ ...ctx, left: ctx.recheck })
 /** `ctx` for a value one level down; what it changes is noted on `ctx` by `noteChange`. */
 const scoped = (ctx: AnswerCtx, ids: IdScope): AnswerCtx => ids === ctx.ids ? ctx : { ...ctx, ids, changed: false }
 const noteChange = (ctx: AnswerCtx, inner: AnswerCtx) => { if (inner.changed) ctx.changed = true }
@@ -439,6 +444,8 @@ function parseJson(text: string): unknown {
   try { return JSON.parse(text) } catch { return undefined }
 }
 
+type Budget = { strings: number; chars: number }
+
 interface AnswerCtx {
   clean: (s: string) => string
   secrets: string[]
@@ -448,7 +455,9 @@ interface AnswerCtx {
   ids: IdScope
   /** True for text decoded from base64. */
   decoded: boolean
-  left: { strings: number; chars: number }
+  left: Budget
+  /** What `left` is for the second check of a payload that changed (see RECHECK). */
+  recheck: Budget
   seen: Map<string, { out: string; changed: boolean }>
 }
 
@@ -485,6 +494,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     ids: 'answer',
     decoded: false,
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
+    recheck: { strings: RECHECK * MAX_ANSWER_STRINGS, chars: RECHECK * MAX_ANSWER_CHARS },
     seen: new Map(),
   }
   return hideRepoUrls(answerValue(value, ctx, 0), ctx) as T
@@ -549,10 +559,12 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
   if (known) { if (known.changed) ctx.changed = true; return known.out }
   const isShort = !ctx.decoded && s.length <= SHORT_CHARS
-  const nearLimit = ctx.left.strings < SHORT_BUDGET.strings || ctx.left.chars < SHORT_BUDGET.chars
-  const left = isShort && nearLimit ? { ...SHORT_BUDGET } : ctx.left
+  const nearLimit = [ctx.left, ctx.recheck].some(b => b.strings < SHORT_BUDGET.strings || b.chars < SHORT_BUDGET.chars)
+  const own = isShort && nearLimit
+  const left = own ? { ...SHORT_BUDGET } : ctx.left
+  const recheck = own ? left : ctx.recheck
   if (--left.strings < 0 || (left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
-  const inner: AnswerCtx = { ...ctx, left, changed: false }
+  const inner: AnswerCtx = { ...ctx, left, recheck, changed: false }
   let out: string
   if (s.length >= 4 && s.length % 4 !== 1 && BASE64.test(s)) out = wholeBase64(s, inner, depth)
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
@@ -566,7 +578,7 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
   // Not when the limit was reached: `out` may be hidden for that alone.
-  if (s.length <= 256 && left.chars >= 0 && left.strings >= 0 && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
+  if (s.length <= 256 && [left, recheck].every(b => b.chars >= 0 && b.strings >= 0) && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
   return out
 }
 
@@ -582,7 +594,7 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number, textRule = true):
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
   // A secret in the base64 text itself, or in its bytes at another offset (a string with a
   // char in front): what is left of it may still decode, so it is hidden whole.
-  if (plain !== s || offsetHit(s, ctx, depth)) { ctx.changed = true; return REDACTED }
+  if (plain !== s || offsetHit(s, inner.changed ? secondCheck(ctx) : ctx, depth)) { ctx.changed = true; return REDACTED }
   if (!inner.changed) return s
   ctx.changed = true
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
@@ -650,7 +662,9 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       const shown = inner.changed ? JSON.stringify(out).replace(/(?<!\\)"(?=[,:}\]])/g, '" ') : body
       // What the values do not show (a number past 2^53, a duplicate key, a name and its
       // secret with a line break between them) is checked on the text itself.
-      const masked = plainText(shown, inner, depth)
+      const whole = inner.changed ? secondCheck(inner) : inner
+      const masked = plainText(shown, whole, depth)
+      noteChange(inner, whole)
       // The repo URLs come last: the cut can take the name of a secret that stays behind it.
       const url: AnswerCtx = { ...ctx, changed: false }
       const values = masked === shown ? out : parseJson(masked)
