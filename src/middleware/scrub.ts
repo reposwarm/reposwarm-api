@@ -1,5 +1,6 @@
 import type { Request } from 'express'
 import { isUtf8 } from 'node:buffer'
+import { withoutUserinfo } from '../utils/repo-key.js'
 
 const REDACTED = '[redacted]'
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
@@ -387,6 +388,23 @@ function scopeUnder(scope: IdScope, key: string): IdScope {
 const scoped = (ctx: AnswerCtx, ids: IdScope): AnswerCtx => ids === ctx.ids ? ctx : { ...ctx, ids, changed: false }
 const noteChange = (ctx: AnswerCtx, inner: AnswerCtx) => { if (inner.changed) ctx.changed = true }
 
+// The fields that hold a repo URL in the runs of the API and the worker. They, and a URL that
+// is a payload or list item by itself (the clone step's first argument), are read as one URL,
+// so a password with a raw '/', space or tab is hidden too. USERINFO stops at those signs: in
+// text it would eat normal words up to a later '@'.
+// shortcut: a password whose start reads as a host (https://a.b/SECRET@host/o/r) stays, as in every answer (see hasRawCredential).
+const URL_KEYS = new Set(['repo_url', 'repoUrl', 'repository_url', 'repository', 'url'])
+const ONE_URL = /^[a-z][a-z0-9+.-]*:\/\/.*$/i
+
+/** `url` with its user and password hidden; the user of `//git@` is no secret and stays. */
+function hideInRepoUrl(url: string, ctx: AnswerCtx): string {
+  const bare = withoutUserinfo(url)
+  if (bare === url || bare === url.replace('//git@', '//')) return url
+  ctx.changed = true
+  return bare.replace('//', `//${REDACTED}@`)
+}
+const hideIfOneUrl = <T>(v: T, ctx: AnswerCtx): T | string => typeof v === 'string' && ONE_URL.test(v.trim()) ? hideInRepoUrl(v, ctx) : v
+
 interface AnswerCtx {
   clean: (s: string) => string
   secrets: string[]
@@ -402,6 +420,8 @@ interface AnswerCtx {
  * A copy of `value` (a JSON answer built from Temporal data) where the scrub() rule
  * hides secrets also in forms a reader can decode:
  * - every string and key gets the rule, also its JSON-unescaped form (`\/`, `@`);
+ * - a field that holds a repo URL (URL_KEYS), and a URL that is a payload by itself, is
+ *   hidden up to the last '@' of its user part, also when the password holds a raw '/';
  * - a string that is wholly base64 (a payload's `data`, metadata, memo, header, search
  *   attribute, failure details) is decoded; the decoded text, or each string and key of
  *   it when it is JSON, gets this same treatment; a payload that changed is encoded
@@ -445,7 +465,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
   if (Array.isArray(value)) {
     const inner = scoped(ctx, ctx.ids === 'answer' || ctx.ids === 'events' ? ctx.ids : 'none')
-    const items = value.map(v => answerValue(v, inner, depth + 1))
+    const items = value.map(v => answerValue(hideIfOneUrl(v, inner), inner, depth + 1))
     noteChange(ctx, inner)
     return items
   }
@@ -460,6 +480,8 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
     } else if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
       out.push([name, REDACTED])
       ctx.changed = true
+    } else if (URL_KEYS.has(key) && typeof v === 'string') {
+      out.push([name, answerString(hideInRepoUrl(v, ctx), ctx, depth + 1)])
     } else {
       const inner = scoped(ctx, scopeUnder(ctx.ids, key))
       out.push([name, answerValue(v, inner, depth + 1)])
@@ -588,7 +610,7 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
     try { parsed = JSON.parse(body) } catch { ok = false }
     if (ok) {
       const inner: AnswerCtx = { ...ctx, changed: false }
-      const out = answerValue(parsed, inner, depth)
+      const out = answerValue(hideIfOneUrl(parsed, inner), inner, depth)
       if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
       // What parsing loses (a number past 2^53, a duplicate key) is checked on the text itself.
       const raw: AnswerCtx = { ...ctx, changed: false }
@@ -596,5 +618,5 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       if (!raw.changed) return text
     }
   }
-  return answerString(text, ctx, depth)
+  return answerString(hideIfOneUrl(text, ctx), ctx, depth)
 }

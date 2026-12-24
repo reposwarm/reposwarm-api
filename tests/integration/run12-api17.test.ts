@@ -286,7 +286,7 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
   const RAW = [`https://u:pw/${PW}@github.com/o/r`, `https://u:p ${PW}@github.com/o/r`, `https://u:p\t${PW}@github.com/o/r`, ` https://u:pw/${PW}@github.com/o/r`]
   const SHOWN = 'https://[redacted]@github.com/o/r'
   const forms: [string, (v: unknown) => unknown, (p: any) => any][] = [
-    ['base64', payload, p => JSON.parse(decoded(p.data))],
+    ['base64', v => payload(JSON.stringify(v)), p => JSON.parse(decoded(p.data))],
     ['shorthand', v => v, p => p],
   ]
 
@@ -328,6 +328,14 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
     const payloads = texts.flatMap(t => [payload(t), payload({ message: t }), t])
     const data = await getHistory(ev('1', 'E', 'activityTaskCompletedEventAttributes', { result: { payloads }, failure: { message: texts[0] } }))
     expect(data.events[0].details).toEqual({ result: { payloads }, failure: { message: texts[0] } })
+  })
+
+  it('a payload that is the plain text of the URL, not JSON', async () => {
+    for (const url of RAW) {
+      const data = await getHistory(ev('1', 'E', 'activityTaskScheduledEventAttributes', { input: { payloads: [payload(url)] } }))
+      expect(leaks(data)).toEqual([])
+      expect(decoded(data.events[0].details.input.payloads[0].data).trim()).toBe(SHOWN)
+    }
   })
 
   it('the run itself (GET /workflows/:id) hides it too', async () => {
