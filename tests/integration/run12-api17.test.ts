@@ -357,6 +357,13 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
       expect(leaks({ out: shown(JSON.stringify(input)) })).toEqual([])
     })
 
+    it.each([',', ':', ']', '}'])('a password with a quote and a %s, next to a payload with such a URL', sign => {
+      const message = `clone https://u:p\tq"${sign}${PW}@github.com/o/r failed, x={"a":1}`
+      const out = shown(JSON.stringify({ inner: b64({ repo_url: RAW[1] }), message }))
+      expect(leaks({ out })).toEqual([])
+      expect(JSON.parse(out).message).toBe('clone https://[redacted]@github.com/o/r failed, x={"a":1}')
+    })
+
     it('a secret that is a number past 2^53', () => {
       expect(shown(`{"repo_url":"${RAW[1]}","n":98765432109876543210}`)).not.toContain('987654321098')
     })
