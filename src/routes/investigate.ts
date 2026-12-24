@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasUncutUserinfo, hasScpPassword, behindCredential, withoutUserinfo, RAW_CREDENTIAL, UNCUT_USERINFO } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasUncutUserinfo, hasUserinfo, hasScpPassword, behindCredential, withoutUserinfo, RAW_CREDENTIAL } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -447,24 +447,25 @@ const openSingleRuns = (key: string, guard?: Guard, withPaused = true) => openRu
 const BATCH_KEY = '#batch'
 const openBatchRuns = (guard?: Guard, withPaused = true) => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY, guard, withPaused)
 
-// Why a repo_name is refused for a credential nothing downstream can cut out, or undefined.
+// Why a repo_name is refused for its credential, or undefined. A URL name the
+// API reads as a repo (nameKey) goes on as its key, with no userinfo; any
+// other name goes on as typed, into the workflow id and the worker's repo_name.
 const nameCredential = (name: string) =>
   hasScpPassword(name) ? 'holds a password (user:password@host:path); name the repo without it'
     : hasRawCredential(name) ? RAW_CREDENTIAL
-      : hasUncutUserinfo(name) ? UNCUT_USERINFO : undefined
+      : hasUncutUserinfo(name) || (nameKey(name) === undefined && hasUserinfo(name)) ? 'holds a user or password (user:password@); put it in repo_url only'
+        : undefined
 
-// Caller text goes into answers only without its credential, cut short and
-// scrubbed. The credential goes first: the cut could take its '@', and
+// Text goes into answers only cut short and scrubbed: it can carry a token.
+const shownText = (s: string) => scrub(s.length > 200 ? s.slice(0, 200) + '...' : s)
+// A repo as the caller named it: without its credential too. The credential goes first: the cut could take its '@', and
 // scrub() does not see one that holds a raw '/'.
-const shown = (s: string) => {
-  const plain = nameCredential(s) ? behindCredential(s) : withoutUserinfo(s)
-  return scrub(plain.length > 200 ? plain.slice(0, 200) + '...' : plain)
-}
+const shown = (repo: string) => shownText(nameCredential(repo) ? behindCredential(repo) : withoutUserinfo(repo))
 
 function runningAnswer(repo: string, run: { workflowId: string; runId?: string }): RunResult {
   return {
     repo: shown(repo), status: 'already_running', workflowId: run.workflowId, ...(run.runId ? { runId: run.runId } : {}),
-    error: `an investigation of '${shown(repo)}' is already running (${shown(run.workflowId)})`,
+    error: `an investigation of '${shown(repo)}' is already running (${shownText(run.workflowId)})`,
   }
 }
 
@@ -477,9 +478,8 @@ const idSafe = (s: string) => s.replace(/[/\\%?#\u0000-\u001f\u007f]/g, '_')
 /** Start one InvestigateSingleRepoWorkflow. Never throws for bad input or a duplicate. */
 async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptions): Promise<RunResult> {
   const repo = repoName.trim()
-  // A name with a credential nothing downstream can cut out (it would go into
-  // the workflow id, the worker's repo_name and the 409 text): refused, and
-  // the answer names the repo without it.
+  // A name with a credential that would go into the workflow id, the worker's
+  // repo_name and the 409 text: refused, and the answer names the repo without it.
   const credential = nameCredential(repo)
   if (credential) return { repo: shown(repo), status: 'rejected', error: `repo_name ${credential}` }
   let url = repoUrl
@@ -528,7 +528,7 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
     // A repo registered under that very name (another URL) owns those docs.
     const owner = await tableGetRepo(docName)
     if (owner && (!owner.url || docKey(owner.url) !== docKey(url))) {
-      return { repo: shown(repo), status: 'rejected', error: `a different repository is registered as '${shown(docName)}'; start this URL by a registered name` }
+      return { repo: shown(repo), status: 'rejected', error: `a different repository is registered as '${shownText(docName)}'; start this URL by a registered name` }
     }
   }
 
