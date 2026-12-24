@@ -286,7 +286,7 @@ export function withoutUserinfo(text: string): string {
   let out = text.replace(/\/\/[^/?#]*@/g, '//')
   const from = out.indexOf('//'), at = out.lastIndexOf('@')
   if (from >= 0 && at > from && !parses(out)) out = out.slice(0, from + 2) + out.slice(at + 1)
-  return out.replace(/^([^@/\s:]+):[^/\s]*@(?=[^@:/\s]+:)/, '$1@')
+  return out.replace(/^([^@/\s:]+):[^/\s]*@(?=[^@:/\s]*:)/, '$1@')
 }
 
 function parses(url: string): boolean {
