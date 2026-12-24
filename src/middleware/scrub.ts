@@ -370,6 +370,11 @@ const MAX_ANSWER_DEPTH = 64
 // the decoding of base64 inside base64.
 const MAX_ANSWER_STRINGS = 100_000
 const MAX_ANSWER_CHARS = 8 * 1024 * 1024
+// Not cut past those limits: a string of the answer itself (not one out of a decoded payload) of
+// at most SHORT_CHARS. The ids, times, types and names of a run's events are such, and a reader
+// fails without them. Each is still checked, within SHORT_BUDGET of its own.
+const SHORT_CHARS = 1024
+const SHORT_BUDGET = { strings: 500, chars: 8 * SHORT_CHARS }
 // The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
 // it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
 // It is Temporal's own id only where Temporal puts one: in the answer's own object (or
@@ -439,6 +444,8 @@ interface AnswerCtx {
   changed: boolean
   /** Where a `workflowId` key is Temporal's own id (see ID_KEY). */
   ids: IdScope
+  /** True for text decoded from base64. */
+  decoded: boolean
   left: { strings: number; chars: number }
   seen: Map<string, { out: string; changed: boolean }>
 }
@@ -462,7 +469,8 @@ interface AnswerCtx {
  *   `"token": "x"` in plain text.
  * A string longer than MAX_SCRUB_CHARS comes back whole when nothing in it is hidden,
  * else as scrub() gives it (masked, cut). Values nested deeper than MAX_ANSWER_DEPTH,
- * and strings past MAX_ANSWER_STRINGS or MAX_ANSWER_CHARS, are '[truncated]'.
+ * and strings past MAX_ANSWER_STRINGS or MAX_ANSWER_CHARS, are '[truncated]' (short strings
+ * outside a decoded payload are not, see SHORT_CHARS).
  */
 export function scrubAnswer<T>(value: T, req?: Request): T {
   const secrets = secretsFor(req)
@@ -473,6 +481,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     window: Math.max(window, 1024),
     changed: false,
     ids: 'answer',
+    decoded: false,
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
     seen: new Map(),
   }
@@ -537,8 +546,11 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
   if (known) { if (known.changed) ctx.changed = true; return known.out }
-  if (--ctx.left.strings < 0 || (ctx.left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
-  const inner: AnswerCtx = { ...ctx, changed: false }
+  const isShort = !ctx.decoded && s.length <= SHORT_CHARS
+  const nearLimit = ctx.left.strings < SHORT_BUDGET.strings || ctx.left.chars < SHORT_BUDGET.chars
+  const left = isShort && nearLimit ? { ...SHORT_BUDGET } : ctx.left
+  if (--left.strings < 0 || (left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
+  const inner: AnswerCtx = { ...ctx, left, changed: false }
   let out: string
   if (s.length >= 4 && s.length % 4 !== 1 && BASE64.test(s)) out = wholeBase64(s, inner, depth)
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
@@ -551,7 +563,8 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
-  if (s.length <= 256 && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
+  // Not when the limit was reached: `out` may be hidden for that alone.
+  if (s.length <= 256 && left.chars >= 0 && left.strings >= 0 && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
   return out
 }
 
@@ -563,7 +576,7 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number, textRule = true):
   const plain = textRule ? cleanAll(s, ctx) : s
   const bytes = decodeAt(s, 0)
   const utf8 = isUtf8(bytes)
-  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none', decoded: true }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
   // A secret in the base64 text itself, or in its bytes at another offset (a string with a
   // char in front): what is left of it may still decode, so it is hidden whole.
@@ -587,7 +600,7 @@ function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
 function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   if (bytes.length < 6) return false
   if ((ctx.left.chars -= bytes.length) < 0) return true
-  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none', decoded: true }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
   else plainText(text, inner, depth + 1)

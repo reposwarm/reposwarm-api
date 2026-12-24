@@ -547,7 +547,7 @@ describe('scrubAnswer(): a long history keeps what a run page is drawn from', ()
     const out = scrubAnswer({ events }).events
     expect(out.map(withoutPayload)).toEqual(events.map(withoutPayload))
     expect(out[40]).toEqual(events[40])
-    expect(decoded(out[39].details.input.payloads[0].data)).toContain('[truncated]')
+    expect(out[39].details.input.payloads[0].data).toBe('[truncated]')
   }, 20_000)
 
   it('a history of 60,000 events keeps the id of the last one', () => {
@@ -594,8 +594,9 @@ describe('scrubAnswer(): cost stays bounded', () => {
     expect(out[1]).toBe('[redacted]')
   }, 20_000)
 
-  it('past 100k strings the rest is [truncated], not scrubbed', () => {
-    const out = scrubAnswer(Array.from({ length: 150_000 }, (_, i) => i === 0 ? URL_PW : `w.${i}`))
+  it('past 100k strings the rest of a payload is [truncated], not scrubbed', () => {
+    const words = Array.from({ length: 150_000 }, (_, i) => i === 0 ? URL_PW : `w.${i}`)
+    const out = JSON.parse(decoded(scrubAnswer(payload(words)).data))
     expect(out[0]).toBe('https://[redacted]@git.invalid/org/r.git')
     expect(out[99_000]).toBe("w.99000")
     expect(out[149_999]).toBe('[truncated]')
