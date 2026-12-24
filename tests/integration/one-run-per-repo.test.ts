@@ -1876,7 +1876,7 @@ describe('ssh URL names and error texts that name the field sent (AWS e2e run 11
 
 // AUD-API-24: /repos refuses a name with a password and no '//', a start took
 // it: the password went into the workflow id, the worker's repo_name and the answers.
-describe('a start by a name that holds a password with no "//" is refused, and never repeated (AUD-API-24)', () => {
+describe('a start by a name that holds a password is refused, and never repeated (AUD-API-24)', () => {
   const NAMES = [
     'https:/u:SEKRETSEKRET@github.com/org/repo',
     'https:u:SEKRETSEKRET@github.com/org/repo',
@@ -1885,6 +1885,11 @@ describe('a start by a name that holds a password with no "//" is refused, and n
     'user:SEKRETSEKRET@github.com/org/repo',
     'ssh:u:SEKRETSEKRET@host.example/org/repo',
     'jo@corp.com:SEKRETSEKRET@github.com/org/repo',
+    ':SEKRETSEKRET@github.com/org/repo',
+    // With a '//', but no name the API reads as a repo: it went on as typed.
+    'ftp://u:SEKRETSEKRET@github.com/org/repo',
+    'git://u:a/SEKRETSEKRET@github.com/org/repo',
+    '//u:SEKRETSEKRET@github.com/org/repo',
   ]
   const nothingStartedOrSaid = (...answers: supertest.Response[]) => {
     for (const res of answers) expect(res.text).not.toMatch(/sekretsekret/i)
@@ -1900,7 +1905,7 @@ describe('a start by a name that holds a password with no "//" is refused, and n
     ]
     for (const res of answers) {
       expect(res.status).toBe(400)
-      expect(res.body.error).toMatch(/repo_name .*scheme:\/\/user:password@host\/path/)
+      expect(res.body.error).toMatch(/repo_name holds a user or password .*put it in repo_url only/)
     }
     // The refused entry still says which repo it is.
     expect(answers[2].body.data.runs[0].repo).toMatch(/^(github\.com|host\.example)\/org\/repo$/)
@@ -1911,6 +1916,17 @@ describe('a start by a name that holds a password with no "//" is refused, and n
     const res = await daily({ repos: ['u:PW@SEKRETSEKRET@host.example:o/r'] })
     expect(res.status).toBe(400)
     nothingStartedOrSaid(res)
+  })
+
+  it.each([
+    ['ssh://git@github.com:22/o/r', 'investigate-single-ssh:__[redacted]@github.com:22_o_r-1797328800'],
+    ['docker:repo/img@sha256:abc', 'investigate-single-docker:repo_img@sha256:abc-1797328800'],
+  ])('started twice as %s: the 409 names the whole workflow id', async (name, id) => {
+    const body = { repo_name: name, repo_url: 'https://github.com/o/r' }
+    expect((await single(body)).body.data.workflowId).toBe(id)
+    const second = await single(body)
+    expect(second.status).toBe(409)
+    expect(second.body.error).toContain(`is already running (${id})`)
   })
 
   it.each(['github.com:o/r', 'team:api', 'svc:api@v2', 'team@corp:api', '@scope/pkg@1.2'])('%j holds no password: started by its registered URL as before', async (name) => {
