@@ -448,8 +448,8 @@ const BATCH_KEY = '#batch'
 const openBatchRuns = (guard?: Guard, withPaused = true) => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY, guard, withPaused)
 
 // Why a repo_name is refused for its credential, or undefined. A URL name the
-// API reads as a repo (nameKey) goes on as its key, with no userinfo; any
-// other name goes on as typed, into the workflow id and the worker's repo_name.
+// API reads as a repo (nameKey) goes to the worker as its key, with no
+// userinfo; any other name goes on as typed, there and into the workflow id.
 const nameCredential = (name: string) =>
   hasScpPassword(name) ? 'holds a password (user:password@host:path); name the repo without it'
     : hasRawCredential(name) ? RAW_CREDENTIAL
