@@ -398,14 +398,14 @@ describe('AUD-API-29: a password in one value does not turn off the checks of th
 
   it('a secret on the line after its name', () => {
     const out = shown(JSON.stringify({ repo_url: plainPw, arch_file_content: 'DB_PASSWORD=\nHunter2x9Q7\nend' }))
-    expect(out).toContain('"repo_url":"https://[redacted]@github.com/o/r"')
+    expect(out).toContain('"https://[redacted]@github.com/o/r"')
     expect(out).toContain('DB_PASSWORD=')
     expect(out).not.toContain('Hunter2x9Q7')
   })
 
   it('a secret that is a number past 2^53', () => {
     const out = shown(`{"repo_url":"${plainPw}","n":98765432109876543210}`)
-    expect(out).toContain('"repo_url":"https://[redacted]@github.com/o/r"')
+    expect(out).toContain('"https://[redacted]@github.com/o/r"')
     expect(out).not.toContain('987654321098')
   })
 
@@ -425,6 +425,11 @@ describe('AUD-API-29: a password in one value does not turn off the checks of th
     const out = JSON.parse(shown(JSON.stringify({ inner, n: 1 })))
     expect(out.n).toBe(1)
     expect(JSON.parse(decoded(out.inner))).toEqual({ token: '[redacted]', repo_url: 'https://[redacted]@github.com/o/r', note: 'kept' })
+  })
+
+  it('a URL in one field and an @ in a later one are not read as one password', () => {
+    const value = { api_key: 'abcd1234', homepage: 'https://h.invalid', dependencies: { '@types/node': '^24' }, tags: ['https://h.invalid'], by: 'jo@corp.com' }
+    expect(shown(JSON.stringify(value, null, 2))).toBe(JSON.stringify({ ...value, api_key: '[redacted]' }))
   })
 
   it('nesting too deep to read back number by number is cut as before', () => {

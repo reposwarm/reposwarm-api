@@ -630,7 +630,8 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
     if (parsed !== undefined) {
       const inner: AnswerCtx = { ...ctx, changed: false }
       const out = answerValue(parsed, inner, depth)
-      const shown = inner.changed ? JSON.stringify(out) : body
+      // A blank behind each string, so that `"https://h","by":"jo@corp.com"` is not read as one URL.
+      const shown = inner.changed ? JSON.stringify(out).replace(/"(?=[,:}\]])/g, '" ') : body
       // What the values do not show (a number past 2^53, a duplicate key, a name and its
       // secret with a line break between them) is checked on the text itself.
       const masked = plainText(shown, inner, depth)
@@ -640,9 +641,9 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       const cut = hideRepoUrls(values ?? out, url)
       if (!inner.changed && !url.changed) return text
       ctx.changed = true
-      if (!url.changed) return masked
-      // The mask left no JSON to cut the URL in: hidden whole.
-      return values === undefined ? REDACTED : JSON.stringify(cut)
+      // A mask can leave no JSON: then it is shown as it is, or hidden whole when a URL is to be cut in it.
+      if (values === undefined) return url.changed ? REDACTED : masked
+      return JSON.stringify(cut)
     }
   }
   return hideRepoUrls(answerString(text, ctx, depth), ctx) as string
