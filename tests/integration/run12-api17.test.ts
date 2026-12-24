@@ -314,6 +314,22 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
     })
 
     it.each([
+      // main hid the token; the cut must not show the part behind its '@'
+      [`https://u:pw/x@github.com/o/r?access_token=AB12@${PW}`, 'https://[redacted]@github.com/o/r?access_token=[redacted]'],
+      [`https://github.com:o/r?access_token=AB12@${PW}`, 'https://github.com:o/r?access_token=[redacted]'],
+      // the URL parser reads the start of these as the host
+      [`https://u:12/${PW}@github.com/o/r`, SHOWN],
+      [`https://u:/${PW}@github.com/o/r`, SHOWN],
+      [`https://ghtok/${PW}@github.com/o/r`, SHOWN],
+      [`https://tok?${PW}/x@github.com/o/r`, SHOWN],
+    ])(`${form}: %s`, async (url, shown) => {
+      const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [write({ repo_url: url }), write(url)] } }))
+      const [field, alone] = data.events[0].details.input.payloads
+      expect(leaks(data)).toEqual([])
+      expect([read(field).repo_url, read(alone)]).toEqual([shown, shown])
+    })
+
+    it.each([
       'https://github.com/o/r', 'https://github.com/o/r@v1', 'https://git.example/~jo@corp.com/r', 'https://git.example:8443/o/r?by=jo@corp.com',
       'ssh://git@github.com/o/r', 'git@github.com:o/r.git', 'owner/repo', '',
     ])(`${form}: %s stays as it is`, async url => {
