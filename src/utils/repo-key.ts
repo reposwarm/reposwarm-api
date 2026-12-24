@@ -10,7 +10,7 @@ const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeber
  * shared by docKey, which keeps those apart.
  */
 export function repoKey(url: string): string {
-  url = trimmedUrl(url) // a run an older API started can have blanks around its URL
+  url = trimmedUrl(url) // a run an older API started can have a blank behind a URL that does not parse
   let host = '', path = url
   try {
     const u = new URL(url)
@@ -159,12 +159,18 @@ function docKeyOf(hostname: string, rawPort: string, rawPath: string): string {
 }
 
 /**
- * An http(s) URL without the blanks and line breaks a paste leaves around it:
- * the worker takes no URL that starts with one, and its daily run none that
- * ends with one. Any other value comes back as it is.
+ * An http(s) URL without the spaces, tabs and line breaks a paste leaves
+ * around it: the worker takes no URL that starts with one, and its daily run
+ * none that ends with one. The URL parser drops these too, so the URL reads
+ * the same without them. Any other value comes back as it is, also a URL with
+ * another kind of blank (a no-break space, a BOM): the parser keeps those, and
+ * a cut could make a password that withoutUserinfo hides read as a path.
  */
 export const trimmedUrl = <T>(url: T): T | string =>
-  typeof url === 'string' && /^\s*https?:\/\//i.test(url) ? url.trim() : url
+  typeof url === 'string' && /^\s*https?:\/\//i.test(url) && !OTHER_BLANK.test(url) ? url.trim() : url
+
+// Any blank but a space, a tab or a line break.
+const OTHER_BLANK = /[^\S \t\r\n]/
 
 export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
