@@ -11,6 +11,7 @@ import { join } from 'path'
 import os from 'os'
 import { logger } from '../middleware/logger.js'
 import { PublicError, scrub } from '../middleware/error-handler.js'
+import { bedrockModelForRegion } from './bedrock-region.js'
 
 // ─── Types ──────────────────────────────────────────────────────
 
@@ -116,7 +117,9 @@ export async function infer(config: InferenceConfig): Promise<InferenceResult> {
   const startTime = Date.now()
   const envOverrides = config.envOverrides || readWorkerEnv()
   const provider = detectProvider(envOverrides)
-  const model = detectModel(envOverrides)
+  const asked = detectModel(envOverrides)
+  // What the worker would send: its `us.` ID does not exist in every region.
+  const model = provider === 'bedrock' ? bedrockModelForRegion(asked, detectRegion(envOverrides)) : asked
   const maxTokens = config.maxTokens || 1024
 
   if (!model) {
