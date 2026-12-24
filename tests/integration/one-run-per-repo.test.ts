@@ -341,6 +341,12 @@ describe('blanks around the URL of a start are dropped (AUD-API-25)', () => {
     expect(openRuns()).toHaveLength(1)
   })
 
+  it('another kind of blank stays: a run of a repo that ends in one still stops a second, however it is written', async () => {
+    external('investigate-single-odd-1797328000', { repo_name: 'odd', repo_url: 'https://github.com/o/r\ufeff' })
+    expect((await single({ repo_name: 'sent', repo_url: 'https://github.com/o/r%EF%BB%BF' })).status).toBe(409)
+    expect((await single({ repo_name: 'sent', repo_url: '\u00a0https://github.com/o/r' })).status).toBe(400)
+  })
+
   it('a row with a key-shaped name and a blank before its URL starts', async () => {
     registered['github.com~o~r'] = ' https://github.com/o/r'
     expect((await single({ repo_name: 'github.com~o~r' })).status).toBe(202)
