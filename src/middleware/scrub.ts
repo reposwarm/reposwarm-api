@@ -369,7 +369,9 @@ const MAX_ANSWER_DEPTH = 64
 // '[truncated]' and a base64 run not yet checked counts as a secret. This also bounds
 // the decoding of base64 inside base64.
 const MAX_ANSWER_STRINGS = 100_000
-const MAX_ANSWER_CHARS = 8 * 1024 * 1024
+// 20 MB: a payload with a hidden value counts up to 2.3 times what its values alone count (its
+// whole text and the other base64 offsets are checked too).
+const MAX_ANSWER_CHARS = 20 * 1024 * 1024
 // Not cut past those limits: a string of the answer itself (not one out of a decoded payload) of
 // at most SHORT_CHARS. The ids, times, types and names of a run's events are such, and a reader
 // fails without them. Each is still checked, within SHORT_BUDGET of its own.

@@ -35,7 +35,7 @@ const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
 
 const PW = 'FakePw-api17-0123456789'
-const LIMIT = 8 * 1024 * 1024 // characters one answer checks (MAX_ANSWER_CHARS)
+const LIMIT = 20 * 1024 * 1024 // characters one answer checks (MAX_ANSWER_CHARS)
 const GHP = 'ghp_FAKEapi17tokenABCDEFGHIJ'
 const URL_PW = `https://u:${PW}@git.invalid/org/r.git`
 const b64 = (v: unknown) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64')
@@ -580,15 +580,15 @@ describe('scrubAnswer(): a long history keeps what a run page is drawn from', ()
 })
 
 describe('scrubAnswer(): cost stays bounded', () => {
-  it('past 8 MiB of strings the rest is [truncated]', () => {
+  it('past 20 MiB of strings the rest is [truncated]', () => {
     const big = 'a, '.repeat(1_000_000)
-    const out = scrubAnswer(Array.from({ length: 4 }, () => big))
+    const out = scrubAnswer(Array.from({ length: 8 }, () => big))
     expect(out[1]).toBe(big)
-    expect(out[3]).toBe('[truncated]')
+    expect(out[7]).toBe('[truncated]')
   }, 20_000)
 
-  it('a base64 run past the 8 MiB budget counts as a secret', () => {
-    const big = 'a, '.repeat(2_796_169)
+  it('a base64 run past the 20 MiB budget counts as a secret', () => {
+    const big = 'a, '.repeat(6_990_500)
     const out = scrubAnswer([big, 'see: ' + b64(URL_PW + '?zz')])
     expect(out[0]).toBe(big)
     expect(out[1]).toBe('[redacted]')
