@@ -96,6 +96,15 @@ const RAW_CREDENTIAL_URLS = [
   'https://u:pw/a@SEKRET99?x//y@github.com/org/repo',
   // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
   'https://\\tok\\\\SEKRET99@github.com/org/repo',
+  // AUD-API-23: the parser drops blanks before a URL, and a tab or line break anywhere.
+  ' https://tok\\SEKRET99.x?x@github.com/org/repo',
+  '\thttps://tok\\SEKRET99.x?x@github.com/org/repo',
+  'https:/\t/tok/SEKRET99?x@github.com/org/repo',
+  'https:/\n/tok/SEKRET99@github.com/org/repo',
+  // AUD-API-23: no URL, and the cut stops at an '@' inside the password.
+  'https://u:pw\\a@SEKRET99.x?x@github.com/org/repo',
+  'https://u:pw/a@SEKRET99.x?x//y@github.com/org/repo',
+  'https://u:pw/a@SEKRET99.x:99999?x//y@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
