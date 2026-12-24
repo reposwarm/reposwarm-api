@@ -289,6 +289,68 @@ describe('a url or name whose userinfo sits behind a scheme with no "//" is refu
   })
 })
 
+// AUD-API-22: a password with no '//' before it, in text the URL parser reads
+// no user in: https:// forgotten, a scheme it knows no host for, or a URL it
+// refuses. Every /repos answer showed it.
+describe('a url or name with a password and no "//" is refused, and never repeated (AUD-API-22)', () => {
+  const NO_SCHEME = [
+    'user:SEKRET99@github.com/org/repo',
+    'oauth2:SEKRET99@gitlab.com/org/repo.git',
+    'ssh:u:SEKRET99@host.example/org/repo',
+    'file:u:SEKRET99@host.example/org/repo',
+    'https:/u:SEKRET99@host.example:99999/org/repo',
+    'https:/git:SEKRET99@host.example:org/repo.git',
+    // An '@' in the user (an email) or in the password.
+    'jo@corp.com:SEKRET99@github.com/org/repo',
+    'user:PWPWPW@SEKRET99@github.com/org/repo',
+    // Blanks before it, or a line break inside.
+    ' user:SEKRET99@github.com/org/repo',
+    'user:PWPWPW\nSEKRET99@github.com/org/repo',
+  ]
+
+  it.each(NO_SCHEME)('POST /repos with url %j: 400 that says how to write it, nothing stored', async (url) => {
+    const res = await post({ name: 'r', url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/^url .*scheme:\/\/user:password@host\/path/)
+    expect(res.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each(NO_SCHEME)('PUT and PATCH /repos/:name with url %j: 400, the row keeps its URL, no answer holds the secret', async (url) => {
+    row('r', CLEAN)
+    const answers = [await put('r', { url }), await patch('r', { url })]
+    for (const res of answers) expect(res.status).toBe(400)
+    answers.push(await list(), await one('r'))
+    for (const res of answers) expect(res.text).not.toMatch(SECRET)
+    expect(table[0].url).toBe(CLEAN)
+  })
+
+  it.each(NO_SCHEME)('as the row name (%j): 400, not repeated', async (name) => {
+    row('r', CLEAN)
+    for (const res of [await post({ name, url: CLEAN }), await patch('r', { name })]) {
+      expect(res.status).toBe(400)
+      expect(res.text).not.toMatch(SECRET)
+    }
+    expect(table).toHaveLength(1)
+  })
+
+  it.each([
+    'git@github.com:org/repo.git',
+    'git@github.com:org/repo@v1',
+    'git@gitsrv.example:~jo@corp.com/repo.git',
+    'org-123@github.com:org/repo.git',
+    'github.com:org/repo',
+    'ssh:git@github.com/org/repo',
+    'ssh://git@git.example:2222/org/repo@v1/x',
+    'https://github.com/org/repo@v1/x',
+    'https://github.com:8443/@org/repo',
+    'codecommit::us-east-1://prof@repo',
+  ])('%j holds no password: still stored', async (url) => {
+    expect((await post({ name: 'r', url })).status).toBe(201)
+    expect(table[0].url).toBe(url)
+  })
+})
+
 // AUD-API-19: a `url` that is no string (an array, an object) was stored as
 // sent, and answers cut userinfo out of strings only.
 describe('a url that is not a string is refused (AUD-API-19)', () => {
