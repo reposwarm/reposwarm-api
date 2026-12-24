@@ -4,6 +4,7 @@ import helmet from 'helmet'
 import { httpLogger } from './middleware/logger.js'
 import { errorHandler, notFound, requestIdInErrors } from './middleware/error-handler.js'
 import { authMiddleware, assertAuthConfig, allowedOrigins } from './middleware/auth.js'
+import { refuseUnreadBody } from './middleware/unread-body.js'
 import healthRouter from './routes/health.js'
 import reposRouter from './routes/repos.js'
 import workflowsRouter from './routes/workflows.js'
@@ -39,6 +40,7 @@ export function createApp() {
   const v1 = express.Router()
   v1.use(healthRouter) // health before auth
   v1.use(authMiddleware)
+  v1.use(refuseUnreadBody)
   v1.use(reposRouter)
   v1.use(workflowsRouter)
   v1.use(investigateRouter)
@@ -55,6 +57,7 @@ export function createApp() {
   // Also mount at root for backward compat
   const root = express.Router()
   root.use(authMiddleware)
+  root.use(refuseUnreadBody)
   root.use(reposRouter)
   root.use(workflowsRouter)
   root.use(investigateRouter)
