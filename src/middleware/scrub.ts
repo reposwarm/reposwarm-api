@@ -631,7 +631,8 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       const inner: AnswerCtx = { ...ctx, changed: false }
       const out = answerValue(parsed, inner, depth)
       // A blank behind each string, so that `"https://h","by":"jo@corp.com"` is not read as one URL.
-      const shown = inner.changed ? JSON.stringify(out).replace(/"(?=[,:}\]])/g, '" ') : body
+      // Not behind an escaped quote: that one is inside a string, maybe inside a password.
+      const shown = inner.changed ? JSON.stringify(out).replace(/(?<!\\)"(?=[,:}\]])/g, '" ') : body
       // What the values do not show (a number past 2^53, a duplicate key, a name and its
       // secret with a line break between them) is checked on the text itself.
       const masked = plainText(shown, inner, depth)
