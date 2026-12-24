@@ -315,6 +315,53 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+// AUD-API-24: /repos refuses a name with a password and no '//', a start took
+// it: the password went into the workflow id, the worker's repo_name and the answers.
+describe('a start by a name that holds a password with no "//" is refused, and never repeated (AUD-API-24)', () => {
+  const NAMES = [
+    'https:/u:SEKRETSEKRET@github.com/org/repo',
+    'https:u:SEKRETSEKRET@github.com/org/repo',
+    'https:\\\\u:SEKRETSEKRET@github.com/org/repo',
+    'https:/\t/u:SEKRETSEKRET@github.com/org/repo',
+    'user:SEKRETSEKRET@github.com/org/repo',
+    'ssh:u:SEKRETSEKRET@host.example/org/repo',
+    'jo@corp.com:SEKRETSEKRET@github.com/org/repo',
+  ]
+  const nothingStartedOrSaid = (...answers: supertest.Response[]) => {
+    for (const res of answers) expect(res.text).not.toMatch(/sekretsekret/i)
+    expect(temporal.starts).toHaveLength(0)
+    expect(logged.join('\n')).not.toMatch(/sekretsekret/i)
+  }
+
+  it.each(NAMES)('%j, with a clean repo_url, with none, and in a daily list: 400, no run', async (name) => {
+    const answers = [
+      await single({ repo_name: name, repo_url: 'https://github.com/org/repo' }),
+      await single({ repo_name: name }),
+      await daily({ repos: [name] }),
+    ]
+    for (const res of answers) {
+      expect(res.status).toBe(400)
+      expect(res.body.error).toMatch(/repo_name .*scheme:\/\/user:password@host\/path/)
+    }
+    // The refused entry still says which repo it is.
+    expect(answers[2].body.data.runs[0].repo).toMatch(/^(github\.com|host\.example)\/org\/repo$/)
+    nothingStartedOrSaid(...answers)
+  })
+
+  it('an scp name whose password holds an "@": no part of it is repeated', async () => {
+    const res = await daily({ repos: ['u:PW@SEKRETSEKRET@host.example:o/r'] })
+    expect(res.status).toBe(400)
+    nothingStartedOrSaid(res)
+  })
+
+  it.each(['github.com:o/r', 'team:api', 'svc:api@v2', 'team@corp:api', '@scope/pkg@1.2'])('%j holds no password: started by its registered URL as before', async (name) => {
+    registered[name] = 'https://github.com/o/plain'
+    const res = await single({ repo_name: name })
+    expect(res.status).toBe(202)
+    expect(res.body.data.workflowId).toContain(name.replace(/\//g, '_'))
+  })
+})
+
 describe('R3-1: one run per repo on /investigate/single', () => {
   it('a second start 29 s later answers 409 naming the running workflow and run', async () => {
     const first = await single({ repo_name: 'is-odd' })
