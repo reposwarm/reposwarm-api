@@ -340,6 +340,32 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
     })
   }
 
+  // Cutting the URL changes the payload. What is hidden without that cut must stay hidden.
+  describe('a payload with such a URL and another secret', () => {
+    const shown = (json: string) => {
+      const out = (scrubAnswer({ metadata: JSON_META, data: b64(json) }) as any).data
+      return out === '[redacted]' ? out : decoded(out)
+    }
+
+    it.each([
+      ['the same URL in a message, with an escaped tab', { repo_url: RAW[2], message: `clone ${RAW[2]} failed` }],
+      ['the same in a list', [RAW[2], `clone ${RAW[2]} failed`]],
+      ['a secret on the line after its name', { repo_url: RAW[1], arch_file_content: `## Config\nDB_PASSWORD=\n${PW}\nend` }],
+      ['the name of the secret is in the part that is cut', { repo_url: `https://u:p/x?token=\nAB12@${PW}/o/r` }],
+      ['a harmless URL that is cut too', { repo_url: 'http://gitserver/o/r@v1', message: `token=\n${PW}` }],
+    ])('%s', (_name, input) => {
+      expect(leaks({ out: shown(JSON.stringify(input)) })).toEqual([])
+    })
+
+    it('a secret that is a number past 2^53', () => {
+      expect(shown(`{"repo_url":"${RAW[1]}","n":98765432109876543210}`)).not.toContain('987654321098')
+    })
+
+    it('numbers keep their digits', () => {
+      expect(shown(`{"repo_url":"${RAW[1]}","n":9007199254740993}`)).toBe(`{"repo_url":"${SHOWN}","n":9007199254740993}`)
+    })
+  })
+
   it('normal text with a URL and a later @ stays as it is', async () => {
     const texts = ['clone of https://github.com: failed, ask jo@corp.com', 'https://a.b/c\n// by jo@corp.com', 'see https://h.invalid/x and mail a@b.c']
     const payloads = texts.flatMap(t => [payload(t), payload({ message: t }), t])
