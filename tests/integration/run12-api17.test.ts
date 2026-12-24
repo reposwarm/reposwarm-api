@@ -363,6 +363,50 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
   })
 })
 
+// AUD-API-29: a payload's JSON is cleaned value by value, then its text is checked for what
+// only shows there (a secret behind an escape, a number past 2^53). That check, and the one
+// of the other base64 offsets, was skipped once a value had changed.
+describe('AUD-API-29: a password in one value does not turn off the checks of the whole payload', () => {
+  const plainPw = 'https://u:pw@github.com/o/r'
+  const shown = (json: string) => decoded((scrubAnswer({ metadata: JSON_META, data: b64(json) }) as any).data)
+
+  it('a secret on the line after its name', () => {
+    const out = shown(JSON.stringify({ repo_url: plainPw, arch_file_content: 'DB_PASSWORD=\nHunter2x9Q7\nend' }))
+    expect(out).toContain('"repo_url":"https://[redacted]@github.com/o/r"')
+    expect(out).toContain('DB_PASSWORD=')
+    expect(out).not.toContain('Hunter2x9Q7')
+  })
+
+  it('a secret that is a number past 2^53', () => {
+    const out = shown(`{"repo_url":"${plainPw}","n":98765432109876543210}`)
+    expect(out).toContain('"repo_url":"https://[redacted]@github.com/o/r"')
+    expect(out).not.toContain('987654321098')
+  })
+
+  it('other numbers keep their digits', () => {
+    expect(shown(`{"repo_url":"${plainPw}","n":[9007199254740993,1.0,1e400,-0,7]}`)).toBe('{"repo_url":"https://[redacted]@github.com/o/r","n":[9007199254740993,1.0,1e400,-0,7]}')
+  })
+
+  it('base64 of a secret with two chars in front, in base64 that changed at offset 0 too', () => {
+    // At offset 0 the text holds a URL password; from the third char on the end reads as another URL.
+    const hidden = b64(`xx https://u:${PW}@h.invalid/r`)
+    const both = `${b64('//u:pw@h ')}AA${hidden}`
+    expect(leaks(scrubAnswer({ data: both }))).toEqual([])
+  })
+
+  it('what is hidden already is not hidden again: a payload in a payload stays readable', () => {
+    const inner = b64({ token: 'abcd1234', repo_url: plainPw, note: 'kept' })
+    const out = JSON.parse(shown(JSON.stringify({ inner, n: 1 })))
+    expect(out.n).toBe(1)
+    expect(JSON.parse(decoded(out.inner))).toEqual({ token: '[redacted]', repo_url: 'https://[redacted]@github.com/o/r', note: 'kept' })
+  })
+
+  it('nesting too deep to read back number by number is cut as before', () => {
+    const deep = `${'['.repeat(50_000)}"${GHP}"${']'.repeat(50_000)}`
+    expect(shown(deep)).toMatch(/^\[+"\[truncated\]"\]+$/)
+  })
+})
+
 describe('R12-1: base64 and text a reader can still decode', () => {
   // Not URL_PW: API17_B64_SECRET is base64 of it, so the env rule alone would hide it.
   const PW2 = 'FakePw2-api17-9876543210'
