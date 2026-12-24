@@ -315,6 +315,26 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+// AUD-API-25: rows stored with a pasted blank before /repos cut it, and a pasted repo_url.
+describe('blanks around the URL of a start are dropped (AUD-API-25)', () => {
+  it.each([' https://github.com/o/r', 'https://github.com/o/r ', '\thttps://github.com/o/r\n'])('%j, registered or sent as repo_url: started with the clean URL, one run', async (url) => {
+    registered.pasted = url
+    expect((await single({ repo_name: 'pasted' })).status).toBe(202)
+    expect((await single({ repo_name: 'sent', repo_url: url })).status).toBe(409)
+    expect(temporal.starts).toHaveLength(1)
+    expect(temporal.starts[0].options.args[0]).toMatchObject({ repo_name: 'pasted', repo_url: 'https://github.com/o/r' })
+  })
+
+  it('sent as repo_url, with nothing registered: started with the clean URL', async () => {
+    expect((await single({ repo_name: 'sent', repo_url: ' https://github.com/o/r ' })).status).toBe(202)
+    expect(temporal.starts[0].options.args[0]).toMatchObject({ repo_url: 'https://github.com/o/r' })
+  })
+
+  it('a URL of another kind with a blank before it: still 400', async () => {
+    expect((await single({ repo_name: 'sent', repo_url: ' git@github.com:o/r' })).status).toBe(400)
+  })
+})
+
 describe('R3-1: one run per repo on /investigate/single', () => {
   it('a second start 29 s later answers 409 naming the running workflow and run', async () => {
     const first = await single({ repo_name: 'is-odd' })
