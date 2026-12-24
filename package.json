@@ -14,18 +14,18 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "@aws-sdk/client-bedrock-runtime": "^3.1186.0",
-    "@aws-sdk/client-codecommit": "^3.1186.0",
-    "@aws-sdk/client-dynamodb": "^3.1186.0",
-    "@aws-sdk/client-ecs": "^3.1186.0",
-    "@aws-sdk/lib-dynamodb": "^3.1186.0",
+    "@aws-sdk/client-bedrock-runtime": "^3.1189.0",
+    "@aws-sdk/client-codecommit": "^3.1189.0",
+    "@aws-sdk/client-dynamodb": "^3.1189.0",
+    "@aws-sdk/client-ecs": "^3.1189.0",
+    "@aws-sdk/lib-dynamodb": "^3.1189.0",
     "@temporalio/client": "^1.15.0",
     "aws-jwt-verify": "^4.0.0",
     "cors": "^2.8.5",
     "express": "^5.1.0",
     "helmet": "^8.0.0",
-    "pino": "^9.6.0",
-    "pino-http": "^10.4.0"
+    "pino": "^10.4.0",
+    "pino-http": "^11.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.18.0",

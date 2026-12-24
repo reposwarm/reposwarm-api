@@ -78,7 +78,8 @@ beforeEach(() => {
   mockWorkflowStart.mockResolvedValue({ workflowId: 'wf', firstExecutionRunId: 'r1' })
   vi.spyOn(process, 'kill').mockImplementation(() => { throw new Error('process.kill is stubbed in tests') })
   for (const level of ['error', 'warn', 'info', 'debug'] as const) {
-    vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => { logged.push(JSON.stringify(args)) }) as any)
+    // The request logger is a child of this one and inherits the spy (pino 10): keep only this logger's own calls.
+    vi.spyOn(logger, level).mockImplementation(function (this: unknown, ...args: unknown[]) { if (this === logger) logged.push(JSON.stringify(args)) } as any)
   }
 })
 afterEach(() => {
