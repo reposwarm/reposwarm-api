@@ -8,7 +8,7 @@ import { within } from '../utils/timeout.js'
 import { config } from '../config.js'
 import { logError, PublicError } from '../middleware/error-handler.js'
 import { chooseModel, shortModel, workerProvider } from '../utils/model-choice.js'
-import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasUncutUserinfo, hasScpPassword, behindCredential, RAW_CREDENTIAL, UNCUT_USERINFO } from '../utils/repo-key.js'
+import { repoKey, docKey, looksLikeUrl, docRepoName, unsafeText, unsafeUrlPath, nameKey, nameRuleError, isRawKey, hasRawCredential, hasUncutUserinfo, hasScpPassword, behindCredential, withoutUserinfo, RAW_CREDENTIAL, UNCUT_USERINFO } from '../utils/repo-key.js'
 
 const router = Router()
 
@@ -447,9 +447,19 @@ const openSingleRuns = (key: string, guard?: Guard, withPaused = true) => openRu
 const BATCH_KEY = '#batch'
 const openBatchRuns = (guard?: Guard, withPaused = true) => openRunsOf(BATCH_KEY, 'InvestigateReposWorkflow', async () => BATCH_KEY, guard, withPaused)
 
-// Caller text goes into answers only cut short and scrubbed: a repo name or
-// URL can carry a token.
-const shown = (s: string) => scrub(s.length > 200 ? s.slice(0, 200) + '...' : s)
+// Why a repo_name is refused for a credential nothing downstream can cut out, or undefined.
+const nameCredential = (name: string) =>
+  hasScpPassword(name) ? 'holds a password (user:password@host:path); name the repo without it'
+    : hasRawCredential(name) ? RAW_CREDENTIAL
+      : hasUncutUserinfo(name) ? UNCUT_USERINFO : undefined
+
+// Caller text goes into answers only without its credential, cut short and
+// scrubbed. The credential goes first: the cut could take its '@', and
+// scrub() does not see one that holds a raw '/'.
+const shown = (s: string) => {
+  const plain = nameCredential(s) ? behindCredential(s) : withoutUserinfo(s)
+  return scrub(plain.length > 200 ? plain.slice(0, 200) + '...' : plain)
+}
 
 function runningAnswer(repo: string, run: { workflowId: string; runId?: string }): RunResult {
   return {
@@ -470,10 +480,8 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
   // A name with a credential nothing downstream can cut out (it would go into
   // the workflow id, the worker's repo_name and the 409 text): refused, and
   // the answer names the repo without it.
-  const credential = hasScpPassword(repo) ? 'holds a password (user:password@host:path); name the repo without it'
-    : hasRawCredential(repo) ? RAW_CREDENTIAL
-      : hasUncutUserinfo(repo) ? UNCUT_USERINFO : undefined
-  if (credential) return { repo: shown(behindCredential(repo)), status: 'rejected', error: `repo_name ${credential}` }
+  const credential = nameCredential(repo)
+  if (credential) return { repo: shown(repo), status: 'rejected', error: `repo_name ${credential}` }
   let url = repoUrl
   // Where the URL came from, as error texts name it: the field the caller sent, or the row.
   let urlFrom = 'repo_url'
@@ -767,7 +775,7 @@ router.post('/investigate/daily', async (req, res) => {
       mode: 'per_repo',
       started,
       runs,
-      ...(duplicates.length ? { duplicates_removed: duplicates } : {}),
+      ...(duplicates.length ? { duplicates_removed: duplicates.map(shown) } : {}),
       ...(ignored.length ? { ignored } : {}),
       ...(warnings.length ? { warnings } : {}),
     }

@@ -386,6 +386,18 @@ describe('a daily answer never repeats the password of a listed URL (AUD-API-21)
     expect(res.body.data.duplicates_removed).toHaveLength(1)
     expect(res.text).not.toMatch(/SEKRETSEKRET/)
   })
+
+  it.each([
+    'https://u:pw/SEKRETSEKRET@github.com/org/repo',
+    'https://tok/SEKRETSEKRET@github.com/org/repo',
+    'user:SEKRETSEKRET@github.com/org/repo',
+    'u:SEKRETSEKRET@github.com:org/repo',
+  ])('a refused name listed twice (%s): duplicates_removed names it without the password', async (name) => {
+    const res = await daily({ repos: ['is-odd', name, name] })
+    expect(res.status).toBe(202)
+    expect(res.body.data.duplicates_removed).toEqual([res.body.data.runs[1].repo])
+    expect(res.text).not.toMatch(/SEKRETSEKRET/)
+  })
 })
 
 describe('R3-1: one run per repo on /investigate/single', () => {
