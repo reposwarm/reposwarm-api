@@ -310,6 +310,9 @@ const PROBE_KEY = '#probe'
 const holderPrefix = randomUUID()
 let holders = 0
 
+/** A repo key for the log. The key of a URL that does not parse is its text, with a password before the last '@'. */
+const loggedKey = behindCredential
+
 /**
  * Hold the shared lease of key for fn: wait (bounded by LOCK_WAIT_MS) while
  * another API copy holds it. A table that does not answer in time is 503,
@@ -343,8 +346,8 @@ async function withLease<T>(key: string, fn: (guard: Guard) => Promise<T>): Prom
   } finally {
     // A run we could not record stays guarded by the lease until it runs
     // out (LEASE_MS), long enough for the list to show the run.
-    if (guard.keep) logger.warn({ key }, 'Start lease left to run out: its run is not recorded in it')
-    else await table(dynamodb.endLease(key, holder)).catch(err => logger.warn({ err, key }, 'Could not end a start lease; it ends by itself'))
+    if (guard.keep) logger.warn({ key: loggedKey(key) }, 'Start lease left to run out: its run is not recorded in it')
+    else await table(dynamodb.endLease(key, holder)).catch(err => logger.warn({ err, key: loggedKey(key) }, 'Could not end a start lease; it ends by itself'))
   }
 }
 
@@ -384,12 +387,12 @@ async function startRemembered(key: string, guard: Guard, workflowType: string, 
         // Our lease ended while the start was in flight (a stall, or a copy
         // whose clock is far ahead) and another copy took it: its run, if it
         // made one, is in the item now. The second look weighs it against ours.
-        logger.warn({ workflowId, key }, 'A start outlived its lease; checking the run another copy recorded')
+        logger.warn({ workflowId, key: loggedKey(key) }, 'A start outlived its lease; checking the run another copy recorded')
         try {
           guard.run = await table(dynamodb.leaseRun(key))
         } catch (err) {
           // We cannot see whether that copy started a run: our run must not stay (see afterStart).
-          logger.warn({ err, workflowId, key }, 'Could not read the run of the copy that took over the lease')
+          logger.warn({ err, workflowId, key: loggedKey(key) }, 'Could not read the run of the copy that took over the lease')
           guard.blind = true
         }
         return
