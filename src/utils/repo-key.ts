@@ -12,7 +12,7 @@ const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeber
 export function repoKey(url: string): string {
   let host = '', path = url
   try {
-    const u = new URL(url)
+    const u = new URL(trimmedUrl(url)) // a run an older API started can have blanks around its URL
     host = u.hostname
     path = u.pathname
   } catch { /* keep the raw text */ }

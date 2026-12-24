@@ -489,7 +489,7 @@ async function startSingleRun(repoName: string, repoUrl: unknown, opts: RunOptio
       if (found) { url = found.url; urlFrom = `the URL registered for '${shown(repo)}'` }
     }
   }
-  // A pasted repo_url, or a row stored before /repos did this.
+  // A pasted repo_url (a row's URL is read without blanks).
   url = trimmedUrl(url)
   // The worker refuses an empty or non-http(s) URL.
   if (!url) return { repo: shown(repo), status: 'rejected', error: `repo_url is required: no repo named '${shown(repo)}' is registered` }

@@ -101,7 +101,7 @@ router.put('/repos/:name', async (req, res) => {
   if (!repo) { res.status(404).json({ error: 'Repository not found' }); return }
   // The rule applies when the URL changes; an update that keeps name and URL
   // (e.g. enabled: false) works for any existing row.
-  if (req.body?.url !== undefined && req.body.url !== trimmedUrl(repo.url)) {
+  if (req.body?.url !== undefined && req.body.url !== repo.url) {
     const error = nameRuleError(req.params.name, req.body.url) ?? urlError(req.body.url)
     if (error) { res.status(400).json({ error }); return }
   }
@@ -116,11 +116,10 @@ router.patch('/repos/:name', async (req, res) => {
   if (!existing) return res.status(404).json({ error: `Repo '${withoutUserinfo(name)}' not found` })
   const updated = { ...existing, ...withLabel(existing, req.body) }
   // The rule applies when the name or the URL changes (see PUT).
-  const urlChanged = trimmedUrl(updated.url) !== trimmedUrl(existing.url)
-  if (updated.name !== existing.name || urlChanged) {
+  if (updated.name !== existing.name || updated.url !== existing.url) {
     const ruleError = typeof updated.name !== 'string' ? 'name must be a string'
       : updated.name !== existing.name && nameHoldsCredential(updated.name) ? NAME_USERINFO : nameRuleError(updated.name, updated.url)
-    const error = ruleError ?? (urlChanged ? urlError(updated.url) : undefined)
+    const error = ruleError ?? (updated.url !== existing.url ? urlError(updated.url) : undefined)
     if (error) return res.status(400).json({ error })
   }
   await dynamodb.putRepo(updated)
