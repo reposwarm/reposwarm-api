@@ -32,14 +32,13 @@ const MODEL_PARTS = new Map([
 const GLOBAL = new Set([...MODEL_PARTS.values()].filter(part => !part.includes('opus-4-1')))
 
 const parts = (...plain: string[]) => plain.map(id => MODEL_PARTS.get(id)!)
-const EU = parts('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
+const EU = parts('claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5',
   'claude-opus-4-8', 'claude-opus-4-7', 'claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5',
   'claude-opus-4-5', 'claude-sonnet-4-5-20250929')
-const EU_CARDS = [...EU, ...parts('claude-fable-5-2')]
 const JP = parts('claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-4-8', 'claude-opus-4-7',
   'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-sonnet-4-5-20250929')
-const AU = EU.filter(part => !part.includes('opus-4-5'))
-const IN = parts('claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5')
+const AU = EU.filter(part => !/fable|opus-4-5/.test(part))
+const IN = parts('claude-haiku-5-5', 'claude-opus-5', 'claude-sonnet-5', 'claude-haiku-4-5')
 const CA = parts('claude-sonnet-5-5', 'claude-haiku-5-5')
 const US_IN_CALGARY = [...GLOBAL].filter(part => !CA.includes(part) && !/-4-5-/.test(part))
 
@@ -50,16 +49,16 @@ const REGION_PROFILES: Record<string, Record<string, string[]>> = {
   'eu-west-3': { eu: EU },
   'eu-central-1': { eu: EU },
   'eu-north-1': { eu: EU },
-  'eu-central-2': { eu: EU_CARDS },
-  'eu-south-1': { eu: EU_CARDS },
-  'eu-south-2': { eu: EU_CARDS },
+  'eu-central-2': { eu: EU },
+  'eu-south-1': { eu: EU },
+  'eu-south-2': { eu: EU },
   'ap-northeast-1': { jp: JP },
   'ap-northeast-3': { jp: JP },
   'ap-southeast-2': { au: AU },
   'ap-southeast-4': { au: AU },
   'ap-southeast-6': { au: parts('claude-opus-4-6', 'claude-sonnet-4-6', 'claude-haiku-4-5', 'claude-sonnet-4-5-20250929') },
   'ap-south-1': { in: IN },
-  'ap-south-2': { in: [...IN, ...parts('claude-haiku-5-5')] },
+  'ap-south-2': { in: IN },
   'ca-central-1': { us: [...GLOBAL] },
   'ca-west-1': { ca: CA, us: US_IN_CALGARY },
 }
