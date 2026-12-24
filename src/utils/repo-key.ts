@@ -343,7 +343,7 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  * and curl end the host at the first '/', '?' or '#' behind '//', so in
  * https://tok/SECRET@host/o/r or https://user?SECRET@host/o/r the start of
  * the credential reads as the host and the secret as path or query: it
- * would stay in answers, repo keys, doc names and workflow ids. Two signs:
+ * would stay in answers, repo keys, doc names and workflow ids. Three signs:
  * 1. after withoutUserinfo, the text read as the host (from the first '//'
  *    to the next '/', '?' or '#') holds no dot (tok, u, u:22, or nothing,
  *    as in https:///x; not an IPv6 host in brackets) and an '@' is left behind it: in
@@ -354,28 +354,40 @@ export const hasScpPassword = (text: string) => SCP_PASSWORD.test(text)
  *    given too: the cut takes '//y@' out of https://tok/SECRET?x//y@host.com.
  * 2. the path holds '//...@' (ssh://u:PW//SECRET@host: only the part from
  *    that '//' on is cut).
+ * 3. the text does not parse, and withoutUserinfo cuts less than up to the
+ *    last '@' (https://u:pw/a@SECRET.x?x//y@host/o/r): the rest is still
+ *    the credential.
  * The URL parser reads a '\\' in an http(s) URL as '/', and any run of
- * slashes behind the scheme as the one '//'. So such a URL is asked both
- * signs again as the parser reads it (https://PW\\SECRET@host/o/r,
+ * slashes behind the scheme as the one '//'. So such a URL is asked
+ * signs 1 and 2 again as the parser reads it (https://PW\\SECRET@host/o/r,
  * https://PW\\\\SECRET@host/o/r); there sign 2 counts only behind a host
  * with no dot, so https://github.com/o\\/r@v1 is kept.
+ * The parser also drops blanks before a URL and tabs and line breaks in it,
+ * so the text is asked again without them.
  * Such text is refused where it comes in (POST/PUT/PATCH /repos, a start);
  * the caller must percent-encode the password.
  * Not refused: an '@' behind a host with a dot (https://github.com/o/r@v1,
  * https://git.example/~jo@corp.com/r), and a URL that does not parse and
- * shows neither sign (https://u:pw/x@host/o/r): withoutUserinfo cuts that
+ * shows no sign (https://u:pw/x@host/o/r): withoutUserinfo cuts that
  * one whole, where it is used (/repos and wiki answers; a start's answers
  * only scrub).
  * shortcut: a path '@' behind a host with no dot (https://gitserver/o/r@v1) is refused too, as are '?...@dotted.host' in its query or fragment (https://gitserver/o/r?by=jo@corp.com) and an '@' behind a '\\' where the text before that '\\' reads as a host with no dot (https://gitserver\\o\\r@v1), and a credential that starts with dotted text (https://a.b/SECRET@host/o/r) is not; no rule can tell them apart. Each can be sent as %40.
  */
 export function hasRawCredential(text: unknown): boolean {
   if (typeof text !== 'string') return false
+  const asRead = text.replace(PARSER_DROPS, '')
+  if (asRead !== text && hasRawCredential(asRead)) return true
+  if (!parses(text) && withoutUserinfo(text) !== withoutRawCredential(text)) return true
   if (SLASHES_AT.test(pathOf(text)) || atBehindDotlessHost(text)) return true
   if (!/^https?:/i.test(text) || !text.includes('\\')) return false
   // As the parser reads it: any run of slashes behind the scheme is the one '//'.
   const read = text.replace(/\\/g, '/').replace(/^(https?:)\/*/i, '$1//')
   return atBehindDotlessHost(read) || (!HOST_WITH_DOT.test(readHost(read)) && SLASHES_AT.test(pathOf(read)))
 }
+
+// What the URL parser drops: blanks and control characters before the URL, and every tab and line break.
+// eslint-disable-next-line no-control-regex -- matching control characters is the point
+const PARSER_DROPS = /^[\u0000-\u0020]+|[\t\n\r]/g
 
 // Sign 2: '//...@'.
 const SLASHES_AT = /\/\/[^/?#]*@/
