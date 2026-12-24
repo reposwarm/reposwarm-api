@@ -10,9 +10,10 @@ const GIT_HOSTS = new Set(['github.com', 'gitlab.com', 'bitbucket.org', 'codeber
  * shared by docKey, which keeps those apart.
  */
 export function repoKey(url: string): string {
+  url = trimmedUrl(url) // a run an older API started can have blanks around its URL
   let host = '', path = url
   try {
-    const u = new URL(trimmedUrl(url)) // a run an older API started can have blanks around its URL
+    const u = new URL(url)
     host = u.hostname
     path = u.pathname
   } catch { /* keep the raw text */ }
