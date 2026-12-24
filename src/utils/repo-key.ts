@@ -304,15 +304,23 @@ export function hasUserinfo(text: string): boolean {
  * '//'; the parser also reads an http, https, ftp, ws or wss URL without it
  * (https:/u:pw@host/o/r, https:u:pw@host/o/r, https:\\u:pw@host/o/r) as
  * https://u:pw@host/o/r, and drops a tab or line break between the slashes
- * of any scheme. Two signs: the parser still reads userinfo in the text
+ * of any scheme. Three signs: the parser still reads userinfo in the text
  * after the cut, or it reads userinfo before the cut and no URL after it
- * (the scp rule of the cut misread https:jo@corp.com:pw@host/o/r).
+ * (the scp rule of the cut misread https:jo@corp.com:pw@host/o/r), or the
+ * text after the cut has the shape user:password@host/path with no '//',
+ * in which the parser reads no user (NO_SLASHES_PASSWORD).
  * Such text is refused where it comes in (/repos).
  */
 export function hasUncutUserinfo(text: string): boolean {
   const shown = withoutUserinfo(text)
-  return readsUserinfo(shown) || (readsUserinfo(text) && !parses(shown))
+  return readsUserinfo(shown) || (readsUserinfo(text) && !parses(shown)) || NO_SLASHES_PASSWORD.test(shown)
 }
+
+// user:password@host/path: 'https://' was forgotten (user:pw@github.com/o/r),
+// or the first part is a scheme with no '//' (ssh:u:pw@host/o/r). The user
+// `git` is no secret: git@host:path and ssh:git@host/path do not match.
+// shortcut: a path with an '@' in its first part (host:~jo@corp.com/r) looks the same and is refused too; a token with no ':' (TOKEN@github.com/o/r) looks like user@host and is not.
+const NO_SLASHES_PASSWORD = /^(?!git@)[^/:]+:\/?(?!git@)[^/]+@[^/@]+\//
 
 function readsUserinfo(text: string): boolean {
   let url: URL
