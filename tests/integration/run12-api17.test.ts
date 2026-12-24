@@ -322,6 +322,7 @@ describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => 
       [`https://u:/${PW}@github.com/o/r`, SHOWN],
       [`https://ghtok/${PW}@github.com/o/r`, SHOWN],
       [`https://tok?${PW}/x@github.com/o/r`, SHOWN],
+      [`https:\\\\ghtok\\${PW}@github.com/o/r//x`, 'https://[redacted]@github.com/o/r//x'],
     ])(`${form}: %s`, async (url, shown) => {
       const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [write({ repo_url: url }), write(url)] } }))
       const [field, alone] = data.events[0].details.input.payloads

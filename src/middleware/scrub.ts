@@ -1,6 +1,6 @@
 import type { Request } from 'express'
 import { isUtf8 } from 'node:buffer'
-import { withoutUserinfo } from '../utils/repo-key.js'
+import { withoutUserinfo, hasRawCredential, behindCredential } from '../utils/repo-key.js'
 
 const REDACTED = '[redacted]'
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
@@ -394,11 +394,17 @@ const noteChange = (ctx: AnswerCtx, inner: AnswerCtx) => { if (inner.changed) ct
 // text it would eat normal words up to a later '@'.
 // shortcut: a password whose start reads as a host (https://a.b/SECRET@host/o/r) stays, as in every answer (see hasRawCredential).
 const URL_KEYS = new Set(['repo_url', 'repoUrl', 'repository_url', 'repository', 'url'])
-const ONE_URL = /^[a-z][a-z0-9+.-]*:\/\/.*$/i
+const ONE_URL = /^[a-z][a-z0-9+.-]*:[/\\].*$/i
 
-/** `url` with its user and password hidden; the user of `//git@` is no secret and stays. */
+/**
+ * `url` with its user and password hidden; the user of `//git@` is no secret and stays.
+ * Runs on text the general rule has cleaned: the cut can take the name of a `token=x`
+ * pair, and the rest of its value would then stay.
+ */
 function hideInRepoUrl(url: string, ctx: AnswerCtx): string {
-  const bare = withoutUserinfo(url)
+  if (!url.includes('@')) return url
+  const scheme = /^\s*[a-z][a-z0-9+.-]*:(?=[/\\])/i.exec(url)?.[0] ?? ''
+  const bare = hasRawCredential(url) ? `${scheme}//${behindCredential(url)}` : withoutUserinfo(url)
   if (bare === url || bare === url.replace('//git@', '//')) return url
   ctx.changed = true
   return bare.replace('//', `//${REDACTED}@`)
@@ -465,7 +471,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
   if (Array.isArray(value)) {
     const inner = scoped(ctx, ctx.ids === 'answer' || ctx.ids === 'events' ? ctx.ids : 'none')
-    const items = value.map(v => answerValue(hideIfOneUrl(v, inner), inner, depth + 1))
+    const items = value.map(v => hideIfOneUrl(answerValue(v, inner, depth + 1), inner))
     noteChange(ctx, inner)
     return items
   }
@@ -481,7 +487,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
       out.push([name, REDACTED])
       ctx.changed = true
     } else if (URL_KEYS.has(key) && typeof v === 'string') {
-      out.push([name, answerString(hideInRepoUrl(v, ctx), ctx, depth + 1)])
+      out.push([name, hideInRepoUrl(answerString(v, ctx, depth + 1), ctx)])
     } else {
       const inner = scoped(ctx, scopeUnder(ctx.ids, key))
       out.push([name, answerValue(v, inner, depth + 1)])
@@ -610,7 +616,7 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
     try { parsed = JSON.parse(body) } catch { ok = false }
     if (ok) {
       const inner: AnswerCtx = { ...ctx, changed: false }
-      const out = answerValue(hideIfOneUrl(parsed, inner), inner, depth)
+      const out = hideIfOneUrl(answerValue(parsed, inner, depth), inner)
       if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
       // What parsing loses (a number past 2^53, a duplicate key) is checked on the text itself.
       const raw: AnswerCtx = { ...ctx, changed: false }
@@ -618,5 +624,5 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       if (!raw.changed) return text
     }
   }
-  return answerString(hideIfOneUrl(text, ctx), ctx, depth)
+  return hideIfOneUrl(answerString(text, ctx, depth), ctx)
 }
