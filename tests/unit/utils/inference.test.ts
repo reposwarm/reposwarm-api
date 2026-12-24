@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime'
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime'
 import { readFileSync, existsSync } from 'fs'
 
 // Mock AWS SDK
@@ -360,6 +360,59 @@ describe('Inference Module', () => {
       expect(result.success).toBe(false)
       expect(result.error).toBe('Inference failed: AccessDeniedException')
       expect(result.error).not.toContain('arn:aws')
+    })
+  })
+
+  // ─── infer() — the model ID of the worker's region ──────────
+
+  describe('infer — Bedrock region profiles', () => {
+    const sentModel = async (region: string | undefined, model: string) => {
+      vi.mocked(global.fetch).mockResolvedValueOnce({
+        ok: true, json: async () => ({ content: [{ text: 'OK' }] }),
+      } as Response)
+      const result = await infer({ prompt: 'Hi', envOverrides: {
+        CLAUDE_CODE_USE_BEDROCK: '1', AWS_BEARER_TOKEN_BEDROCK: 'tok', ANTHROPIC_MODEL: model,
+        ...(region === undefined ? {} : { AWS_REGION: region }),
+      } })
+      const url = String(vi.mocked(global.fetch).mock.calls.at(-1)![0])
+      const sent = decodeURIComponent(url.split('/model/')[1].split('/')[0])
+      expect(result.model).toBe(sent)
+      return sent
+    }
+
+    it.each([
+      ['us-east-1', 'us.anthropic.claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      [undefined, 'us.anthropic.claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      ['us-gov-west-1', 'us.anthropic.claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      ['cn-north-1', 'us.anthropic.claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      ['ca-central-1', 'us.anthropic.claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      ['ca-west-1', 'us.anthropic.claude-haiku-5-5', 'ca.anthropic.claude-haiku-5-5'],
+      ['ca-west-1', 'us.anthropic.claude-opus-5-5', 'us.anthropic.claude-opus-5-5'],
+      ['eu-west-1', 'us.anthropic.claude-haiku-5-5', 'eu.anthropic.claude-haiku-5-5'],
+      ['eu-west-1', 'us.anthropic.claude-fable-5-2', 'global.anthropic.claude-fable-5-2'],
+      ['eu-south-1', 'us.anthropic.claude-fable-5-2', 'eu.anthropic.claude-fable-5-2'],
+      ['ap-northeast-1', 'us.anthropic.claude-opus-4-6-v1', 'global.anthropic.claude-opus-4-6-v1'],
+      ['ap-southeast-1', 'us.anthropic.claude-haiku-5-5', 'global.anthropic.claude-haiku-5-5'],
+      ['me-central-1', 'us.anthropic.claude-haiku-5-5', 'global.anthropic.claude-haiku-5-5'],
+      ['eu-west-1', 'claude-opus-4-6', 'eu.anthropic.claude-opus-4-6-v1'],
+      ['us-east-1', 'claude-haiku-5-5', 'us.anthropic.claude-haiku-5-5'],
+      ['eu-west-1', 'global.anthropic.claude-haiku-5-5', 'global.anthropic.claude-haiku-5-5'],
+      ['eu-west-1', 'anthropic.claude-haiku-5-5', 'anthropic.claude-haiku-5-5'],
+      ['eu-west-1', 'us.anthropic.claude-opus-4-1-20250805-v1:0', 'us.anthropic.claude-opus-4-1-20250805-v1:0'],
+      ['eu-west-1', 'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5',
+        'arn:aws:bedrock:eu-west-1:123456789012:inference-profile/us.anthropic.claude-haiku-5-5'],
+    ])('in %s sends %s as %s', async (region, model, expected) => {
+      expect(await sentModel(region, model)).toBe(expected)
+    })
+
+    it('sends the same ID through the AWS SDK', async () => {
+      const send = vi.fn().mockResolvedValue({ output: { message: { content: [{ text: 'OK' }] } } })
+      vi.mocked(BedrockRuntimeClient).mockImplementation(function () { return { send } as any })
+      const result = await infer({ prompt: 'Hi', envOverrides: {
+        CLAUDE_CODE_USE_BEDROCK: '1', AWS_REGION: 'eu-west-1', ANTHROPIC_MODEL: 'us.anthropic.claude-haiku-5-5',
+      } })
+      expect(ConverseCommand).toHaveBeenLastCalledWith(expect.objectContaining({ modelId: 'eu.anthropic.claude-haiku-5-5' }))
+      expect(result.model).toBe('eu.anthropic.claude-haiku-5-5')
     })
   })
 
