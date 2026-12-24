@@ -96,6 +96,16 @@ const RAW_CREDENTIAL_URLS = [
   'https://u:pw/a@SEKRET99?x//y@github.com/org/repo',
   // A '\\' right behind the scheme's '//': the parser skips it and reads host 'tok'.
   'https://\\tok\\\\SEKRET99@github.com/org/repo',
+  // AUD-API-23: the parser drops blanks before a URL, and a tab or line break anywhere.
+  ' https://tok\\SEKRET99.x?x@github.com/org/repo',
+  '\thttps://tok\\SEKRET99.x?x@github.com/org/repo',
+  'https:/\t/tok/SEKRET99?x@github.com/org/repo',
+  'https:/\n/tok/SEKRET99@github.com/org/repo',
+  '\r\n https:/\r/tok/SEKRET99@github.com/org/repo',
+  // AUD-API-23: no URL, and the cut stops at an '@' inside the password.
+  'https://u:pw\\a@SEKRET99.x?x@github.com/org/repo',
+  'https://u:pw/a@SEKRET99.x?x//y@github.com/org/repo',
+  'https://u:pw/a@SEKRET99.x:99999?x//y@github.com/org/repo',
 ]
 const CLEAN = 'https://github.com/org/repo'
 
@@ -195,6 +205,11 @@ describe('URLs that were accepted and shown safely before are still accepted and
     ['https://u:p@ssSEKRET99@github.com/org/repo', CLEAN],
     ['ssh://git@github.com/org/repo', 'ssh://github.com/org/repo'],
     ['git@github.com:org/repo.git', 'git@github.com:org/repo.git'],
+    // host:path or host:port with a password, that holds an '@' too: cut up to the last '@' before the host.
+    ['u:SEKRET99@github.com:org/repo', 'u@github.com:org/repo'],
+    ['u:p@SEKRET99@github.com:org/repo.git', 'u@github.com:org/repo.git'],
+    ['u:SEKRET99@@:x', 'u@:x'],
+    ['user:p@SEKRET99@git.example:8443/org/repo', 'user@git.example:8443/org/repo'],
     ['https://github.com/org/repo?ref=main', 'https://github.com/org/repo?ref=main'],
     ['https://github.com/org/repo#readme', 'https://github.com/org/repo#readme'],
   ])('%s is stored and answered as %s', async (url, shownUrl) => {
@@ -315,6 +330,72 @@ describe('a url or name whose userinfo sits behind a scheme with no "//" is refu
     expect((await put('old', { enabled: false })).status).toBe(200)
     expect((await patch('old', { enabled: true })).status).toBe(200)
     expect((await put('old', { url: CLEAN })).body.data.url).toBe(CLEAN)
+  })
+})
+
+// AUD-API-22: a password with no '//' before it, in text the URL parser reads
+// no user in: https:// forgotten, a scheme it knows no host for, or a URL it
+// refuses. Every /repos answer showed it.
+describe('a url or name with a password and no "//" is refused, and never repeated (AUD-API-22)', () => {
+  const NO_SCHEME = [
+    'user:SEKRET99@github.com/org/repo',
+    'oauth2:SEKRET99@gitlab.com/org/repo.git',
+    'ssh:u:SEKRET99@host.example/org/repo',
+    'file:u:SEKRET99@host.example/org/repo',
+    'https:/u:SEKRET99@host.example:99999/org/repo',
+    'https:/git:SEKRET99@host.example:org/repo.git',
+    // An '@' in the user (an email) or in the password.
+    'jo@corp.com:SEKRET99@github.com/org/repo',
+    'user:PWPWPW@SEKRET99@github.com/org/repo',
+    // Blanks before it, or a line break inside.
+    ' user:SEKRET99@github.com/org/repo',
+    'user:PWPWPW\nSEKRET99@github.com/org/repo',
+    // No user (an Azure DevOps token), and an email before host:path.
+    ':SEKRET99@dev.azure.com/org/p/_git/r',
+    'jo@corp.com:SEKRET99@git.example:repo.git',
+  ]
+
+  it.each(NO_SCHEME)('POST /repos with url %j: 400 that says how to write it, nothing stored', async (url) => {
+    const res = await post({ name: 'r', url })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toMatch(/^url .*scheme:\/\/user:password@host\/path/)
+    expect(res.text).not.toMatch(SECRET)
+    expect(table).toHaveLength(0)
+  })
+
+  it.each(NO_SCHEME)('PUT and PATCH /repos/:name with url %j: 400, the row keeps its URL, no answer holds the secret', async (url) => {
+    row('r', CLEAN)
+    const answers = [await put('r', { url }), await patch('r', { url })]
+    for (const res of answers) expect(res.status).toBe(400)
+    answers.push(await list(), await one('r'))
+    for (const res of answers) expect(res.text).not.toMatch(SECRET)
+    expect(table[0].url).toBe(CLEAN)
+  })
+
+  it.each(NO_SCHEME)('as the row name (%j): 400, not repeated', async (name) => {
+    row('r', CLEAN)
+    for (const res of [await post({ name, url: CLEAN }), await patch('r', { name })]) {
+      expect(res.status).toBe(400)
+      expect(res.text).not.toMatch(SECRET)
+    }
+    expect(table).toHaveLength(1)
+  })
+
+  it.each([
+    'git@github.com:org/repo.git',
+    'git@github.com:org/repo@v1',
+    'git@gitsrv.example:~jo@corp.com/repo.git',
+    'org-123@github.com:org/repo.git',
+    'github.com:org/repo',
+    'ssh:git@github.com/org/repo',
+    'ssh://git@git.example:2222/org/repo@v1/x',
+    'https://github.com/org/repo@v1/x',
+    'https://github.com:8443/@org/repo',
+    'codecommit::us-east-1://prof@repo',
+    'gitsrv:repo@v1',
+  ])('%j holds no password: still stored', async (url) => {
+    expect((await post({ name: 'r', url })).status).toBe(201)
+    expect(table[0].url).toBe(url)
   })
 })
 
