@@ -577,6 +577,24 @@ describe('scrubAnswer(): a long history keeps what a run page is drawn from', ()
     const texts = out.map(e => JSON.parse(decoded(e.details.input.payloads[0].data)).arch_file_content)
     expect(texts.filter(t => t !== wiki(50_000).arch_file_content)).toEqual([])
   }, 20_000)
+
+  it('a payload whose values are small next to its text stays readable, with only the password hidden', () => {
+    const rows = Array.from({ length: 90_000 }, (_, line) => ({ path: 'main', kind: 'function', lang: 'python', line }))
+    const out = scrubAnswer(payload({ repo_url: URL_PW, rows }))
+    expect(JSON.parse(decoded(out.data))).toEqual({ repo_url: 'https://[redacted]@git.invalid/org/r.git', rows })
+  }, 20_000)
+
+  it('a payload of more than 100,000 strings shows its start', () => {
+    const out = JSON.parse(decoded(scrubAnswer(payload(Array.from({ length: 100_100 }, (_, i) => `item ${i} src/components/foo`))).data))
+    expect(out[0]).toBe('item 0 src/components/foo')
+    expect(out.at(-1)).toBe('[truncated]')
+  }, 20_000)
+
+  it('a short failure message past the limit is not taken for a secret', () => {
+    const message = '50%20done in C:\\new\n' + Array.from({ length: 18 }, (_, i) => `src/components/module${i}/handlers/index.ts`).join('\n')
+    const out = scrubAnswer({ events: [...wikis(40, 600_000), { details: { failure: { message } } }] })
+    expect(out.events[40]).toEqual({ details: { failure: { message } } })
+  }, 20_000)
 })
 
 describe('scrubAnswer(): cost stays bounded', () => {
