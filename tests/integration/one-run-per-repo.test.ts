@@ -330,8 +330,10 @@ describe('blanks around the URL of a start are dropped (AUD-API-25)', () => {
     expect(temporal.starts[0].options.args[0]).toMatchObject({ repo_url: 'https://github.com/o/r' })
   })
 
-  it('a run started with a no-break space behind its URL, open since before this API: 409, no second run', async () => {
-    const url = 'https://github.com/o/r\u00a0'
+  it.each([
+    'https://github.com/o/r\u00a0',
+    'https://github.com:99999/o/r ', // does not parse: keyed as text
+  ])('a run started with %j, open since before this API: 409, no second run', async (url) => {
     registered.pasted = url
     external('investigate-single-pasted-1797328000', { repo_name: 'pasted', repo_url: url })
     expect((await single({ repo_name: 'pasted' })).status).toBe(409)
