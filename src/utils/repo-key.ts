@@ -163,8 +163,9 @@ function docKeyOf(hostname: string, rawPort: string, rawPath: string): string {
  * around it: the worker takes no URL that starts with one, and its daily run
  * none that ends with one. The URL parser drops these too, so the URL reads
  * the same without them. Any other value comes back as it is, also a URL with
- * another kind of blank (a no-break space, a BOM): the parser keeps those, and
- * a cut could make a password that withoutUserinfo hides read as a path.
+ * another kind of blank. With a no-break space or a BOM before it, text is no
+ * URL to the parser, and withoutUserinfo cuts its password whole; without that
+ * blank the password could read as a path and be shown.
  */
 export const trimmedUrl = <T>(url: T): T | string =>
   typeof url === 'string' && /^\s*https?:\/\//i.test(url) && !OTHER_BLANK.test(url) ? url.trim() : url

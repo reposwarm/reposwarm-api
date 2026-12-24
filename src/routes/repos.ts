@@ -62,7 +62,7 @@ async function withHasDocs<T extends { name: string }>(rows: T[], registered?: R
   return rows.map(r => ({ ...r, hasDocs: withDocs.has(r.name) }))
 }
 
-// POST, PUT and PATCH read, check and store a pasted URL without the blanks around it.
+// POST, PUT and PATCH read, check and store a url as trimmedUrl gives it.
 router.use('/repos', (req, _res, next) => {
   if (req.body?.url !== undefined) req.body.url = trimmedUrl(req.body.url)
   next()
