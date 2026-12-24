@@ -410,7 +410,14 @@ function hideInRepoUrl(url: string, ctx: AnswerCtx): string {
   if (shown !== url) ctx.changed = true
   return shown
 }
-const hideIfOneUrl = <T>(v: T, ctx: AnswerCtx): T | string => typeof v === 'string' && ONE_URL.test(v.trim()) ? hideInRepoUrl(v, ctx) : v
+
+/** `value`, already cleaned by the general rule, with the user and password of its repo URLs hidden. */
+function hideRepoUrls(value: unknown, ctx: AnswerCtx, key = ''): unknown {
+  if (typeof value === 'string') return URL_KEYS.has(key) || (key === '' && ONE_URL.test(value.trim())) ? hideInRepoUrl(value, ctx) : value
+  if (value === null || typeof value !== 'object' || isRawJSON(value)) return value
+  if (Array.isArray(value)) return value.map(v => hideRepoUrls(v, ctx))
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, hideRepoUrls(v, ctx, k)]))
+}
 
 // A number JavaScript would write in another way (9007199254740993, 1.0) is kept as the text it was.
 // Node has both parts since 21; the types of TypeScript 5.9 have neither.
@@ -418,9 +425,11 @@ type RawNumber = { rawJSON: string }
 const { rawJSON, isRawJSON } = JSON as unknown as { rawJSON: (text: string) => RawNumber; isRawJSON: (v: unknown) => v is RawNumber }
 const keepDigits = (_key: string, v: unknown, context?: { source: string }) =>
   typeof v === 'number' && context && String(v) !== context.source ? rawJSON(context.source) : v
+/** The value of a JSON text, or undefined when it is none. */
 function parseJson(text: string): unknown {
-  // Nesting of thousands of levels is too deep for the callback; answerValue cuts it anyway.
-  try { return JSON.parse(text, keepDigits) } catch { return JSON.parse(text) }
+  try { return JSON.parse(text, keepDigits) } catch { /* no JSON, or nested too deep for the callback */ }
+  // Nesting of thousands of levels: answerValue cuts it, so its numbers do not matter.
+  try { return JSON.parse(text) } catch { return undefined }
 }
 
 interface AnswerCtx {
@@ -467,7 +476,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
     seen: new Map(),
   }
-  return answerValue(value, ctx, 0) as T
+  return hideRepoUrls(answerValue(value, ctx, 0), ctx) as T
 }
 
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
@@ -483,7 +492,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (depth >= MAX_ANSWER_DEPTH) { ctx.changed = true; return '[truncated]' }
   if (Array.isArray(value)) {
     const inner = scoped(ctx, ctx.ids === 'answer' || ctx.ids === 'events' ? ctx.ids : 'none')
-    const items = value.map(v => hideIfOneUrl(answerValue(v, inner, depth + 1), inner))
+    const items = value.map(v => answerValue(v, inner, depth + 1))
     noteChange(ctx, inner)
     return items
   }
@@ -498,8 +507,6 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
     } else if (secretName(key) && v !== REDACTED && v !== null && typeof v !== 'boolean' && v !== '') {
       out.push([name, REDACTED])
       ctx.changed = true
-    } else if (URL_KEYS.has(key) && typeof v === 'string') {
-      out.push([name, hideInRepoUrl(answerString(v, ctx, depth + 1), ctx)])
     } else {
       const inner = scoped(ctx, scopeUnder(ctx.ids, key))
       out.push([name, answerValue(v, inner, depth + 1)])
@@ -619,19 +626,24 @@ function plainText(s: string, ctx: AnswerCtx, depth: number): string {
 function answerText(text: string, ctx: AnswerCtx, depth: number): string {
   const body = text.replace(/^\uFEFF/, '')
   if (/^\s*[[{"]/.test(body)) {
-    let parsed: unknown, ok = true
-    try { parsed = parseJson(body) } catch { ok = false }
-    if (ok) {
+    const parsed = parseJson(body)
+    if (parsed !== undefined) {
       const inner: AnswerCtx = { ...ctx, changed: false }
-      const out = hideIfOneUrl(answerValue(parsed, inner, depth), inner)
+      const out = answerValue(parsed, inner, depth)
       const shown = inner.changed ? JSON.stringify(out) : body
       // What the values do not show (a number past 2^53, a duplicate key, a name and its
       // secret with a line break between them) is checked on the text itself.
       const masked = plainText(shown, inner, depth)
-      if (!inner.changed) return text
+      // The repo URLs come last: the cut can take the name of a secret that stays behind it.
+      const url: AnswerCtx = { ...ctx, changed: false }
+      const values = masked === shown ? out : parseJson(masked)
+      const cut = hideRepoUrls(values ?? out, url)
+      if (!inner.changed && !url.changed) return text
       ctx.changed = true
-      return masked
+      if (!url.changed) return masked
+      // The mask left no JSON to cut the URL in: hidden whole.
+      return values === undefined ? REDACTED : JSON.stringify(cut)
     }
   }
-  return hideIfOneUrl(answerString(text, ctx, depth), ctx)
+  return hideRepoUrls(answerString(text, ctx, depth), ctx) as string
 }
