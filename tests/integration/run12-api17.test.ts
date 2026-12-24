@@ -279,6 +279,65 @@ describe('R12-1: the history answer holds no URL secret, also decoded', () => {
 })
 
 // Found by a blind helper probe of the first version: base64 a reader can still decode.
+// AUD-API-27: a password with a raw '/', space or tab. The text rule stops at
+// those signs (else it would eat normal text), so the places that hold a repo
+// URL are cleaned as one URL.
+describe('AUD-API-27: a repo URL whose password was not percent-encoded', () => {
+  const RAW = [`https://u:pw/${PW}@github.com/o/r`, `https://u:p ${PW}@github.com/o/r`, `https://u:p\t${PW}@github.com/o/r`, ` https://u:pw/${PW}@github.com/o/r`]
+  const SHOWN = 'https://[redacted]@github.com/o/r'
+  const forms: [string, (v: unknown) => unknown, (p: any) => any][] = [
+    ['base64', payload, p => JSON.parse(decoded(p.data))],
+    ['shorthand', v => v, p => p],
+  ]
+
+  for (const [form, write, read] of forms) {
+    it.each(['repo_url', 'repoUrl', 'repository_url', 'repository', 'url'])(`${form}: the field %s`, async key => {
+      for (const url of RAW) {
+        const input = { repo_name: 'x', nested: [{ [key]: url }], [key]: url }
+        const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads: [write(input)] } }))
+        const out = read(data.events[0].details.input.payloads[0])
+        expect(leaks(data)).toEqual([])
+        expect(out[key].trim()).toBe(SHOWN)
+        expect(out.nested[0][key].trim()).toBe(SHOWN)
+        expect(out.repo_name).toBe('x')
+      }
+    })
+
+    it(`${form}: the clone step's arguments, where the URL is a payload by itself`, async () => {
+      for (const url of RAW) {
+        const data = await getHistory(ev('15', 'E', 'activityTaskScheduledEventAttributes', { input: { payloads: [write(url), write('x')] } }))
+        const [first, second] = data.events[0].details.input.payloads
+        expect(leaks(data)).toEqual([])
+        expect(read(first).trim()).toBe(SHOWN)
+        expect(read(second)).toBe('x')
+      }
+    })
+
+    it.each([
+      'https://github.com/o/r', 'https://github.com/o/r@v1', 'https://git.example/~jo@corp.com/r', 'https://git.example:8443/o/r?by=jo@corp.com',
+      'ssh://git@github.com/o/r', 'git@github.com:o/r.git', 'owner/repo', '',
+    ])(`${form}: %s stays as it is`, async url => {
+      const payloads = [write({ repo_url: url, repository: url }), write(url)]
+      const data = await getHistory(ev('1', 'E', 'workflowExecutionStartedEventAttributes', { input: { payloads } }))
+      expect(data.events[0].details.input.payloads).toEqual(payloads)
+    })
+  }
+
+  it('normal text with a URL and a later @ stays as it is', async () => {
+    const texts = ['clone of https://github.com: failed, ask jo@corp.com', 'https://a.b/c\n// by jo@corp.com', 'see https://h.invalid/x and mail a@b.c']
+    const payloads = texts.flatMap(t => [payload(t), payload({ message: t }), t])
+    const data = await getHistory(ev('1', 'E', 'activityTaskCompletedEventAttributes', { result: { payloads }, failure: { message: texts[0] } }))
+    expect(data.events[0].details).toEqual({ result: { payloads }, failure: { message: texts[0] } })
+  })
+
+  it('the run itself (GET /workflows/:id) hides it too', async () => {
+    mockFetch.mockResolvedValue({ ok: true, status: 200, json: async () => ({ workflowExecutionInfo: { status: 'Running' }, input: { payloads: [payload({ repo_url: RAW[0] })] } }) })
+    const res = await request.get('/v1/workflows/w1').set(AUTH)
+    expect(res.status).toBe(200)
+    expect(leaks(res.body)).toEqual([])
+  })
+})
+
 describe('R12-1: base64 and text a reader can still decode', () => {
   // Not URL_PW: API17_B64_SECRET is base64 of it, so the env rule alone would hide it.
   const PW2 = 'FakePw2-api17-9876543210'

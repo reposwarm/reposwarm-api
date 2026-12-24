@@ -1132,6 +1132,14 @@ describe('the start lease', () => {
     expect(openRuns()).toHaveLength(1)
   })
 
+  it('a failed lease end logs no password that holds a raw / (AUD-API-27)', async () => {
+    temporal.leaseStepFaults = { end: 'throttle' }
+    expect((await single({ repo_name: 'p', repo_url: 'https://u:pw/SEKRET99@github.com/o/r' })).status).toBe(202)
+    expect(logged.join('\n')).toContain('Could not end a start lease')
+    expect(logged.join('\n')).toContain('github.com/o/r')
+    expect(logged.join('\n')).not.toMatch(/SEKRET99/i)
+  })
+
   it('lease items are never repo rows (sort key -1, not 0)', async () => {
     await single({ repo_name: 'is-odd' })
     for (const [, item] of temporal.leases) expect(item.analysis_timestamp).toBe(-1)
