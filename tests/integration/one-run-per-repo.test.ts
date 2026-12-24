@@ -362,6 +362,32 @@ describe('a start by a name that holds a password with no "//" is refused, and n
   })
 })
 
+// AUD-API-21: a daily answer names each repo as the caller did. A URL that
+// does not parse (a raw '/' in the password), or whose '@' is past the point
+// long names are cut at, kept its password there.
+describe('a daily answer never repeats the password of a listed URL (AUD-API-21)', () => {
+  it.each([
+    'https://u:pw/SEKRETSEKRET@github.com/org/repo',
+    'https://u:pw/SEKRETSEKRET@github.com/org/re%25po',
+    'https://u:SEKRETSEKRET@github.com:99999/org/repo',
+    `https://u:${'SEKRETSEKRET'.repeat(20)}@github.com:99999/org/repo`,
+  ])('%s: rejected, in the error and in runs without the password', async (url) => {
+    const res = await daily({ repos: [url] })
+    expect(res.status).toBe(400)
+    expect(res.body.data.runs[0]).toMatchObject({ repo: expect.stringMatching(/github\.com/), status: 'rejected' })
+    expect(res.text).not.toMatch(/SEKRETSEKRET/)
+    expect(logged.join('\n')).not.toMatch(/SEKRETSEKRET/)
+  })
+
+  it('a URL listed twice: duplicates_removed and the started run name it without the password', async () => {
+    const url = 'https://u:SEKRETSEKRET@github.com/org/repo'
+    const res = await daily({ repos: [url, url] })
+    expect(res.status).toBe(202)
+    expect(res.body.data.duplicates_removed).toHaveLength(1)
+    expect(res.text).not.toMatch(/SEKRETSEKRET/)
+  })
+})
+
 describe('R3-1: one run per repo on /investigate/single', () => {
   it('a second start 29 s later answers 409 naming the running workflow and run', async () => {
     const first = await single({ repo_name: 'is-odd' })
