@@ -286,7 +286,7 @@ export function withoutUserinfo(text: string): string {
   let out = text.replace(/\/\/[^/?#]*@/g, '//')
   const from = out.indexOf('//'), at = out.lastIndexOf('@')
   if (from >= 0 && at > from && !parses(out)) out = out.slice(0, from + 2) + out.slice(at + 1)
-  return out.replace(/^([^@/\s:]+):[^@/\s]*@(?=[^:/\s]+:)/, '$1@')
+  return out.replace(/^([^@/\s:]+):[^/\s]*@(?=[^@:/\s]+:)/, '$1@')
 }
 
 function parses(url: string): boolean {
@@ -316,11 +316,12 @@ export function hasUncutUserinfo(text: string): boolean {
   return readsUserinfo(shown) || (readsUserinfo(text) && !parses(shown)) || NO_SLASHES_PASSWORD.test(shown)
 }
 
-// user:password@host/path: 'https://' was forgotten (user:pw@github.com/o/r),
-// or the first part is a scheme with no '//' (ssh:u:pw@host/o/r). The user
-// `git` is no secret: git@host:path and ssh:git@host/path do not match.
-// shortcut: a path with an '@' in its first part (host:~jo@corp.com/r) looks the same and is refused too; a token with no ':' (TOKEN@github.com/o/r) looks like user@host and is not.
-const NO_SLASHES_PASSWORD = /^(?!git@)[^/:]+:\/?(?!git@)[^/]+@[^/@]+\//
+// user:password@host/path, also with no user or with a ':' behind the host:
+// 'https://' was forgotten (user:pw@github.com/o/r, :pw@github.com/o/r), or
+// the first part is a scheme with no '//' (ssh:u:pw@host/o/r). The user `git`
+// is no secret: git@host:path and ssh:git@host/path do not match.
+// shortcut: a path with an '@' in its first part (host:~jo@corp.com/r) looks the same and is refused too; a token with no ':' (TOKEN@github.com/o/r), a password with a raw '/', and one behind git@ (git@u:pw@host/o/r) look like harmless text and are not.
+const NO_SLASHES_PASSWORD = /^(?!git@)[^/:]*:\/?(?!git@)[^/]+@[^/@:]+[/:]/
 
 function readsUserinfo(text: string): boolean {
   let url: URL
