@@ -328,9 +328,10 @@ describe('a url that is not a string is refused (AUD-API-19)', () => {
 // AUD-API-25: a URL pasted with blanks around it was stored as sent. No start
 // works for a URL with a blank before it, and the daily run refuses both.
 describe('blanks around an http(s) url are not stored (AUD-API-25)', () => {
-  const PASTED = [` ${CLEAN}`, `${CLEAN} `, `\t${CLEAN}\r\n`, `\u00a0${CLEAN}`]
+  const PASTED = [` ${CLEAN}`, `${CLEAN} `, `\t${CLEAN}\r\n`, `\u00a0${CLEAN}`, ' HTTPS://github.com/org/repo']
 
   it.each(PASTED)('POST, PUT and PATCH /repos with url %j: stored, answered and labelled as the clean URL', async (url) => {
+    const CLEAN = url.trim()
     const made = await post({ name: 'r', url })
     expect(made.status).toBe(201)
     expect(made.body.data).toMatchObject({ url: CLEAN, source: 'GitHub' })
@@ -358,6 +359,18 @@ describe('blanks around an http(s) url are not stored (AUD-API-25)', () => {
       row('old', old)
       expect((await send('old', { url: old, enabled: false })).status).toBe(200)
       expect(table[0].url).toBe(old.trim())
+      expect((await send('old', { enabled: true })).status).toBe(200)
+    }
+  })
+
+  it('a row stored with blanks before is read without them, and keeps its own label when its URL is sent back', async () => {
+    const old = ' https://gitlab.corp/g/r '
+    for (const send of [put, patch]) {
+      table.length = 0
+      table.push({ repository_name: 'old', analysis_timestamp: 0, url: old, source: 'GitLab', enabled: true })
+      expect((await one('old')).body.data).toMatchObject({ url: old.trim(), source: 'GitLab' })
+      expect((await send('old', { url: old, enabled: false })).body.data).toMatchObject({ url: old.trim(), source: 'GitLab' })
+      expect(table[0].source).toBe('GitLab')
     }
   })
 })
