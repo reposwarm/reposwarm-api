@@ -221,7 +221,7 @@ A JSON error answer (any 4xx or 5xx) looks like this, whatever `NODE_ENV` is:
 - Messages written by the routes (400, 401, 404, 409) are unchanged, e.g. `"name and url are required"`. Only `requestId` is added.
 - A 5xx says `"Internal server error"`, unless the route names the failure itself, e.g. `"GitHub API error 401"` or `"Failed to restart ui"`. No answer carries a stack trace, a server file path, an upstream service's reply or a request header value.
 - Request body errors get fixed text: `"Request body is not valid JSON"` (400), `"Request body is too large"` (413), `"Unsupported charset"` (415).
-- The API reads a body only as JSON. A body sent with no `Content-Type: application/json` (plain `curl -d` sends a form) answers `415 "The request body was not read: send it as JSON, …"` and nothing is done. With `curl`, add `-H 'Content-Type: application/json'`. A request with no body needs no such header. `GET /health` ignores a body.
+- The API reads a body only as JSON. A body sent with no `Content-Type: application/json` (plain `curl -d` sends a form) answers `415 "The request body was not read: send it as JSON, …"` and nothing is done. With `curl`, add `-H 'Content-Type: application/json'`. A request with no body needs no such header. `GET /health` ignores a body that is not JSON.
 - An unknown route answers `404 { "error": "Not found", "requestId": … }`.
 - Two answers keep their own shape: `/ask` and `/ask/arch` answer `{ "data": { "success": false, "error": … } }` (on askbox failures `data` also has `requestId`), and `GET /wiki/:repo/raw` answers a plain-text 404.
 - The full detail is in the server log under the same `requestId`. There is no switch to put it in the answer; for local debugging read the log (`LOG_LEVEL=debug` for more).
