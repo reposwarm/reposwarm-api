@@ -68,13 +68,14 @@ router.get('/repos', async (_req, res) => {
 })
 
 router.post('/repos', async (req, res) => {
-  const { name, url, source, enabled } = req.body
+  const { name, url, source, enabled } = req.body ?? {}
   if (!name || !url) {
     res.status(400).json({ error: 'name and url are required' })
     return
   }
   // The one rule (nameRuleError in utils/repo-key.ts).
-  const ruleError = typeof name === 'string' ? (nameHoldsCredential(name) ? NAME_USERINFO : nameRuleError(name, url)) : undefined
+  const ruleError = typeof name !== 'string' ? 'name must be a string'
+    : nameHoldsCredential(name) ? NAME_USERINFO : nameRuleError(name, url)
   const error = ruleError ?? urlError(url)
   if (error) { res.status(400).json({ error }); return }
   await dynamodb.putRepo({ name, url, source, enabled })
@@ -99,7 +100,7 @@ router.put('/repos/:name', async (req, res) => {
     const error = nameRuleError(req.params.name, req.body.url) ?? urlError(req.body.url)
     if (error) { res.status(400).json({ error }); return }
   }
-  const updates = withLabel(repo, req.body)
+  const updates = withLabel(repo, req.body ?? {})
   await dynamodb.updateRepo(req.params.name, updates)
   res.json({ data: shown({ ...repo, ...updates }) })
 })

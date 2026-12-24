@@ -232,6 +232,35 @@ describe('URLs that were accepted and shown safely before are still accepted and
   })
 })
 
+// AUD-API-26: no body at all was a 500, and a name that is no string reached the table.
+describe('a request with no body, or a name that is not a string (AUD-API-26)', () => {
+  it('POST /repos with no body: 400 that names what is missing', async () => {
+    const res = await request.post('/v1/repos').set(AUTH)
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('name and url are required')
+    expect(table).toHaveLength(0)
+  })
+
+  it('PUT and PATCH /repos/:name with no body: 200, the row is unchanged', async () => {
+    row('r', CLEAN)
+    for (const res of [await request.put('/v1/repos/r').set(AUTH), await request.patch('/v1/repos/r').set(AUTH)]) {
+      expect(res.status).toBe(200)
+      expect(res.body.data).toMatchObject({ name: 'r', url: CLEAN, enabled: true })
+    }
+    expect(table[0]).toMatchObject({ repository_name: 'r', url: CLEAN, enabled: true })
+    expect((await request.put('/v1/repos/none').set(AUTH)).status).toBe(404)
+  })
+
+  it.each([
+    ['a number', 5], ['true', true], ['an object', { a: 1 }], ['an array', ['https://u:SEKRET99@github.com/org/repo']],
+  ])('POST /repos with %s as name: 400 "name must be a string", nothing stored', async (_label, name) => {
+    const res = await post({ name, url: CLEAN })
+    expect(res.status).toBe(400)
+    expect(res.body.error).toBe('name must be a string')
+    expect(table).toHaveLength(0)
+  })
+})
+
 // AUD-API-18: the URL parser reads a special-scheme URL with no '//' behind
 // its scheme (https:/u:pw@host, https:u:pw@host, https:\\u:pw@host) as
 // https://u:pw@host, but the userinfo cut needs the '//': the password stayed
