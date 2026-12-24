@@ -157,6 +157,14 @@ function docKeyOf(hostname: string, rawPort: string, rawPath: string): string {
   return `${host}${port ? `:${port}` : ''}${path}`
 }
 
+/**
+ * An http(s) URL without the blanks and line breaks a paste leaves around it:
+ * the worker takes no URL that starts with one, and its daily run none that
+ * ends with one. Any other value comes back as it is.
+ */
+export const trimmedUrl = <T>(url: T): T | string =>
+  typeof url === 'string' && /^\s*https?:\/\//i.test(url) ? url.trim() : url
+
 export const looksLikeUrl = (s: string) => /^(https?:\/\/|git@)/i.test(s)
 
 // ─── The one rule for names that stand for a repository ────────────────
