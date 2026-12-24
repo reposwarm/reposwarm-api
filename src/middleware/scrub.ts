@@ -1,5 +1,6 @@
 import type { Request } from 'express'
 import { isUtf8 } from 'node:buffer'
+import { withoutUserinfo, hasRawCredential, behindCredential } from '../utils/repo-key.js'
 
 const REDACTED = '[redacted]'
 const SECRET_ENV = /TOKEN|SECRET|PASSWORD|API_KEY|ACCESS_KEY|_PAT$/i
@@ -369,6 +370,16 @@ const MAX_ANSWER_DEPTH = 64
 // the decoding of base64 inside base64.
 const MAX_ANSWER_STRINGS = 100_000
 const MAX_ANSWER_CHARS = 8 * 1024 * 1024
+// The second check of a payload whose values changed (its whole text and the other base64
+// offsets) has a limit of its own, so it never makes the answer show less. It reads each
+// payload several times, hence 5 times the size; past it, such a payload is '[redacted]'.
+const RECHECK = 5
+// Not cut past those limits: a string of the answer itself (not one out of a decoded payload) of
+// at most SHORT_CHARS. The ids, times, types and names of a run's events are such, and a reader
+// fails without them. Each is still checked, within SHORT_BUDGET of its own.
+const SHORT_CHARS = 1024
+// 32 times: text with `%20`, backslashes and paths is read in several forms and at 4 offsets.
+const SHORT_BUDGET = { strings: 500, chars: 32 * SHORT_CHARS }
 // The id a client opens, watches and stops a run by. Only URL userinfo is hidden in
 // it: any other change (a repo named `sk-learn-pipeline` reads as a token) breaks the run's links.
 // It is Temporal's own id only where Temporal puts one: in the answer's own object (or
@@ -383,9 +394,57 @@ function scopeUnder(scope: IdScope, key: string): IdScope {
   if ((scope === 'answer' || scope === 'own') && key.endsWith('Execution')) return 'own'
   return 'none'
 }
+/** `ctx` for the second check of a payload that changed: it counts toward its own limit. */
+const secondCheck = (ctx: AnswerCtx): AnswerCtx => ({ ...ctx, left: ctx.recheck })
 /** `ctx` for a value one level down; what it changes is noted on `ctx` by `noteChange`. */
 const scoped = (ctx: AnswerCtx, ids: IdScope): AnswerCtx => ids === ctx.ids ? ctx : { ...ctx, ids, changed: false }
 const noteChange = (ctx: AnswerCtx, inner: AnswerCtx) => { if (inner.changed) ctx.changed = true }
+
+// The fields that hold a repo URL in the runs of the API and the worker. They, and a URL that
+// is a payload or list item by itself (the clone step's first argument), are read as one URL,
+// so a password with a raw '/', space or tab is hidden too. USERINFO stops at those signs: in
+// text it would eat normal words up to a later '@'.
+// shortcut: a password whose start reads as a host (https://a.b/SECRET@host/o/r) stays, as in every answer (see hasRawCredential).
+const URL_KEYS = new Set(['repo_url', 'repoUrl', 'repository_url', 'repository', 'url'])
+const ONE_URL = /^[a-z][a-z0-9+.-]*:[/\\].*$/i
+
+/**
+ * `url` with its user and password hidden; the user of `//git@` is no secret and stays.
+ * Runs on text the general rule has cleaned: the cut can take the name of a `token=x`
+ * pair, and the rest of its value would then stay.
+ */
+function hideInRepoUrl(url: string, ctx: AnswerCtx): string {
+  if (!url.includes('@')) return url
+  const scheme = /^\s*[a-z][a-z0-9+.-]*:(?=[/\\])/i.exec(url)?.[0] ?? ''
+  const bare = hasRawCredential(url) ? `${scheme}//${behindCredential(url)}` : withoutUserinfo(url)
+  if (bare === url || bare === url.replace('//git@', '//')) return url
+  const shown = bare.replace('//', `//${REDACTED}@`)
+  if (shown !== url) ctx.changed = true
+  return shown
+}
+
+/** `value`, already cleaned by the general rule, with the user and password of its repo URLs hidden. */
+function hideRepoUrls(value: unknown, ctx: AnswerCtx, key = ''): unknown {
+  if (typeof value === 'string') return URL_KEYS.has(key) || (key === '' && ONE_URL.test(value.trim())) ? hideInRepoUrl(value, ctx) : value
+  if (value === null || typeof value !== 'object' || isRawJSON(value)) return value
+  if (Array.isArray(value)) return value.map(v => hideRepoUrls(v, ctx))
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, hideRepoUrls(v, ctx, k)]))
+}
+
+// A number JavaScript would write in another way (9007199254740993, 1.0) is kept as the text it was.
+// Node has both parts since 21; the types of TypeScript 5.9 have neither.
+type RawNumber = { rawJSON: string }
+const { rawJSON, isRawJSON } = JSON as unknown as { rawJSON: (text: string) => RawNumber; isRawJSON: (v: unknown) => v is RawNumber }
+const keepDigits = (_key: string, v: unknown, context?: { source: string }) =>
+  typeof v === 'number' && context && String(v) !== context.source ? rawJSON(context.source) : v
+/** The value of a JSON text, or undefined when it is none. */
+function parseJson(text: string): unknown {
+  try { return JSON.parse(text, keepDigits) } catch { /* no JSON, or nested too deep for the callback */ }
+  // Nesting of thousands of levels: answerValue cuts it, so its numbers do not matter.
+  try { return JSON.parse(text) } catch { return undefined }
+}
+
+type Budget = { strings: number; chars: number }
 
 interface AnswerCtx {
   clean: (s: string) => string
@@ -394,7 +453,11 @@ interface AnswerCtx {
   changed: boolean
   /** Where a `workflowId` key is Temporal's own id (see ID_KEY). */
   ids: IdScope
-  left: { strings: number; chars: number }
+  /** True for text decoded from base64. */
+  decoded: boolean
+  left: Budget
+  /** What `left` is for the second check of a payload that changed (see RECHECK). */
+  recheck: Budget
   seen: Map<string, { out: string; changed: boolean }>
 }
 
@@ -402,6 +465,8 @@ interface AnswerCtx {
  * A copy of `value` (a JSON answer built from Temporal data) where the scrub() rule
  * hides secrets also in forms a reader can decode:
  * - every string and key gets the rule, also its JSON-unescaped form (`\/`, `@`);
+ * - a field that holds a repo URL (URL_KEYS), and a URL that is a payload by itself, is
+ *   hidden up to the last '@' of its user part, also when the password holds a raw '/';
  * - a string that is wholly base64 (a payload's `data`, metadata, memo, header, search
  *   attribute, failure details) is decoded; the decoded text, or each string and key of
  *   it when it is JSON, gets this same treatment; a payload that changed is encoded
@@ -415,7 +480,8 @@ interface AnswerCtx {
  *   `"token": "x"` in plain text.
  * A string longer than MAX_SCRUB_CHARS comes back whole when nothing in it is hidden,
  * else as scrub() gives it (masked, cut). Values nested deeper than MAX_ANSWER_DEPTH,
- * and strings past MAX_ANSWER_STRINGS or MAX_ANSWER_CHARS, are '[truncated]'.
+ * and strings past MAX_ANSWER_STRINGS or MAX_ANSWER_CHARS, are '[truncated]' (short strings
+ * outside a decoded payload are not, see SHORT_CHARS).
  */
 export function scrubAnswer<T>(value: T, req?: Request): T {
   const secrets = secretsFor(req)
@@ -426,16 +492,18 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     window: Math.max(window, 1024),
     changed: false,
     ids: 'answer',
+    decoded: false,
     left: { strings: MAX_ANSWER_STRINGS, chars: MAX_ANSWER_CHARS },
+    recheck: { strings: RECHECK * MAX_ANSWER_STRINGS, chars: RECHECK * MAX_ANSWER_CHARS },
     seen: new Map(),
   }
-  return answerValue(value, ctx, 0) as T
+  return hideRepoUrls(answerValue(value, ctx, 0), ctx) as T
 }
 
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
   if (typeof value === 'string') return answerString(value, ctx, depth)
-  if (typeof value === 'number') {
-    const digits = String(value)
+  if (typeof value === 'number' || isRawJSON(value)) {
+    const digits = String(typeof value === 'number' ? value : Number(value.rawJSON))
     // Through answerString, so numbers share its memo and its budget.
     if (answerString(digits, ctx, depth) === digits) return value
     ctx.changed = true
@@ -457,7 +525,7 @@ function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {
       const id = hideUserinfo(v)
       out.push([name, id])
       if (id !== v) ctx.changed = true
-    } else if (secretName(key) && v !== null && typeof v !== 'boolean' && v !== '') {
+    } else if (secretName(key) && v !== REDACTED && v !== null && typeof v !== 'boolean' && v !== '') {
       out.push([name, REDACTED])
       ctx.changed = true
     } else {
@@ -490,8 +558,13 @@ function cleanAll(s: string, ctx: AnswerCtx): string {
 function answerString(s: string, ctx: AnswerCtx, depth: number): string {
   const known = s.length <= 256 ? ctx.seen.get(s) : undefined
   if (known) { if (known.changed) ctx.changed = true; return known.out }
-  if (--ctx.left.strings < 0 || (ctx.left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
-  const inner: AnswerCtx = { ...ctx, changed: false }
+  const isShort = !ctx.decoded && s.length <= SHORT_CHARS
+  const nearLimit = [ctx.left, ctx.recheck].some(b => b.strings < SHORT_BUDGET.strings || b.chars < SHORT_BUDGET.chars)
+  const own = isShort && nearLimit
+  const left = own ? { ...SHORT_BUDGET } : ctx.left
+  const recheck = own ? left : ctx.recheck
+  if (--left.strings < 0 || (left.chars -= s.length) < 0) { ctx.changed = true; return '[truncated]' }
+  const inner: AnswerCtx = { ...ctx, left, recheck, changed: false }
   let out: string
   if (s.length >= 4 && s.length % 4 !== 1 && BASE64.test(s)) out = wholeBase64(s, inner, depth)
   else if (/\s/.test(s) && /^[A-Za-z0-9+/_=\s-]+$/.test(s)) {
@@ -504,7 +577,8 @@ function answerString(s: string, ctx: AnswerCtx, depth: number): string {
     if (out === REDACTED) inner.changed = true
   } else out = plainText(s, inner, depth)
   if (inner.changed) ctx.changed = true
-  if (s.length <= 256 && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
+  // Not when the limit was reached: `out` may be hidden for that alone.
+  if (s.length <= 256 && [left, recheck].every(b => b.chars >= 0 && b.strings >= 0) && ctx.seen.size < 10_000) ctx.seen.set(s, { out, changed: inner.changed })
   return out
 }
 
@@ -516,18 +590,13 @@ function wholeBase64(s: string, ctx: AnswerCtx, depth: number, textRule = true):
   const plain = textRule ? cleanAll(s, ctx) : s
   const bytes = decodeAt(s, 0)
   const utf8 = isUtf8(bytes)
-  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none', decoded: true }
   const masked = answerText(bytes.toString(utf8 ? 'utf8' : 'latin1'), inner, depth + 1)
-  if (plain === s && !inner.changed) {
-    // Its bytes at another offset (a string with a char in front) hide nothing either.
-    if (!offsetHit(s, ctx, depth)) return s
-    ctx.changed = true
-    return REDACTED
-  }
+  // A secret in the base64 text itself, or in its bytes at another offset (a string with a
+  // char in front): what is left of it may still decode, so it is hidden whole.
+  if (plain !== s || offsetHit(s, inner.changed ? secondCheck(ctx) : ctx, depth)) { ctx.changed = true; return REDACTED }
+  if (!inner.changed) return s
   ctx.changed = true
-  // A secret in the base64 text itself: what is left of it may still decode (at
-  // another offset), so it is hidden whole.
-  if (plain !== s) return REDACTED
   let encoded = Buffer.from(masked, utf8 ? 'utf8' : 'latin1').toString('base64')
   if (/[-_]/.test(s)) encoded = encoded.replace(/\+/g, '-').replace(/\//g, '_')
   // Unpadded only when the input shows it is: a length no padded base64 has, or URL-safe.
@@ -545,7 +614,7 @@ function offsetHit(run: string, ctx: AnswerCtx, depth: number): boolean {
 function bytesHit(bytes: Buffer, ctx: AnswerCtx, depth: number): boolean {
   if (bytes.length < 6) return false
   if ((ctx.left.chars -= bytes.length) < 0) return true
-  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none' }
+  const inner: AnswerCtx = { ...ctx, changed: false, ids: 'none', decoded: true }
   const text = asText(bytes)
   if (isUtf8(bytes) && !CONTROL.test(text)) answerText(text, inner, depth + 1)
   else plainText(text, inner, depth + 1)
@@ -584,17 +653,28 @@ function plainText(s: string, ctx: AnswerCtx, depth: number): string {
 function answerText(text: string, ctx: AnswerCtx, depth: number): string {
   const body = text.replace(/^\uFEFF/, '')
   if (/^\s*[[{"]/.test(body)) {
-    let parsed: unknown, ok = true
-    try { parsed = JSON.parse(body) } catch { ok = false }
-    if (ok) {
+    const parsed = parseJson(body)
+    if (parsed !== undefined) {
       const inner: AnswerCtx = { ...ctx, changed: false }
       const out = answerValue(parsed, inner, depth)
-      if (inner.changed) { ctx.changed = true; return JSON.stringify(out) }
-      // What parsing loses (a number past 2^53, a duplicate key) is checked on the text itself.
-      const raw: AnswerCtx = { ...ctx, changed: false }
-      plainText(body, raw, depth)
-      if (!raw.changed) return text
+      // A blank behind each string, so that `"https://h","by":"jo@corp.com"` is not read as one URL.
+      // Not behind an escaped quote: that one is inside a string, maybe inside a password.
+      const shown = inner.changed ? JSON.stringify(out).replace(/(?<!\\)"(?=[,:}\]])/g, '" ') : body
+      // What the values do not show (a number past 2^53, a duplicate key, a name and its
+      // secret with a line break between them) is checked on the text itself.
+      const whole = inner.changed ? secondCheck(inner) : inner
+      const masked = plainText(shown, whole, depth)
+      noteChange(inner, whole)
+      // The repo URLs come last: the cut can take the name of a secret that stays behind it.
+      const url: AnswerCtx = { ...ctx, changed: false }
+      const values = masked === shown ? out : parseJson(masked)
+      const cut = hideRepoUrls(values ?? out, url)
+      if (!inner.changed && !url.changed) return text
+      ctx.changed = true
+      // A mask can leave no JSON: then it is shown as it is, or hidden whole when a URL is to be cut in it.
+      if (values === undefined) return url.changed ? REDACTED : masked
+      return JSON.stringify(cut)
     }
   }
-  return answerString(text, ctx, depth)
+  return hideRepoUrls(answerString(text, ctx, depth), ctx) as string
 }
