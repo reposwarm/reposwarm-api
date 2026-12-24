@@ -208,6 +208,7 @@ describe('URLs that were accepted and shown safely before are still accepted and
     // host:path or host:port with a password, that holds an '@' too: cut up to the last '@' before the host.
     ['u:SEKRET99@github.com:org/repo', 'u@github.com:org/repo'],
     ['u:p@SEKRET99@github.com:org/repo.git', 'u@github.com:org/repo.git'],
+    ['u:SEKRET99@@:x', 'u@:x'],
     ['user:p@SEKRET99@git.example:8443/org/repo', 'user@git.example:8443/org/repo'],
     ['https://github.com/org/repo?ref=main', 'https://github.com/org/repo?ref=main'],
     ['https://github.com/org/repo#readme', 'https://github.com/org/repo#readme'],
