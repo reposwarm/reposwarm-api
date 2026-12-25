@@ -453,11 +453,30 @@ describe('AUD-API-30: a secret on the line after its name, in a text with Window
   it.each([
     ['alone', {}],
     ['next to a value that is hidden', { repo_url: 'https://u:pw@github.com/o/r' }],
+    ['in a payload whose text is masked in another place', { site: 'https://h.invalid', by: 'jo@corp.com' }],
   ])('it is hidden: %s', (_name, more) => {
     const out = shown({ ...more, t: 'DB_PASSWORD=\r\nHunter2x9Q7\r\nend' })
-    expect(out).toContain('DB_PASSWORD=')
-    expect(out).toContain('end')
     expect(out).not.toContain('Hunter2x9Q7')
+    expect(JSON.parse(out).t).toBe('DB_PASSWORD=\n[redacted]\nend')
+  })
+
+  it('a heading that reads as a secret name does not uncover the line below it', () => {
+    expect(shown({ t: 'API keys:\r\nDB_PASSWORD: Hunter2x9Q7' })).not.toContain('Hunter2x9Q7')
+  })
+
+  it('payloads in payloads do not make it slow', () => {
+    let v: object = { t: 'a\r\nb' }
+    for (let i = 0; i < 9; i++) v = { t: 'x\r\ny', p: b64(v) }
+    const start = performance.now()
+    expect(shown(v)).toBe(JSON.stringify(v))
+    expect(performance.now() - start).toBeLessThan(2000)
+  })
+
+  it('a known secret that holds an escaped line end itself is still found', () => {
+    process.env.API30_PEM_SECRET = 'MIIfake+/line1\\r\\nline2=='
+    try {
+      expect(shown({ t: 'x MIIfake+/line1\r\nline2==' })).not.toContain('line1')
+    } finally { delete process.env.API30_PEM_SECRET }
   })
 
   it('normal text keeps its line ends', () => {

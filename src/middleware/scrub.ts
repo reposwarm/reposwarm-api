@@ -663,8 +663,17 @@ function answerText(text: string, ctx: AnswerCtx, depth: number): string {
       // What the values do not show (a number past 2^53, a duplicate key, a name and its
       // secret with a line break between them) is checked on the text itself.
       const whole = inner.changed ? secondCheck(inner) : inner
-      const masked = plainText(shown, whole, depth)
+      let masked = plainText(shown, whole, depth)
       noteChange(inner, whole)
+      // Once more with each `\r\n` read as `\n`: the rule finds a secret behind one escape
+      // (`PASSWORD=\nx`), not behind two. After the first read, so that hides no less than before.
+      const unix = masked.replace(/(?<!\\)\\r(?=\\n)/g, '')
+      const again = unix === masked ? unix : cleanAll(unix, inner)
+      if (again !== unix) {
+        // The rule took the `n` of `\n` with the secret; put back, the payload is still JSON.
+        masked = again.replace(/(?<!\\)\\(?=\[redacted\])/g, '\\n')
+        inner.changed = true
+      }
       // The repo URLs come last: the cut can take the name of a secret that stays behind it.
       const url: AnswerCtx = { ...ctx, changed: false }
       const values = masked === shown ? out : parseJson(masked)
