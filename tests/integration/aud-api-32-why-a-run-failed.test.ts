@@ -89,6 +89,17 @@ describe('AUD-API-32: why a run failed', () => {
     expect(await shownFailure()).toEqual({ message: 'Workflow execution failed' })
   })
 
+  it('an error with a blank message: the message of the error below it', async () => {
+    failedWith(app(' \n', activity('clone_repository_activity', app('Failed to clone repository: not found'))))
+    expect((await shownFailure()).message).toBe('Failed to clone repository: not found')
+  })
+
+  it('a run that was tried again: its own error, not that of the next try', async () => {
+    const attempt = (message: string, newExecutionRunId = '') => ({ history: { events: [{ workflowExecutionFailedEventAttributes: { failure: app(message), newExecutionRunId } }] } })
+    closeEvent.mockImplementation(async (asked) => asked.execution.runId === 'r1' ? attempt('first try', 'r2') : attempt('second try'))
+    expect((await shownFailure()).message).toBe('first try')
+  })
+
   it('secrets in the message, the cause and the stack trace are hidden', async () => {
     const secret = 'clone https://user:S3cretPw99@github.com/o/r failed, token=ghp_abcdefghijkl0123456789'
     const hidden = 'clone https://[redacted]@github.com/o/r failed, token=[redacted]'
