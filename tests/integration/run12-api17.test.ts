@@ -446,6 +446,26 @@ describe('AUD-API-29: a password in one value does not turn off the checks of th
   })
 })
 
+// AUD-API-30: the check of a payload's text found a secret behind `\n`, but not behind `\r\n`.
+describe('AUD-API-30: a secret on the line after its name, in a text with Windows line ends', () => {
+  const shown = (value: object) => decoded((scrubAnswer({ metadata: JSON_META, data: b64(value) }) as any).data)
+
+  it.each([
+    ['alone', {}],
+    ['next to a value that is hidden', { repo_url: 'https://u:pw@github.com/o/r' }],
+  ])('it is hidden: %s', (_name, more) => {
+    const out = shown({ ...more, t: 'DB_PASSWORD=\r\nHunter2x9Q7\r\nend' })
+    expect(out).toContain('DB_PASSWORD=')
+    expect(out).toContain('end')
+    expect(out).not.toContain('Hunter2x9Q7')
+  })
+
+  it('normal text keeps its line ends', () => {
+    const value = { t: 'API key:\r\nset it in the settings\r\nC:\\\\repo\\\r\n' }
+    expect(shown(value)).toBe(JSON.stringify(value))
+  })
+})
+
 describe('R12-1: base64 and text a reader can still decode', () => {
   // Not URL_PW: API17_B64_SECRET is base64 of it, so the env rule alone would hide it.
   const PW2 = 'FakePw2-api17-9876543210'
