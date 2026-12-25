@@ -237,7 +237,7 @@ function whyRunFailed(err: any): WorkflowExecution['failure'] {
   const { error, activity } = belowSteps(err.cause)
   const cause = belowSteps(error?.cause).error
   return {
-    message: error?.message || err.message,
+    message: error?.message?.trim() || cause?.message?.trim() || err.message,
     source: activity && `Activity: ${activity}`,
     stackTrace: error?.failure?.stackTrace || undefined,
     cause: cause?.message ? { message: cause.message } : undefined,
@@ -277,12 +277,13 @@ export async function getWorkflow(workflowId: string, runId?: string): Promise<W
     if ((status === 'Failed' || status === 'Terminated') && !execution.failure) {
       try {
         const client = await getGrpcClient()
-        const handle = client.workflow.getHandle(workflowId, execution.runId || undefined)
+        // followRuns: false, or a run that was tried again gives the error of the next try.
+        const handle = client.workflow.getHandle(workflowId, execution.runId || undefined, { followRuns: false })
         await handle.result()
       } catch (err: any) {
         // Any other error is about reaching Temporal, not about the run.
         if (err?.name === 'WorkflowFailedError') execution.failure = whyRunFailed(err)
-        else logger.warn({ workflowId, error: err?.cause?.message ?? err?.message }, 'Could not read from Temporal why a run failed')
+        else logger.debug({ error: err?.cause?.message ?? err?.message }, 'Could not read from Temporal why a run failed')
       }
     }
 
