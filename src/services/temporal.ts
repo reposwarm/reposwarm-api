@@ -218,6 +218,32 @@ function extractFailureMessage(failure: any): { message: string; source?: string
   return { message, source, stackTrace, cause }
 }
 
+/**
+ * A failed activity or child run says only "Activity task failed"; the error below it says why.
+ * Returns that error, and the name of the activity it came from.
+ */
+function belowSteps(error: any): { error: any; activity?: string } {
+  let activity: string | undefined
+  while (error?.name === 'ActivityFailure' || error?.name === 'ChildWorkflowFailure') {
+    activity = error.activityType ?? activity
+    if (!error.cause) break
+    error = error.cause
+  }
+  return { error, activity }
+}
+
+/** What to show for the client's WorkflowFailedError: its own text says only "Workflow execution failed". */
+function whyRunFailed(err: any): WorkflowExecution['failure'] {
+  const { error, activity } = belowSteps(err.cause)
+  const cause = belowSteps(error?.cause).error
+  return {
+    message: error?.message || err.message,
+    source: activity && `Activity: ${activity}`,
+    stackTrace: error?.failure?.stackTrace || undefined,
+    cause: cause?.message ? { message: cause.message } : undefined,
+  }
+}
+
 export async function getWorkflow(workflowId: string, runId?: string): Promise<WorkflowExecution | null> {
   try {
     const encodedId = encodeURIComponent(workflowId)
@@ -254,24 +280,9 @@ export async function getWorkflow(workflowId: string, runId?: string): Promise<W
         const handle = client.workflow.getHandle(workflowId, execution.runId || undefined)
         await handle.result()
       } catch (err: any) {
-        // The error from result() contains the actual failure details
-        if (err?.cause || err?.message) {
-          const failure: any = {
-            message: err.message || 'Unknown error',
-            source: err.cause?.source,
-            stackTrace: err.cause?.stackTrace,
-          }
-          if (err.cause?.cause) {
-            failure.cause = {
-              message: err.cause.cause.message,
-              activityFailureInfo: err.cause.cause.activityFailureInfo,
-              applicationFailureInfo: err.cause.cause.applicationFailureInfo,
-            }
-          }
-          execution.failure = extractFailureMessage(failure) || {
-            message: err.message || 'Unknown error',
-          }
-        }
+        // Any other error is about reaching Temporal, not about the run.
+        if (err?.name === 'WorkflowFailedError') execution.failure = whyRunFailed(err)
+        else logger.warn({ workflowId, error: err?.cause?.message ?? err?.message }, 'Could not read from Temporal why a run failed')
       }
     }
 
