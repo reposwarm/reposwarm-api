@@ -122,7 +122,8 @@ export class WorkflowNotFound extends PublicError {
 // of a run that has already closed. A run id that is no UUID names no run
 // either: Temporal calls it invalid (HTTP 400, gRPC INVALID_ARGUMENT).
 function notFound(err: any): boolean {
-  const invalidRunId = !(err instanceof PublicError) && [err?.message, err?.cause?.message].some(text => /invalid run ?id/i.test(text ?? ''))
+  const refused = err?.httpStatus === 400 || (err?.code ?? err?.cause?.code) === 3
+  const invalidRunId = refused && /invalid run ?id/i.test(`${err.message} ${err.cause?.message}`)
   return err?.httpStatus === 404 || err?.name === 'WorkflowNotFoundError' || invalidRunId
 }
 
