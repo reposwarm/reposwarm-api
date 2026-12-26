@@ -122,7 +122,7 @@ describe('R3-4: a workflow Temporal does not know answers 404', () => {
   it('a runId is sent encoded, as one query value', async () => {
     mockFetch.mockResolvedValue({ ok: true, json: async () => ({ history: { events: [] } }) })
     await request.get('/v1/workflows/x/history').query({ runId: 'r&namespace=other' }).set(AUTH)
-    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/workflows\/x\/history\?runId=r%26namespace%3Dother$/)
+    expect(String(mockFetch.mock.calls[0][0])).toMatch(/\/workflows\/x\/history\?execution\.runId=r%26namespace%3Dother$/)
   })
 
   it('an old timestamp id still resolves', async () => {

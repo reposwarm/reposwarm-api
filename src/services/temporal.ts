@@ -119,13 +119,17 @@ export class WorkflowNotFound extends PublicError {
 
 // Temporal's HTTP API answers 404 for an unknown workflow or run; the gRPC
 // client throws WorkflowNotFoundError (gRPC NOT_FOUND), also for a terminate
-// of a run that has already closed.
+// of a run that has already closed. A run id that is no UUID names no run
+// either: Temporal calls it invalid (HTTP 400, gRPC INVALID_ARGUMENT).
 function notFound(err: any): boolean {
-  return err?.httpStatus === 404 || err?.name === 'WorkflowNotFoundError'
+  const refused = err?.httpStatus === 400 || (err?.code ?? err?.cause?.code) === 3
+  const invalidRunId = refused && /invalid run ?id/i.test(`${err.message} ${err.cause?.message}`)
+  return err?.httpStatus === 404 || err?.name === 'WorkflowNotFoundError' || invalidRunId
 }
 
+// Temporal's own name for it. It ignores a name it does not know, such as `runId`, and answers with the newest run.
 function runQuery(runId?: string): string {
-  return runId ? `?runId=${encodeURIComponent(runId)}` : ''
+  return runId ? `?execution.runId=${encodeURIComponent(runId)}` : ''
 }
 
 /** A page token Temporal did not take (made up, cut, or from another query): 400. */
