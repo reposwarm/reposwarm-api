@@ -30,8 +30,8 @@ npm start       # Production
 | POST | `/repos/discover` | Yes | Auto-discover repos (GitHub, GitLab, CodeCommit, Azure DevOps, Bitbucket) |
 | GET | `/workflows` | Yes | List workflows. Paging: when there are more rows the answer has `nextPageToken`; send it back unchanged as `nextPageToken` or `pageToken` (both at once is `400`; a token that is not valid is `400`) |
 | GET | `/workflows/status` | Yes | Workflow detail with the id in the query: `?id=<workflow id>` (needed, else `400`), `runId?` |
-| GET | `/workflows/:id` | Yes | Workflow detail |
-| GET | `/workflows/:id/history` | Yes | Event history |
+| GET | `/workflows/:id` | Yes | Workflow detail. `runId?` asks for one run (`404` when there is no such run); without it, the newest run of the id |
+| GET | `/workflows/:id/history` | Yes | Event history. `runId?` as above |
 | POST | `/workflows/:id/terminate` | Yes | Terminate workflow. Optional `runId` (body or query) ends only that run; a closed run is 409 |
 | POST | `/investigate/single` | Yes | Start investigation (`repo_name`, `repo_url?`, `model?`, `max_tokens?` 100–21000, `force?`). `chunk_size` is accepted but not used here; the answer then names it in `ignored`. `warnings` in the answer says when the `model` asked for was changed or not sent to the worker |
 | POST | `/investigate/daily` | Yes | Start daily batch (`sleep_hours?` 0.1–168, default 24; `chunk_size?` 1–20, default 10; `model?`; `max_tokens?` 100–21000; `force?`), or one run per repo with `repos` (at most 50 names). With `repos`, `sleep_hours` and `chunk_size` are accepted but not used, and the answer names them in `ignored`. `warnings` as for `/investigate/single` |
