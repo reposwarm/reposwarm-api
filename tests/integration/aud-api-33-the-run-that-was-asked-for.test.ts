@@ -44,6 +44,9 @@ async function temporalHttp(raw: string) {
   return answer(200, { history: { events: [{ eventId: '1', workflowExecutionStartedEventAttributes: { originalExecutionRunId: run.execution.runId } }] } })
 }
 
+// The gRPC code a describe fails with: 3 is INVALID_ARGUMENT, 14 is UNAVAILABLE.
+let describeFails = 3
+
 const READS: [string, (q: string) => string, (data: any) => string][] = [
   ['details', q => `/v1/workflows/${ID}?${q}`, data => data.runId],
   ['details by query', q => `/v1/workflows/status?id=${ID}&${q}`, data => data.runId],
@@ -54,10 +57,11 @@ describe('AUD-API-33: two runs of one workflow id', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     resetClient()
+    describeFails = 3
     mockFetch.mockImplementation(temporalHttp)
     connect.mockResolvedValue({ workflowService: {
       getWorkflowExecutionHistory: async (asked: any) => ({ history: { events: [{ workflowExecutionFailedEventAttributes: { failure: { message: `why ${asked.execution.runId} failed`, applicationFailureInfo: {} } } }] } }),
-      describeWorkflowExecution: async () => { throw Object.assign(new Error('3 INVALID_ARGUMENT: Invalid RunId.'), { code: 3, details: 'Invalid RunId.', metadata: { get: () => [] } }) },
+      describeWorkflowExecution: async () => { throw Object.assign(new Error('Invalid RunId.'), { code: describeFails, details: 'Invalid RunId.', metadata: { get: () => [] } }) },
     } })
   })
 
@@ -85,8 +89,9 @@ describe('AUD-API-33: two runs of one workflow id', () => {
     expect(res.body.data.executions.map((e: any) => e.failure?.message)).toEqual([undefined, `why ${OLDER} failed`])
   })
 
-  it('Terminate with a run id Temporal cannot read: 404', async () => {
+  it.each([['Terminate with a run id Temporal cannot read: 404', 3, 404], ['Terminate while Temporal is down: 503', 14, 503]])('%s', async (_case, code, status) => {
+    describeFails = code
     const res = await request.post(`/v1/workflows/${ID}/terminate`).set({ Authorization: `Bearer ${AUTH_TOKEN}` }).send({ runId: 'nope' })
-    expect(res.status).toBe(404)
+    expect(res.status).toBe(status)
   })
 })
