@@ -75,6 +75,11 @@ describe('AUD-API-33: two runs of one workflow id', () => {
     })
   })
 
+  it('Temporal is down, whatever its text says: 503, not 404', async () => {
+    mockFetch.mockResolvedValue({ ok: false, status: 503, text: async () => 'Invalid RunId.' })
+    for (const [, path] of READS) expect((await get(path(`runId=${OLDER}`))).status).toBe(503)
+  })
+
   it('the list says why the older run failed', async () => {
     const res = await get('/v1/workflows?enrichFailed=true')
     expect(res.body.data.executions.map((e: any) => e.failure?.message)).toEqual([undefined, `why ${OLDER} failed`])
