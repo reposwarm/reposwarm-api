@@ -29,7 +29,7 @@ vi.stubGlobal('fetch', mockFetch)
 
 import supertest from 'supertest'
 import { createApp } from '../../src/app.js'
-import { scrubAnswer } from '../../src/middleware/scrub.js'
+import { answerScrubber, scrubAnswer } from '../../src/middleware/scrub.js'
 
 const request = supertest(createApp())
 const AUTH = { Authorization: `Bearer ${AUTH_TOKEN}` }
@@ -548,6 +548,13 @@ describe('scrubAnswer(): a long history keeps what a run page is drawn from', ()
     expect(out.map(withoutPayload)).toEqual(events.map(withoutPayload))
     expect(out[40]).toEqual(events[40])
     expect(out[39].details.input.payloads[0].data).toBe('[truncated]')
+  }, 20_000)
+
+  it('a history scrubbed page by page is the same as one scrubbed in one go', () => {
+    const events = [...wikis(40, 600_000), event(41, { ...START, note: URL_PW }), ...wikis(3, 50_000)]
+    const scrub = answerScrubber()
+    const pages = [events.slice(0, 9), events.slice(9, 30), [], events.slice(30)]
+    expect(pages.flatMap(page => scrub({ events: page }).events)).toEqual(scrubAnswer({ events }).events)
   }, 20_000)
 
   it('a history of 60,000 events keeps the id of the last one', () => {

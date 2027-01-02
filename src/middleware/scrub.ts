@@ -484,6 +484,11 @@ interface AnswerCtx {
  * outside a decoded payload are not, see SHORT_CHARS).
  */
 export function scrubAnswer<T>(value: T, req?: Request): T {
+  return answerScrubber(req)(value)
+}
+
+/** scrubAnswer() for an answer that comes in parts: the limits count over all of them. */
+export function answerScrubber(req?: Request): <T>(part: T) => T {
   const secrets = secretsFor(req)
   const window = MAX_SCRUB_CHARS - Math.max(MAX_SCRUB_CHARS / 2, secrets[0]?.length ?? 0)
   const ctx: AnswerCtx = {
@@ -497,7 +502,7 @@ export function scrubAnswer<T>(value: T, req?: Request): T {
     recheck: { strings: RECHECK * MAX_ANSWER_STRINGS, chars: RECHECK * MAX_ANSWER_CHARS },
     seen: new Map(),
   }
-  return hideRepoUrls(answerValue(value, ctx, 0), ctx) as T
+  return <T>(part: T) => hideRepoUrls(answerValue(part, ctx, 0), ctx) as T
 }
 
 function answerValue(value: unknown, ctx: AnswerCtx, depth: number): unknown {

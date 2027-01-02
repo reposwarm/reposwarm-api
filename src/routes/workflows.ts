@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import * as temporal from '../services/temporal.js'
-import { scrubAnswer } from '../middleware/scrub.js'
+import { answerScrubber, scrubAnswer } from '../middleware/scrub.js'
 
 const router = Router()
 
@@ -43,9 +43,9 @@ router.get('/workflows/:id', async (req, res) => {
 
 router.get('/workflows/:id/history', async (req, res) => {
   const runId = req.query.runId as string | undefined
-  const history = await temporal.getWorkflowHistory(req.params.id, runId)
   // Temporal payloads hold the run's input (a repo URL with its password): masked here.
-  res.json({ data: scrubAnswer(history, req) })
+  const scrub = answerScrubber(req)
+  res.json({ data: await temporal.getWorkflowHistory(req.params.id, runId, events => scrub({ events }).events) })
 })
 
 router.post('/workflows/:id/terminate', async (req, res) => {
