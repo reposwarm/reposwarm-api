@@ -158,7 +158,7 @@ Mock all AWS SDK calls and Temporal client. Use supertest for HTTP assertions.
 
 Dockerfile: multi-stage, node:24-alpine, non-root user, HEALTHCHECK.
 
-GitHub Actions (`.github/workflows/ci.yml`) runs lint, tests and the build on every pull request and every push to `main`. A push to `main` that changes code (not only `*.md`) also publishes the image `ghcr.io/reposwarm/api` (tags `latest` and the commit sha; amd64 and arm64).
+GitHub Actions (`.github/workflows/ci.yml`) runs lint, tests and the build on every pull request to `main` and every push to `main`. A push to `main` that changes more than docs (`*.md`, `docs/`) also publishes, once the tests pass, the image `ghcr.io/reposwarm/api` (tags `latest` and the commit sha; amd64 and arm64).
 
 ## RULES
 - Express 5 (not 4)
