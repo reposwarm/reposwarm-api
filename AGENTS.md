@@ -158,43 +158,13 @@ Mock all AWS SDK calls and Temporal client. Use supertest for HTTP assertions.
 
 Dockerfile: multi-stage, node:24-alpine, non-root user, HEALTHCHECK.
 
-buildspec.yml for CodeBuild:
-```yaml
-version: 0.2
-env:
-  variables:
-    ECR_REPO: 194908539076.dkr.ecr.us-east-1.amazonaws.com/reposwarm-api
-phases:
-  install:
-    runtime-versions:
-      nodejs: 24
-  pre_build:
-    commands:
-      - cd $CODEBUILD_SRC_DIR
-      - npm ci
-      - npm run lint
-      - npm test
-      - aws ecr get-login-password --region us-east-1 | docker login --username AWS --password-stdin $ECR_REPO
-  build:
-    commands:
-      - cd $CODEBUILD_SRC_DIR
-      - docker build -t $ECR_REPO:$CODEBUILD_RESOLVED_SOURCE_VERSION -t $ECR_REPO:latest .
-      - docker push $ECR_REPO:$CODEBUILD_RESOLVED_SOURCE_VERSION
-      - docker push $ECR_REPO:latest
-  post_build:
-    commands:
-      - cd $CODEBUILD_SRC_DIR
-      - printf '{"ImageURI":"%s"}' $ECR_REPO:$CODEBUILD_RESOLVED_SOURCE_VERSION > imageDetail.json
-artifacts:
-  files:
-    - imageDetail.json
-```
+GitHub Actions (`.github/workflows/ci.yml`) runs lint, tests and the build on every pull request and every push to `main`. A push to `main` that changes code (not only `*.md`) also publishes the image `ghcr.io/reposwarm/api` (tags `latest` and the commit sha; amd64 and arm64).
 
 ## RULES
 - Express 5 (not 4)
 - ESLint 9 flat config
-- All handlers async with try/catch + next(error)
-- Response: `{ data }` success, `{ error, details? }` failure
+- All handlers async. Express 5 passes what they throw to `src/middleware/error-handler.ts`; catch only to answer something else
+- Response: `{ data }` success, `{ error, requestId }` failure
 - pino for structured JSON logging
 - pino-http for request logging
 - Health must be <100ms and unauthenticated
