@@ -2,7 +2,7 @@ import { Connection, Client } from '@temporalio/client'
 import { config } from '../config.js'
 import { logger } from '../middleware/logger.js'
 import { PublicError, expectedOutage } from '../middleware/error-handler.js'
-import { WorkflowExecution, WorkflowHistory } from '../types/index.js'
+import { WorkflowEvent, WorkflowExecution, WorkflowHistory } from '../types/index.js'
 import { formatStartedAgo, isWorkflowStale } from '../utils/helpers.js'
 import { within } from '../utils/timeout.js'
 
@@ -300,36 +300,52 @@ export async function getWorkflow(workflowId: string, runId?: string): Promise<W
   }
 }
 
-export async function getWorkflowHistory(workflowId: string, runId?: string): Promise<WorkflowHistory> {
-  const encodedId = encodeURIComponent(workflowId)
-  let data: any
+/** One event of Temporal's HTTP API, as our own answer shows it. */
+function historyEvent(e: any): WorkflowEvent {
+  // Temporal HTTP API returns attributes under type-specific keys like
+  // workflowExecutionFailedEventAttributes, activityTaskFailedEventAttributes, etc.
+  // Find the first key ending in "EventAttributes" as the details.
+  let details = e.attributes || e.details
+  if (!details || Object.keys(details).length === 0) {
+    for (const key of Object.keys(e)) {
+      if (key.endsWith('EventAttributes') || key.endsWith('eventAttributes')) {
+        details = e[key]
+        break
+      }
+    }
+  }
+  return {
+    eventId: e.eventId || '',
+    eventTime: e.eventTime || '',
+    eventType: e.eventType || '',
+    details: details || undefined
+  }
+}
+
+/**
+ * The events of a run, oldest first. Temporal sends them in pages of at most 256 writes,
+ * which is about 25 repos of a daily run; the 20 pages read here hold about 550.
+ *
+ * `scrub` runs on each page as it comes, not on the whole history: a page can hold
+ * megabytes of wiki text, and most of it is not kept. That also leaves time for
+ * other requests in between.
+ */
+export async function getWorkflowHistory(workflowId: string, runId: string | undefined, scrub: (events: WorkflowEvent[]) => WorkflowEvent[]): Promise<WorkflowHistory> {
+  const path = `/workflows/${encodeURIComponent(workflowId)}/history${runQuery(runId)}`
+  const stopAt = performance.now() + HTTP_TIMEOUT_MS
+  const events: WorkflowEvent[] = []
+  let token = ''
   try {
-    data = await temporalGet(`/workflows/${encodedId}/history${runQuery(runId)}`)
+    for (let page = 1; ; page++) {
+      const data = await temporalGet(token ? `${path}${runId ? '&' : '?'}nextPageToken=${encodeURIComponent(token)}` : path)
+      for (const event of scrub((data.history?.events || []).map(historyEvent))) events.push(event)
+      token = data.nextPageToken || ''
+      if (!token) return { events }
+      if (page >= MAX_PAGES || performance.now() >= stopAt) return { events, truncated: true }
+    }
   } catch (e) {
     if (notFound(e)) throw new WorkflowNotFound(e)
     throw e
-  }
-  return {
-    events: (data.history?.events || []).map((e: any) => {
-      // Temporal HTTP API returns attributes under type-specific keys like
-      // workflowExecutionFailedEventAttributes, activityTaskFailedEventAttributes, etc.
-      // Find the first key ending in "EventAttributes" as the details.
-      let details = e.attributes || e.details
-      if (!details || Object.keys(details).length === 0) {
-        for (const key of Object.keys(e)) {
-          if (key.endsWith('EventAttributes') || key.endsWith('eventAttributes')) {
-            details = e[key]
-            break
-          }
-        }
-      }
-      return {
-        eventId: e.eventId || '',
-        eventTime: e.eventTime || '',
-        eventType: e.eventType || '',
-        details: details || undefined
-      }
-    })
   }
 }
 

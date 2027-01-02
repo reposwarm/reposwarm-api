@@ -33,6 +33,8 @@ export interface WorkflowExecution {
 
 export interface WorkflowHistory {
   events: WorkflowEvent[]
+  /** The run has later events that are not in `events`. Absent when the history is whole. */
+  truncated?: true
 }
 
 export interface WorkflowEvent {
