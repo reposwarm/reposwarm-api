@@ -116,7 +116,9 @@ If the start call itself fails with a deadline or a dropped connection, the run 
 
 If Temporal fails after a start went through (in the second look), the answer is still `202` naming the run: it did start, and the process remembers it. Only the second look is skipped.
 
-Temporal's rate limit (HTTP `429`, e.g. `namespace rate limit exceeded`, or gRPC `RESOURCE_EXHAUSTED` on a start, describe or terminate) answers `503` with `Retry-After: 2`: "The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds." On read routes the 503 texts say only that Temporal did not answer or is busy; a terminate says "the run was not ended".
+Temporal's rate limit on an HTTP call (`429`, e.g. `namespace rate limit exceeded`) answers `503` with `Retry-After: 2`: "The workflow service (Temporal) is busy (rate limit); nothing was started. Try again in a few seconds." On read routes the 503 texts say only that Temporal did not answer or is busy.
+
+On a gRPC call (a start, describe or terminate) Temporal's own client tries again after a rate limit (`RESOURCE_EXHAUSTED`), with the default `TEMPORAL_TIMEOUT_MS` until the time is up. So the answer is the `503` of a call that timed out, without `Retry-After`: a start says "the run may have started" after about 11 seconds, a terminate says after about 10 that Temporal did not answer.
 
 A start call that fails with an answer (an internal error, a rate limit, any error but "already started" or a timeout) may still have created the run, so the API asks Temporal (describe by id). If the run is open, the answer is `202` naming it; if Temporal has no such run, the error's own answer; if Temporal cannot say, `503` "…the run may have started…". On `/investigate/daily` with `repos`, an entry whose run may exist has `"mayExist": true`, and if no entry started the answer is `503` "a run may have started: the workflow service failed (see runs)" with `data.status: "unknown"`, never "no run started".
 
