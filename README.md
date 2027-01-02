@@ -106,7 +106,7 @@ Which deploy templates allow the lease (reposwarm-deploy-templates main): `terra
 
 ### When Temporal is slow or down
 
-Every Temporal call (HTTP and gRPC), and every repository-table read a start makes, is given up after `TEMPORAL_TIMEOUT_MS` (default 10000). A start therefore always answers. A refused, hung, timed-out or 5xx Temporal before the start answers `503` with a plain message and starts nothing (a hung, throttled or failing table read answers 503 "The repository table (DynamoDB) is not available right now…; nothing was started"):
+Every Temporal call (HTTP and gRPC), and every repository-table read a start makes, is given up after `TEMPORAL_TIMEOUT_MS` (default 10000). A start therefore always answers. One read has no such limit: the gRPC call that asks why a run failed (for `failure` in the workflow detail and in a list with `enrichFailed=true`). A refused, hung, timed-out or 5xx Temporal before the start answers `503` with a plain message and starts nothing (a hung, throttled or failing table read answers 503 "The repository table (DynamoDB) is not available right now…; nothing was started"):
 
 ```json
 { "error": "The workflow service (Temporal) did not answer; nothing was started. Try again.", "requestId": "…" }
